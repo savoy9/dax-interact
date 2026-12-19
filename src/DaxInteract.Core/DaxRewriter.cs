@@ -228,7 +228,8 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             if (p.Mode == "nonVisual") targets = targets.Where(t => t.Kind == "SUMMARIZECOLUMNS").ToArray();
             if (highlight)
             {
-                var grainScalars = targets.Where(t => t.Kind == "scalar" && plan.GrainScalars.Contains(t.Node.Span.Start))
+                var grainScalars = sites.Where(t => t.Kind == "scalar" && plan.GrainScalars.Contains(t.Node.Span.Start) &&
+                    (t.Evaluates || plan.Model.Schema is null || p.Fields.Any(f => t.Tables.Any(table => plan.Model.Reaches(f.Table, table)))))
                     .Select(t => t.Node.Span).ToArray();
                 targets = targets.Where(t => (t.Kind != "scalar" || !plan.GrainScalars.Contains(t.Node.Span.Start)) &&
                     !plan.GrainTableSpans.Any(span => span.Start <= t.Node.Span.Start && t.Node.Span.End <= span.End)).ToArray();

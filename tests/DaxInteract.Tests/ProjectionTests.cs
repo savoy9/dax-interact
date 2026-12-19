@@ -175,6 +175,94 @@ public partial class EngineTests
     }
 
     [Fact]
+    public void SharedMembershipListsDoNotExpandExponentially()
+    {
+        var levels = Enumerable.Range(1, 16).Select(i =>
+            $"VAR sel{i} = {{1 IN sel{i - 1}, 2 IN sel{i - 1}}}");
+        var query = "DEFINE VAR sel0 = {1, 2}\n" + string.Join("\n", levels) +
+            "\nVAR f = FILTER(ALL('Account'[Key]), 'Account'[Key] IN sel16) EVALUATE CALCULATETABLE(Invoices, f)";
+        var registry = new PreparedQueryRegistry();
+        var prepared = registry.PrepareQuery(query, null, Schema);
+        Assert.Equal("Canonical", prepared.Analysis.Tier);
+        // Allow for cold JIT and busy runners while catching the multi-second exponential path.
+        Assert.True(prepared.Metrics.PrepareMs < 1000, $"Analysis took {prepared.Metrics.PrepareMs} ms");
+        Assert.Contains("KEEPFILTERS(", registry.RewritePrepared(prepared.Handle, Account).Dax);
+    }
+
+    [Theory]
+    [InlineData("CONTAINS('Account', 'Account'[Account Type], \"Other\")")]
+    [InlineData("ISEMPTY('Account')")]
+    public void ContextReadingQueryScalarReceivesHighlight(string expression)
+    {
+        var query = $"""EVALUATE VAR hasOther = {expression} RETURN ROW("Sales", IF(hasOther, [Net sales EUR], 0))""";
+        var result = Success(query, new(Highlights: Account.Filters));
+        Assert.Equal("dualQuery", result.AppliedStrategy.HighlightMode);
+        Assert.Contains($"VAR hasOther = CALCULATE({expression}, KEEPFILTERS(__ix_hl1))", result.HighlightDax);
+    }
+
+    [Theory]
+    [InlineData("CALCULATETABLE(-- @dax-interact: ignore-filters\n VAR n = COUNTROWS(VALUES('Account'[Account Type])) RETURN ADDCOLUMNS(TOPN(n, VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start], ASC), \"Sales\", [Net sales EUR]))")]
+    [InlineData("ADDCOLUMNS(/* @dax-interact: ignore-filters */ VAR k = COUNTROWS(VALUES('Account'[Account Type])) RETURN TOPN(k, VALUES('Account'[Key]), 'Account'[Key], ASC), \"Sales\", [Net sales EUR])")]
+    public void IgnoredLocalCountCannotInheritEnclosingHighlight(string output)
+    {
+        foreach (var mode in new[] { "dualQuery", "highlightOnly" })
+        {
+            var result = DaxRewriter.Rewrite($"EVALUATE {output}", new(Highlights: Account.Filters, HighlightMode: mode), Schema);
+            Assert.Null(result.Dax);
+            Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET" &&
+                d.FixHint == "Extract the TOPN count into a query-level VAR.");
+        }
+    }
+
+    [Theory]
+    [InlineData("-- @dax-interact: filter-target\n", "ADDCOLUMNS(FILTER(VALUES('Trend Date'[Month Start]), [Invoice line count] >= cutoff), \"Sales\", [Net sales EUR])")]
+    [InlineData("", "DISTINCT(FILTER(VALUES('Trend Date'[Month Start]), [Invoice line count] >= cutoff))")]
+    public void EnclosingTargetCannotBypassCutoffProtection(string hint, string output)
+    {
+        var query = $"EVALUATE\n{hint}CALCULATETABLE(VAR cutoff = [Net sales EUR] * 0.1 RETURN {output})";
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Fact]
+    public void SummarizeProtectsLocalFilterCutoff()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR cutoff = [Net sales EUR] * 0.1
+                RETURN SUMMARIZE(FILTER(VALUES('Trend Date'[Month Start]), [Invoice line count] >= cutoff),
+                    'Trend Date'[Month Start], "Sales", [Net sales EUR])
+            RETURN result
+            """;
+        var dax = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains("VAR cutoff = [Net sales EUR] * 0.1", dax);
+        Assert.Contains("KEEPFILTERS(__ix_hl1)", dax);
+    }
+
+    [Theory]
+    [InlineData("MAX('Account'[Account Type])", "CALCULATETABLE(Invoices, FILTER(ALL('Account'[Account Type]), 'Account'[Account Type] IN { x }))")]
+    [InlineData("MAX('Account'[Account Type])", "CALCULATETABLE(Invoices, TREATAS({ x }, 'Account'[Account Type]))")]
+    [InlineData("[Net sales EUR]", "TOPN(5, VALUES('Account'[Key]), IF([Net sales EUR] > x, 1, 0), DESC)")]
+    public void AuxiliaryArgumentsFilterPrecomputedLocalScalar(string value, string output)
+    {
+        var query = $"EVALUATE VAR result = VAR x = {value} RETURN {output} RETURN result";
+        Assert.Contains($"VAR x = CALCULATE({value}, KEEPFILTERS(__ix_f1))", Success(query, Account).Dax);
+    }
+
+    [Theory]
+    [InlineData("", "HASONEVALUE('Account'[Account Type])")]
+    [InlineData("VAR amount = [Net sales EUR] RETURN", "amount")]
+    public void ComputedInnerColumnDisablesOuterPairing(string declaration, string expression)
+    {
+        var query = $"""
+            EVALUATE VAR result = {declaration} ADDCOLUMNS(
+                ADDCOLUMNS(VALUES('Account'[Key]), "Flag", {expression}), "Sales", [Net sales EUR])
+            RETURN result
+            """;
+        Assert.False(QueryLinter.Check(query, null, Schema).Capabilities.SingleQueryHighlight);
+    }
+
+    [Fact]
     public void ContextReadingOuterScalarRequiresSeparateHighlightQuery()
     {
         const string query = """
