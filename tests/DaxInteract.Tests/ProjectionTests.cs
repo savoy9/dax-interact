@@ -98,6 +98,93 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("DEFINE -- @dax-interact: ignore-filters\n VAR n = [Net sales EUR] EVALUATE ROW(\"N\", n, \"S\", [Net sales EUR])")]
+    [InlineData("evaluate -- @dax-interact: ignore-filters\n VAR n = [Net sales EUR] RETURN ROW(\"N\", n, \"S\", [Net sales EUR])")]
+    [InlineData("EVALUATE VAR a = 1 RETURN -- @dax-interact: ignore-filters\n VAR n = [Net sales EUR] RETURN ROW(\"N\", n, \"S\", [Net sales EUR])")]
+    [InlineData("EVALUATE CALCULATETABLE( -- @dax-interact: ignore-filters\n VAR n = [Net sales EUR] RETURN ROW(\"N\", n, \"S\", [Net sales EUR]))")]
+    public void PendingDeclarationReceivesKeywordHint(string query)
+    {
+        var dax = Success(query, Account).Dax;
+        Assert.Contains("VAR n = [Net sales EUR]", dax);
+        Assert.Contains("KEEPFILTERS(", dax);
+    }
+
+    [Fact]
+    public void OuterLocalProjectionDependenciesReceiveFiltersBeforeEvaluation()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR types = VALUES('Account'[Account Type])
+                RETURN ROW("N", COUNTROWS(types), "Sales", [Net sales EUR])
+            RETURN result
+            """;
+        Assert.False(QueryLinter.Check(query, null, Schema).Capabilities.SingleQueryHighlight);
+        Assert.Contains("VAR types = CALCULATETABLE(VALUES('Account'[Account Type]), KEEPFILTERS(__ix_f1))", Success(query, Account).Dax);
+        var scalar = query.Replace("VALUES('Account'[Account Type])", "[Net sales EUR]").Replace("COUNTROWS(types)", "types");
+        Assert.False(QueryLinter.Check(scalar, null, Schema).Capabilities.SingleQueryHighlight);
+        Assert.Contains("VAR types = CALCULATE([Net sales EUR], KEEPFILTERS(__ix_f1))", Success(scalar, Account).Dax);
+        const string inline = """EVALUATE ROW("N", VAR types = VALUES('Account'[Account Type]) RETURN COUNTROWS(types), "Sales", [Net sales EUR])""";
+        Assert.True(QueryLinter.Check(inline, null, Schema).Capabilities.SingleQueryHighlight);
+    }
+
+    [Theory]
+    [InlineData("m + n")]
+    [InlineData("n + m")]
+    public void LiveCountDependencySurvivesIgnoredSibling(string count)
+    {
+        var query = $"""
+            EVALUATE VAR result = VAR s = [Net sales EUR] /* @dax-interact: ignore-filters */ VAR n = s * 0
+                VAR m = s RETURN TOPN({count}, VALUES('Account'[Key]), 'Account'[Key], ASC)
+            RETURN result
+            """;
+        Assert.Contains("VAR s = CALCULATE([Net sales EUR], KEEPFILTERS(__ix_f1))", Success(query, Account).Dax);
+    }
+
+    [Fact]
+    public void InlineCountDoesNotWrapIgnoredLocalOrItsInputs()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR types = VALUES('Account'[Account Type])
+                RETURN TOPN(VAR n = 1 /* @dax-interact: ignore-filters */ VAR k = COUNTROWS(types) RETURN n + k,
+                    VALUES('Account'[Key]), 'Account'[Key], ASC)
+            RETURN result
+            """;
+        var dax = Success(query, Account).Dax;
+        Assert.Contains("VAR types = VALUES('Account'[Account Type])", dax);
+        Assert.Contains("TOPN(VAR n = 1 /* @dax-interact: ignore-filters */ VAR k = COUNTROWS(types) RETURN n + k", dax);
+        Assert.Contains("CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(", dax);
+    }
+
+    [Fact]
+    public void HighlightProtectsCutoffTableUnlessSharedWithOutput()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR types = VALUES('Account'[Account Type]) VAR cutoff = COUNTROWS(types)
+                RETURN ADDCOLUMNS(FILTER(VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start] >= cutoff), "Sales", [Net sales EUR])
+            RETURN result
+            """;
+        var dax = Success(query, Account).Dax;
+        Assert.Contains("VAR types = CALCULATETABLE(VALUES('Account'[Account Type]), KEEPFILTERS(__ix_f1))", dax);
+        Assert.Contains("VAR cutoff = CALCULATE(COUNTROWS(types), KEEPFILTERS(__ix_f1))", dax);
+        var request = new InteractionRequest(Highlights: Account.Filters, HighlightMode: "dualQuery");
+        var highlight = Success(query, request).HighlightDax;
+        Assert.Contains("VAR types = VALUES('Account'[Account Type]) VAR cutoff = COUNTROWS(types)", highlight);
+        Assert.Contains("KEEPFILTERS(__ix_hl1)", highlight);
+        var shared = DaxRewriter.Rewrite(query.Replace("[Net sales EUR]", "[Net sales EUR] + COUNTROWS(types)"), request, Schema);
+        Assert.Null(shared.Dax);
+        Assert.Contains(shared.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Fact]
+    public void LiteralMembershipRemainsPure()
+    {
+        const string query = """
+            DEFINE VAR f = FILTER(ALL('Account'[Account Type]), 'Account'[Account Type] IN {"Key Account"})
+            EVALUATE CALCULATETABLE(Invoices, f)
+            """;
+        Assert.Contains("KEEPFILTERS(", Success(query, Account).Dax);
+    }
+
+    [Theory]
     [InlineData("\n")]
     [InlineData("\r\n")]
     public void TrailingHintDoesNotIgnoreTheNextDeclaration(string newline)
@@ -122,6 +209,9 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("EVALUATE VAR result = VAR f = FILTER(ALL('Account'[Key]), CONTAINS('Account', 'Account'[Account Type], \"Other\")) RETURN ROW(\"Sales\", CALCULATE([Net sales EUR], f)) RETURN result")]
+    [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), \"Other\" IN SELECTCOLUMNS('Account', \"T\", 'Account'[Account Type])) EVALUATE CALCULATETABLE(Invoices, f)")]
+    [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), \"Other\" IN {'Account'[Account Type]}) EVALUATE CALCULATETABLE(Invoices, f)")]
     [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), 'Account'[Key] IN TOPN(1, VALUES('Account'[Key]), 'Account'[Key], ASC)) EVALUATE ROW(\"Sales\", CALCULATE([Net sales EUR], f))")]
     [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), NOT ISEMPTY('Account')) EVALUATE CALCULATETABLE(Invoices, f)")]
     [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), CONTAINS('Account', 'Account'[Account Type], \"Key Account\")) EVALUATE CALCULATETABLE(Invoices, f)")]
