@@ -24,10 +24,23 @@ internal sealed partial class Writer
         if (!plan.Analysis.Capabilities.DynamicSort || plan.Output is not { } output)
             throw new Refusal("Cannot identify a unique sortable result.", "DAXR2030_SORT", evaluate);
         List<string> outer = [], inner = [];
-        bool usedRankingFilters = false;
+        void KeepRankScalars(ExpressionSyntax key)
+        {
+            if (deferredScalars.Count == 0) return;
+            foreach (var variable in plan.Dependencies(key))
+            {
+                var span = variable.Expression.Span;
+                if (!deferredScalars.Remove(span.Start, out var filters)) continue;
+                Insert(span.Start, "CALCULATE(");
+                Insert(span.End, $", {string.Join(", ", filters)})");
+                Injected++;
+                pendingRankingFilters.ExceptWith(filters);
+            }
+        }
+
         string FilterRank(string expression)
         {
-            usedRankingFilters = true;
+            pendingRankingFilters.Clear();
             Injected++;
             return $"CALCULATE({expression}, {string.Join(", ", rankingFilters)})";
         }
@@ -123,6 +136,8 @@ internal sealed partial class Writer
                     if (!resolvedKeys.Add(field?.Dax ?? projected)) continue;
                     string dir = Names.Equal(key.DirectionToken.Text, "DESC") ? "DESC" : "ASC";
                     var rank = args[2 + i * 2].WithoutIgnore();
+                    KeepRankScalars(rank);
+                    KeepRankScalars(key.Expression);
                     string source = RenderExpression(rank);
                     if (rankingFilters.Count > 0 && plan.RankEvaluates(rank, top))
                         source = FilterRank(source);
@@ -138,7 +153,7 @@ internal sealed partial class Writer
             edits.RemoveAll(e => e.Start > start && e.End <= end);
             edits.Add((start, end, ", " + string.Join(", ", inner)));
         }
-        if (requiresRankingTarget && !usedRankingFilters) throw MissingTarget();
+        if (pendingRankingFilters.Count > 0) throw MissingTarget();
         string clause = "ORDER BY " + string.Join(", ", outer);
         if (order is null) Insert(cursorPosition, "\n" + clause);
         else

@@ -4,6 +4,102 @@ namespace DaxInteract.Tests;
 
 public partial class EngineTests
 {
+    [Theory]
+    [InlineData("SUMMARIZE(FILTER(Invoices, 'Invoices'[Net Invoice Value] > 0), 'Invoices'[Customer Key], \"Revenue\", [Net sales EUR])")]
+    [InlineData("DISTINCT(FILTER(VALUES('Account'[Key]), 'Account'[Key] > 0))")]
+    [InlineData("ADDCOLUMNS(DISTINCT(ALL('Account'[Account Type])), \"S\", [Net sales EUR])")]
+    [InlineData("ADDCOLUMNS(FILTER(Invoices, 'Invoices'[Net Invoice Value] > 0), \"S\", [Net sales EUR])")]
+    public void InlineTableInputsInheritFilterContext(string expression)
+    {
+        var query = "EVALUATE " + expression;
+        Assert.Equal("Canonical", QueryLinter.Check(query, null, Schema).Tier);
+        var dax = Success(query, Account).Dax;
+        Assert.Contains("EVALUATE CALCULATETABLE(", dax);
+        Assert.Contains("KEEPFILTERS(", dax);
+        Assert.DoesNotContain("CALCULATETABLE(FILTER(", dax);
+    }
+
+    [Fact]
+    public void InlineFilterStillVisitsPrecomputedInput()
+    {
+        const string query = """
+            EVALUATE VAR t = ADDCOLUMNS(VALUES('Account'[Key]), "A", [Net sales EUR])
+            RETURN SUMMARIZE(FILTER(t, [A] > 0), 'Account'[Key], "B", [Invoiced EUR])
+            """;
+        var dax = Success(query, Account).Dax;
+        Assert.Contains("VAR t = CALCULATETABLE(ADDCOLUMNS(", dax);
+        Assert.Contains("RETURN CALCULATETABLE(SUMMARIZE(FILTER(t, [A] > 0)", dax);
+    }
+
+    [Fact]
+    public void OutputSortDoesNotRerankPreAggregationTop()
+    {
+        const string query = "EVALUATE SUMMARIZE(TOPN(5, Invoices, 'Invoices'[Net Invoice Value], DESC), 'Invoices'[Customer Key])";
+        var result = Success(query, new(OrderBy: [new(Column: new("Invoices", "Customer Key"))]));
+        Assert.Equal(query + "\nORDER BY 'Invoices'[Customer Key] ASC", result.Dax);
+    }
+
+    [Theory]
+    [InlineData("VAR v = [Net sales EUR]", "DIVIDE([Invoiced EUR], v)")]
+    [InlineData("VAR v = [Net sales EUR] VAR w = v", "w")]
+    public void ReplacedRankCannotLeaveFilterOnUnusedVariable(string declarations, string rank)
+    {
+        var query = $"EVALUATE {declarations} RETURN TOPN(5, VALUES('Trend Date'[Month Start]), {rank}, DESC)";
+        var request = Account with { OrderBy = [new(Column: new("Trend Date", "Month Start"))] };
+        var result = DaxRewriter.Rewrite(query, request, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+        var filtered = Success(query, request with { Filters = [DateFilter] });
+        Assert.Contains("VAR v = [Net sales EUR]", filtered.Dax);
+        Assert.Contains("CALCULATETABLE(VALUES('Trend Date'[Month Start]), KEEPFILTERS(", filtered.Dax);
+    }
+
+    [Fact]
+    public void RetainedRankStillFiltersItsScalar()
+    {
+        const string query = """
+            DEFINE VAR v = [Net sales EUR]
+            EVALUATE TOPN(5, VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start], ASC, v, DESC)
+            ORDER BY 'Trend Date'[Month Start] ASC, v DESC
+            """;
+        var result = Success(query, Account with { OrderBy = [new(Column: new("Trend Date", "Month Start"))] });
+        Assert.Contains("VAR v = CALCULATE([Net sales EUR], KEEPFILTERS(", result.Dax);
+        Assert.EndsWith("ORDER BY 'Trend Date'[Month Start] ASC, v DESC", result.Dax);
+    }
+
+    [Theory]
+    [InlineData("[Invoiced EUR]", false)]
+    [InlineData("[Sales] + [Invoiced EUR]", true)]
+    public void ProjectedMeasureOnlyDefinesGrainWhenConsumed(string consumer, bool protectedGrain)
+    {
+        var query = $"""
+            EVALUATE VAR v = [Net sales EUR]
+            VAR t = SELECTCOLUMNS(VALUES('Trend Date'[Month Start]), "Month", 'Trend Date'[Month Start], "Sales", v)
+            RETURN ADDCOLUMNS(t, "B", {consumer})
+            """;
+        var dax = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains(protectedGrain ? "VAR v = [Net sales EUR]" : "VAR v = CALCULATE([Net sales EUR], KEEPFILTERS(__ix_hl1))", dax);
+        Assert.Contains("RETURN CALCULATETABLE(ADDCOLUMNS(t,", dax);
+    }
+
+    [Fact]
+    public void LocalTableReturnIsInScope()
+    {
+        const string query = "EVALUATE CALCULATETABLE((VAR t = VALUES('Account'[Key]) RETURN t))";
+        Assert.DoesNotContain(QueryLinter.Check(query, null, Schema).Diagnostics, d => d.Code == "DAXR1002_UNKNOWN_REFERENCE");
+        Assert.Contains("RETURN t), KEEPFILTERS(", Success(query, Account).Dax);
+    }
+
+    [Fact]
+    public void SlotFollowsParenthesizedMissingItemsSource()
+    {
+        const string query = "EVALUATE ADDMISSINGITEMS('Account'[Key], (SUMMARIZECOLUMNS('Account'[Key])), 'Account'[Key], @Slot)";
+        var config = new QueryConfig(new() { ["Slot"] = new("filterSlot") });
+        var result = Success(query, Account with { Config = config });
+        Assert.Contains("'Account'[Key], KEEPFILTERS(TREATAS({ \"Key Account\" }, 'Account'[Account Type]))", result.Dax);
+        Assert.DoesNotContain("@Slot", result.Dax);
+    }
+
     [Fact]
     public void PairedMeasureDoesNotReferToElidedFilter()
     {

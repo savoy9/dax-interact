@@ -160,7 +160,8 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
     private readonly Dictionary<string, string> hoisted = new(StringComparer.Ordinal);
     private readonly HashSet<int> intersected = [];
     private readonly List<string> rankingFilters = [];
-    private bool requiresRankingTarget;
+    private readonly HashSet<string> pendingRankingFilters = new(StringComparer.Ordinal);
+    private readonly Dictionary<int, List<string>> deferredScalars = [];
     internal int Injected { get; private set; }
     private void Insert(int position, string text) => edits.Add((position, position, text));
     private void Replace(SyntaxNode n, string text) => edits.Add((n.Span.Start, n.Span.End, text));
@@ -230,21 +231,29 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             string expr = targets.Length > 1 || highlight || p.Kind != "set" || p.Values?.Length > 1 || p.Fields.Length > 1
                 ? Hoist(filter, highlight) : filter.Expression;
             bool canRank = request.OrderBy?.Length > 0 && p.Mode == "keepFilters";
-            if (canRank) rankingFilters.Add(filter.Apply(expr));
+            string appliedFilter = filter.Apply(expr);
+            if (canRank) rankingFilters.Add(appliedFilter);
             bool applied = false;
             foreach (var target in targets)
             {
                 if (target.Kind == "ranking" && request.OrderBy?.Length > 0 && plan.OutputRanks.Contains(target.Node.Span.Start)) continue;
+                if (target.Kind == "scalar" && request.OrderBy?.Length > 0 && plan.RankOnlyScalars.Contains(target.Node.Span.Start))
+                {
+                    if (!deferredScalars.TryGetValue(target.Node.Span.Start, out var pending))
+                        deferredScalars[target.Node.Span.Start] = pending = [];
+                    pending.Add(appliedFilter);
+                    continue;
+                }
                 applied = true;
                 if (target.Kind is "SUMMARIZECOLUMNS" or "ADDMISSINGITEMS" && p.Mode == "keepFilters")
                     IntersectCluster((Call)target.Node, p.Fields);
                 if (!applications.TryGetValue(target, out var args)) applications[target] = args = [];
-                args.Add(filter.Apply(expr));
+                args.Add(appliedFilter);
             }
             if (!applied)
             {
                 if (!canRank) throw MissingTarget();
-                requiresRankingTarget = true;
+                pendingRankingFilters.Add(appliedFilter);
             }
         }
         foreach (var (site, args) in applications)

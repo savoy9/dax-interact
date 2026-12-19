@@ -264,7 +264,7 @@ internal sealed partial class Writer
         {
             "CALCULATETABLE" or "CALCULATE" when index > 0 => call,
             "SUMMARIZECOLUMNS" when index >= 0 && !args.Take(index).Any(a => a.IsLabel()) => call,
-            "ADDMISSINGITEMS" when args.Take(index).Any(a => a is IdentifierNameSyntax or Call) => call,
+            "ADDMISSINGITEMS" when args.Take(index).Any(Plan.IsMissingItemsSource) => call,
             _ => null
         };
     }
