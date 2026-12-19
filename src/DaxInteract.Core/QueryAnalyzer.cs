@@ -1,0 +1,322 @@
+using Semanticus.Dax.Syntax;
+using Semanticus.Dax.Text;
+using Call = Semanticus.Dax.Syntax.CallExpressionSyntax;
+
+namespace DaxInteract.Core;
+
+public static class QueryLinter
+{
+    public static QueryAnalysis Check(string dax, QueryConfig? config = null, ModelSchema? schema = null) =>
+        QueryAnalyzer.AnalyzeQuery(dax, config, schema);
+}
+
+public static class QueryAnalyzer
+{
+    public static QueryAnalysis AnalyzeQuery(string dax, QueryConfig? config = null, ModelSchema? schema = null) =>
+        new Plan(dax, config, schema).Analysis;
+}
+
+internal sealed record Projection(string Alias, ExpressionSyntax Expression);
+internal sealed record Site(ExpressionSyntax Node, string Kind, bool Evaluates, string[] Tables, bool Forced);
+internal sealed record Variable(SyntaxNode Declaration, ExpressionSyntax Expression);
+
+internal static class Syntax
+{
+    internal static string Function(this Call call) => call.FunctionName.ToUpperInvariant();
+    internal static ExpressionSyntax[] Args(this Call call) =>
+        call.ArgumentList.Arguments.OfType<ArgumentSyntax>().Select(a => a.Expression).ToArray();
+    internal static bool IsLabel(this ExpressionSyntax node) =>
+        node is LiteralExpressionSyntax literal && literal.Token.Text.StartsWith('"');
+    internal static IEnumerable<Projection> Projections(this Call call)
+    {
+        var args = call.Args();
+        int start = Array.FindIndex(args, a => a.IsLabel());
+        if (start < 0) yield break;
+        for (int i = start; i + 1 < args.Length && args[i].IsLabel(); i += 2)
+            yield return new(((LiteralExpressionSyntax)args[i]).Token.ValueText, args[i + 1]);
+    }
+}
+
+internal sealed class Plan
+{
+    internal readonly string Dax;
+    internal readonly DaxSyntaxTree Tree;
+    internal readonly ModelIndex Model;
+    internal readonly Dictionary<string, Binding> Bindings = new(Names.Comparer);
+    internal readonly Dictionary<string, Variable> Variables = new(Names.Comparer);
+    internal readonly List<PrefixUnaryExpressionSyntax> Parameters = [];
+    internal readonly List<Site> Sites = [];
+    internal readonly List<Call> Tops = [];
+    internal readonly Dictionary<string, ExpressionSyntax> Aliases = new(Names.Comparer);
+    internal readonly List<Projection> Highlights = [];
+    internal readonly QueryAnalysis Analysis;
+    internal readonly EvaluateStatementSyntax? Evaluate;
+    internal Call? Output { get; private set; }
+    internal Call? HighlightSite { get; private set; }
+    private readonly List<Diagnostic> diagnostics = [];
+    private readonly HashSet<int> visited = [];
+    private readonly HashSet<string> locals = new(Names.Comparer);
+    private readonly HashSet<string> localMeasures = new(Names.Comparer);
+    private bool ambiguous;
+
+    internal Diagnostic Report(string code, string message, string hint, TextSpan span, string severity = "error")
+    {
+        var pos = Tree.GetLinePosition(span.Start);
+        return new(code, severity, new(pos.Line + 1, pos.Character + 1, span.Length), message, hint);
+    }
+
+    internal Plan(string dax, QueryConfig? config, ModelSchema? schema)
+    {
+        Dax = dax;
+        Tree = DaxSyntaxTree.ParseQuery(dax);
+        Model = new(schema);
+        var root = (QueryCompilationUnitSyntax)Tree.Root;
+        Evaluate = root.Statements.OfType<EvaluateStatementSyntax>().FirstOrDefault();
+        foreach (var d in Tree.GetDiagnostics())
+            diagnostics.Add(Report("DAXR1000_PARSE", d.Message, "Correct the DAX syntax.", d.Span));
+        if (Evaluate is null || root.Statements.Count != 1 || Evaluate.VisualShape is not null)
+            diagnostics.Add(Report("DAXR1001_QUERY", "Expected a single ordinary EVALUATE.", "Split the query.", root.Span));
+        if (schema is null)
+            diagnostics.Add(Report("DAXR3001_SCHEMA_UNAVAILABLE", "Using syntax-only analysis.",
+                "Supply a model schema for relationship propagation.", root.Span, "warning"));
+        if (config?.Parameters is { } bindings)
+            foreach (var (name, binding) in bindings)
+                if (!Bindings.TryAdd(name, binding) || binding is null ||
+                    binding.Kind is not ("filterValues" or "filterTable" or "filterSlot" or "scalar") ||
+                    binding.OnEmpty is not (null or "useDefault" or "elide" or "error"))
+                    diagnostics.Add(Report("DAXR2021_BINDING", $"Invalid binding @{name}.", "Check kind and onEmpty.", root.Span));
+
+        if (!root.ContainsDiagnostics)
+        {
+            foreach (var node in root.DescendantNodes())
+            {
+                switch (node)
+                {
+                    case MeasureDefinitionSyntax { Name: QualifiedNameSyntax q }:
+                        localMeasures.Add(q.ObjectName);
+                        break;
+                    case VariableDeclarationSyntax v: AddVariable(v.Identifier.ValueText, v, v.Initializer); break;
+                    case QueryVariableDefinitionSyntax v: AddVariable(v.Identifier.ValueText, v, v.Initializer); break;
+                    case PrefixUnaryExpressionSyntax p when p.OperatorToken.Text == "@":
+                        Parameters.Add(p);
+                        if (!Bindings.ContainsKey(p.Operand.ToString()))
+                            diagnostics.Add(Report("DAXR2020_UNBOUND_REQUIRED_PARAMETER", $"Unbound {p}.",
+                                "Add a matching parameters entry.", p.Span));
+                        break;
+                    case Call c when c.Function() is "REMOVEFILTERS" or "ALL":
+                        diagnostics.Add(Report("DAXR3010_FILTER_RESET", $"{c.FunctionName} can clear interactions.",
+                            "Check the intended filter scope.", c.Span, "warning"));
+                        break;
+                    case Call c when c.Function() is "SELECTCOLUMNS" or "ADDCOLUMNS" or "ROW" or "SUMMARIZECOLUMNS":
+                        foreach (var p in c.Projections()) locals.Add(p.Alias);
+                        break;
+                    case Call c when c.Function() == "GENERATESERIES": locals.Add("Value"); break;
+                }
+            }
+            foreach (var (key, binding) in Bindings)
+            {
+                var site = Parameters.FirstOrDefault(p => Names.Equal(p.Operand.ToString(), key));
+                if (site is null)
+                    diagnostics.Add(Report("DAXR2022_UNUSED_PARAMETER", $"Unused binding @{key}.", "Remove the unused binding.", root.Span, "warning"));
+                if (binding is null) continue;
+                Field[] fields = binding.Columns ?? (binding.Column is null ? [] : [binding.Column]);
+                if (fields.Any(f => f is null || schema is not null && Model.Column(f) is null) ||
+                    binding.Kind == "filterValues" && fields.Length == 0 ||
+                    binding.OnEmpty == "useDefault" && binding.Default is null)
+                    diagnostics.Add(Report("DAXR2021_BINDING", $"Invalid fields or missing default for @{key}.",
+                        "Check the binding against the model.", site?.Span ?? root.Span));
+            }
+            if (schema is not null) ValidateReferences(root, schema);
+            foreach (var variable in Variables.Values)
+                if (variable.Expression is BracketedNameSyntax or QualifiedNameSyntax && Evaluates(variable.Expression)
+                    && Hint(variable.Declaration) != "ignore" && Hint(variable.Expression) != "ignore")
+                    Sites.Add(new(variable.Expression, "scalar", true, [], false));
+            if (Evaluate is not null) Visit(Evaluate.Expression, true);
+            if (Tops.Count == 1 && !Aligned(Tops[0]))
+                diagnostics.Add(Report("DAXR3020_SORT_MISMATCH", "TOPN and ORDER BY differ.",
+                    "Align keys and directions or supply orderBy.", Tops[0].Span, "warning"));
+        }
+        var variables = Variables.Select(pair =>
+        {
+            var e = pair.Value.Expression;
+            var kind = e is Call c && c.Function() is "TREATAS" or "FILTER" or "ALL" or "KEEPFILTERS"
+                ? "filterTable" : Evaluates(e) ? "evaluation" : "dimensionGrain";
+            return new VariableAnalysis(pair.Key, kind, Tables(e));
+        }).ToArray();
+        bool valid = diagnostics.All(d => d.Severity != "error");
+        bool automatic = !ambiguous && Sites.Count > 0;
+        bool explicitFilter = Bindings.Values.Any(b => b is not null && b.Kind != "scalar");
+        bool single = valid && !ambiguous && Highlights.Count > 0 && HighlightSite is not null;
+        if (!single && Evaluate is not null)
+            diagnostics.Add(Report("DAXR3011_NO_HIGHLIGHT", "No safe paired measure projection.",
+                "Use dualQuery or expose direct measures.", Evaluate.Expression.Span, "info"));
+        bool sort = valid && !ambiguous && Tops.Count <= 1 && Output is not null;
+        string tier = !valid || (!automatic && !explicitFilter && Parameters.Count == 0) ? "Incompatible"
+            : Parameters.Count == 0 ? "Canonical" : !automatic || Bindings.Values.Any(b => b?.Kind == "filterSlot")
+                ? "Parameterized" : "Hybrid";
+        Analysis = new(tier, new(valid && (automatic || explicitFilter), single, sort, sort && Tops.Count == 1),
+            variables, diagnostics.ToArray());
+    }
+
+    private void AddVariable(string name, SyntaxNode declaration, ExpressionSyntax expression)
+    {
+        if (!Variables.TryAdd(name, new(declaration, expression)))
+            diagnostics.Add(Report("DAXR2004_AMBIGUOUS_FILTER_TARGET", $"Shadowed VAR {name}.",
+                "Use unique VAR names.", declaration.Span));
+    }
+
+    private void ValidateReferences(SyntaxNode root, ModelSchema schema)
+    {
+        foreach (var n in root.DescendantNodes())
+        {
+            bool unknown = n switch
+            {
+                QualifiedNameSyntax q => !localMeasures.Contains(q.ObjectName) && Model.Column(new(q.QualifierName, q.ObjectName)) is null &&
+                    !Model.IsMeasure(q.ObjectName, q.QualifierName),
+                QuotedNameSyntax t when t.Parent is not QualifiedNameSyntax =>
+                    !schema.Tables.Any(x => Names.Equal(x.Name, t.ValueText)),
+                BracketedNameSyntax b when b.Parent is not QualifiedNameSyntax =>
+                    !locals.Contains(b.ValueText) && !localMeasures.Contains(b.ValueText) && !Model.IsMeasure(b.ValueText) &&
+                    !schema.Columns.Any(c => Names.Equal(c.Name, b.ValueText)),
+                IdentifierNameSyntax id when id.Parent is EvaluateStatementSyntax or ReturnClauseSyntax =>
+                    !Variables.ContainsKey(id.ValueText) && !schema.Tables.Any(t => Names.Equal(t.Name, id.ValueText)),
+                _ => false
+            };
+            if (unknown) diagnostics.Add(Report("DAXR1002_UNKNOWN_REFERENCE", $"Unknown model reference {n}.",
+                "Correct the reference or refresh the schema.", n.Span));
+        }
+    }
+
+    internal bool Evaluates(ExpressionSyntax e) => e.DescendantNodes().Prepend(e).Any(n => n switch
+    {
+        BracketedNameSyntax b when b.Parent is not QualifiedNameSyntax => localMeasures.Contains(b.ValueText) || Model.IsMeasure(b.ValueText)
+            || Model.Schema is null && !locals.Contains(b.ValueText),
+        QualifiedNameSyntax q => localMeasures.Contains(q.ObjectName) || Model.IsMeasure(q.ObjectName, q.QualifierName),
+        Call c => c.Function() is "CALCULATE" or "CALCULATETABLE" or "SUM" or "SUMX" or "COUNTROWS" or "AVERAGE" or "MIN" or "MAX",
+        _ => false
+    });
+
+    private static string[] Tables(ExpressionSyntax e) => e.DescendantNodes().Prepend(e)
+        .Select(n => n switch { QualifiedNameSyntax q => q.QualifierName, QuotedNameSyntax t => t.ValueText, _ => null })
+        .OfType<string>().Distinct(Names.Comparer).ToArray();
+
+    private string Hint(SyntaxNode n)
+    {
+        var trivia = Dax[n.FullSpan.Start..n.Span.Start];
+        if (trivia.Contains("@dax-interact: ignore-filters", StringComparison.Ordinal)) return "ignore";
+        return trivia.Contains("@dax-interact: filter-target", StringComparison.Ordinal) ? "target" : "";
+    }
+
+    private void Visit(ExpressionSyntax e, bool output, string hint = "")
+    {
+        if (!visited.Add(e.Span.Start)) return;
+        if (e is VariableExpressionSyntax v)
+        {
+            Visit(v.Return.Expression, output, hint);
+            return;
+        }
+        if (Hint(e) is { Length: > 0 } h) hint = h;
+        if (e is IdentifierNameSyntax id && Variables.TryGetValue(id.ValueText, out var variable))
+        {
+            Visit(variable.Expression, output, Hint(variable.Declaration) is { Length: > 0 } vh ? vh : hint);
+            return;
+        }
+        if (hint == "ignore") return;
+        if (e is not Call c)
+        {
+            if (e is QuotedNameSyntax or IdentifierNameSyntax)
+                Sites.Add(new(e, "table", false, [e is QuotedNameSyntax t ? t.ValueText : e.ToString()], hint == "target"));
+            else Ambiguous(e);
+            return;
+        }
+        var args = c.Args();
+        string kind = c.Function();
+        if (args.Length != c.ArgumentList.Arguments.Count || args.Length == 0)
+        {
+            Ambiguous(c);
+            return;
+        }
+        switch (kind)
+        {
+            case "TOPN" when args.Length >= 2:
+                Tops.Add(c);
+                Visit(args[1], output, hint);
+                return;
+            case "NATURALLEFTOUTERJOIN" when args.Length == 2:
+                Visit(args[0], false);
+                Visit(args[1], output);
+                return;
+            case "ADDMISSINGITEMS":
+                var source = args.FirstOrDefault(a => a is IdentifierNameSyntax or Call);
+                if (source is null) Ambiguous(c);
+                else Visit(source, output);
+                Sites.Add(new(c, "table", false, Tables(c), hint == "target"));
+                return;
+            case "CALCULATETABLE":
+                Sites.Add(new(c, kind, true, Tables(c), hint == "target"));
+                if (args[0] is Call inner && inner.Function() is "ROW" or "SUMMARIZECOLUMNS" or "ADDCOLUMNS")
+                    RegisterOutput(inner, output);
+                else if (args[0] is IdentifierNameSyntax variableRef && Variables.ContainsKey(variableRef.ValueText))
+                    Visit(args[0], output);
+                else if (output) Output ??= c;
+                return;
+            case "SELECTCOLUMNS":
+                RegisterOutput(c, output);
+                Visit(args[0], false);
+                if (Evaluates(c)) Sites.Add(new(c, "table", true, Tables(c), hint == "target"));
+                return;
+            case "ADDCOLUMNS":
+                if (args[0] is IdentifierNameSyntax or Call && hint != "target") Visit(args[0], false);
+                break;
+            case "SUMMARIZECOLUMNS": case "ROW": case "VALUES": case "SUMMARIZE": case "DISTINCT": break;
+            default:
+                if (hint != "target") { Ambiguous(c); return; }
+                break;
+        }
+        RegisterOutput(c, output);
+        var tables = kind == "SUMMARIZECOLUMNS"
+            ? args.TakeWhile(a => !a.IsLabel()).OfType<QualifiedNameSyntax>().Select(q => q.QualifierName)
+                .Distinct(Names.Comparer).ToArray()
+            : Tables(c);
+        Sites.Add(new(c, kind, Evaluates(c), tables, hint == "target"));
+    }
+
+    private void RegisterOutput(Call c, bool output)
+    {
+        if (!output) return;
+        Output = c;
+        foreach (var p in c.Projections())
+        {
+            if (!Aliases.TryAdd(p.Alias, p.Expression)) Ambiguous(c);
+            var expr = p.Expression is Call ignore && ignore.Function() == "IGNORE" && ignore.Args().Length == 1
+                ? ignore.Args()[0] : p.Expression;
+            if (expr is BracketedNameSyntax or QualifiedNameSyntax && Evaluates(expr))
+                Highlights.Add(p);
+        }
+        if (Highlights.Count > 0 && !Highlights.Any(p => Aliases.ContainsKey("__hl_" + p.Alias)))
+            HighlightSite = c;
+    }
+
+    private void Ambiguous(SyntaxNode node)
+    {
+        ambiguous = true;
+        diagnostics.Add(Report("DAXR2004_AMBIGUOUS_FILTER_TARGET", "Cannot infer filter scope here.",
+            "Use a filterSlot parameter or a filter-target hint.", node.Span, "warning"));
+    }
+
+    private bool Aligned(Call top)
+    {
+        var args = top.Args();
+        if (Evaluate?.OrderBy is not { } order || order.Items.Count * 2 != args.Length - 2) return false;
+        int i = 2;
+        foreach (var item in order.Items)
+        {
+            var key = item.Expression is BracketedNameSyntax alias && Aliases.TryGetValue(alias.ValueText, out var source)
+                ? source : item.Expression;
+            if (!Names.Equal(key.ToString(), args[i++].ToString())) return false;
+            bool asc = args[i++].ToString().ToUpperInvariant() is "1" or "ASC" or "TRUE";
+            if (asc == Names.Equal(item.DirectionToken.Text, "DESC")) return false;
+        }
+        return true;
+    }
+}

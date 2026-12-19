@@ -1,0 +1,175 @@
+using System.Text.Json;
+using Semanticus.Dax.Syntax;
+using Call = Semanticus.Dax.Syntax.CallExpressionSyntax;
+
+namespace DaxInteract.Core;
+
+internal sealed partial class Writer
+{
+    private readonly Dictionary<Call, HashSet<int>> removed = [];
+    private readonly HashSet<int> declarations = [];
+
+    internal Filter[] Bind(Filter[] filters)
+    {
+        var remaining = filters.ToList();
+        var values = new Dictionary<string, JsonElement>(Names.Comparer);
+        foreach (var pair in request.Parameters ?? [])
+            if (!values.TryAdd(pair.Key, pair.Value)) throw new Refusal($"Duplicate parameter @{pair.Key}.");
+        foreach (var key in values.Keys)
+            if (!plan.Parameters.Any(p => Names.Equal(p.Operand.ToString(), key))) throw new Refusal($"Unknown parameter @{key}.");
+        var groups = plan.Parameters.GroupBy(p => p.Operand.ToString(), Names.Comparer)
+            .OrderBy(g => plan.Bindings[g.Key] switch
+            {
+                { Kind: "filterSlot", Column: null, Columns: null } => 2,
+                { Kind: "filterSlot" } => 1,
+                _ => 0
+            });
+        foreach (var group in groups)
+        {
+            var name = group.Key;
+            var binding = plan.Bindings[name];
+            Field[] fields = binding.Columns ?? (binding.Column is null ? [] : [binding.Column]);
+            bool Matches(Filter filter)
+            {
+                var p = filter.Predicate;
+                if (p.Parameter is not null) return Names.Equal(p.Parameter, name);
+                if (binding.Kind == "scalar") return false;
+                if (fields.Length == 0) return binding.Kind == "filterSlot";
+                return fields.Length == p.Fields.Length && fields.Zip(p.Fields).All(pair => pair.First.Matches(pair.Second));
+            }
+            var matches = remaining.Where(Matches).ToList();
+            remaining.RemoveAll(Matches);
+            if (matches.Any(f => f.Predicate.Mode == "replace") && binding.Default is null)
+                throw new Refusal("Replacement requires a configured default.", node: group.First());
+            JsonElement? supplied = values.TryGetValue(name, out var direct) ? direct : null;
+            if (supplied is { ValueKind: JsonValueKind.Array } array && array.GetArrayLength() == 0) supplied = null;
+            if (matches.Count > 0 && supplied.HasValue) throw new Refusal($"Multiple inputs for @{name}.");
+            if (matches.Count == 0 && !supplied.HasValue)
+            {
+                if (binding.OnEmpty == "error")
+                    throw new Refusal($"Required @{name} is empty.", "DAXR2020_UNBOUND_REQUIRED_PARAMETER", group.First());
+                if (binding.OnEmpty != "elide") supplied = binding.Default;
+                if (supplied is { ValueKind: JsonValueKind.Array } defaults && defaults.GetArrayLength() == 0) supplied = null;
+                if (!supplied.HasValue && binding.OnEmpty == "useDefault")
+                    throw new Refusal($"Missing default for @{name}.", node: group.First());
+            }
+            if (binding.Kind != "scalar" && supplied is { } value)
+            {
+                var compiler = new Filters(plan.Model);
+                if (value.ValueKind == JsonValueKind.Array && fields.Length > 0)
+                    matches.Add(compiler.Compile(new("set", Columns: fields, Values: value.EnumerateArray().ToArray())));
+                else if (value.ValueKind == JsonValueKind.Object)
+                {
+                    try
+                    {
+                        matches.Add(compiler.Compile(value.Deserialize(DaxJsonContext.Default.Predicate)!));
+                    }
+                    catch (JsonException) { throw new Refusal($"Invalid predicate for @{name}.", node: group.First()); }
+                }
+                else throw new Refusal($"Expected a predicate or a list of values for @{name}.", node: group.First());
+            }
+            if (matches.Any(f => fields.Length > 0 && (fields.Length != f.Predicate.Fields.Length ||
+                fields.Zip(f.Predicate.Fields).Any(pair => !pair.First.Matches(pair.Second)))))
+                throw new Refusal("Parameter columns do not match predicate.", node: group.First());
+            foreach (var node in group)
+            {
+                if (binding.Kind == "scalar")
+                {
+                    if (matches.Count != 0 || supplied is null)
+                        throw new Refusal($"Expected a scalar for @{name}.", "DAXR2020_UNBOUND_REQUIRED_PARAMETER", node);
+                    Replace(node, Filters.Literal(supplied.Value));
+                    continue;
+                }
+                ExpressionSyntax target = node;
+                if (binding.Kind == "filterValues")
+                {
+                    var treat = node.FirstAncestorOrSelf<Call>();
+                    var args = treat?.Args() ?? [];
+                    if (treat?.Function() != "TREATAS" || fields.Length == 0 || args.Length != fields.Length + 1 ||
+                        args[0].Span != node.Span || args.Skip(1).Zip(fields).Any(pair =>
+                            pair.First is not QualifiedNameSyntax q || !pair.Second.Matches(new(q.QualifierName, q.ObjectName))))
+                        throw new Refusal("filterValues must supply TREATAS for the configured columns.", node: node);
+                    target = treat;
+                }
+                if (matches.Count == 0) { Elide(target); continue; }
+                if (binding.Kind != "filterSlot" && matches.Count > 1)
+                    throw new Refusal("Use filterSlot for multiple predicates.", node: node);
+                if (binding.Kind == "filterValues")
+                {
+                    if (matches[0].Constructor is not { } list || matches[0].Predicate.Mode == "nonVisual")
+                        throw new Refusal("filterValues requires an included set.", node: node);
+                    Replace(node, list);
+                }
+                else
+                {
+                    var parent = FilterParent(target);
+                    if (binding.Kind == "filterSlot" && parent is null ||
+                        matches.Any(f => f.Predicate.Mode == "nonVisual") && parent?.Function() != "SUMMARIZECOLUMNS")
+                        throw new Refusal("Expected a compatible filter argument slot.", node: node);
+                    if (parent is null && target.Parent is not (VariableDeclarationSyntax or QueryVariableDefinitionSyntax))
+                        throw new Refusal("Unsafe filter table location.", node: node);
+                    Replace(node, string.Join(", ", matches.Select(f =>
+                        parent is null ? f.Expression : f.Apply(f.Expression))));
+                }
+            }
+        }
+        foreach (var (call, indexes) in removed)
+        {
+            var list = call.ArgumentList.Arguments;
+            if (indexes.Count == list.Count) throw new Refusal("Cannot remove every argument.", node: call);
+            bool retained = false;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (i > 0 && (!retained || indexes.Contains(i)))
+                {
+                    var comma = list.GetSeparator(i - 1).Span;
+                    edits.Add((comma.Start, comma.End, ""));
+                }
+                if (indexes.Contains(i)) Replace(list[i], "");
+                else retained = true;
+            }
+        }
+        foreach (var v in plan.Tree.Root.DescendantNodes().OfType<VariableExpressionSyntax>())
+            if (v.Declarations.All(d => declarations.Contains(d.Span.Start)))
+                edits.Add((v.Return.ReturnKeyword.Span.Start, v.Return.ReturnKeyword.Span.End, ""));
+        return remaining.ToArray();
+    }
+
+    private static Call? FilterParent(ExpressionSyntax e)
+    {
+        if (e.Parent is not ArgumentSyntax { Parent.Parent: Call call }) return null;
+        var args = call.Args();
+        int index = Array.FindIndex(args, a => a.Span.Start == e.Span.Start);
+        return call.Function() switch
+        {
+            "CALCULATETABLE" or "CALCULATE" when index > 0 => call,
+            "SUMMARIZECOLUMNS" when index >= 0 && !args.Take(index).Any(a => a.IsLabel()) => call,
+            _ => null
+        };
+    }
+
+    private void Elide(ExpressionSyntax target)
+    {
+        while (target.Parent is ArgumentSyntax { Parent.Parent: Call wrapper } &&
+            wrapper.Function() is "KEEPFILTERS" or "NONVISUAL") target = wrapper;
+        if (FilterParent(target) is { } call)
+        {
+            if (!removed.TryGetValue(call, out var indexes)) removed[call] = indexes = [];
+            indexes.Add(Array.FindIndex(call.Args(), a => a.Span.Start == target.Span.Start));
+            return;
+        }
+        if (target.Parent is VariableDeclarationSyntax or QueryVariableDefinitionSyntax)
+        {
+            var declaration = target.Parent;
+            if (!declarations.Add(declaration.Span.Start)) throw new Refusal("Circular parameter binding.", node: target);
+            var name = plan.Variables.Single(pair => pair.Value.Declaration.Span.Start == declaration.Span.Start).Key;
+            foreach (var use in plan.Tree.Root.DescendantNodes().OfType<IdentifierNameSyntax>()
+                .Where(i => Names.Equal(i.ValueText, name) && i.Parent is not PrefixUnaryExpressionSyntax))
+                Elide(use);
+            Replace(declaration, "");
+            return;
+        }
+        throw new Refusal("Cannot elide a non-filter argument.", "DAXR2020_UNBOUND_REQUIRED_PARAMETER", target,
+            "Supply a default or use the parameter only in filter arguments.");
+    }
+}
