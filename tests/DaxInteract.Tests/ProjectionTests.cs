@@ -174,6 +174,64 @@ public partial class EngineTests
         Assert.Contains(shared.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
     }
 
+    [Theory]
+    [InlineData("LASTDATE('Invoices'[Billing Date])", "ROW(\"Days\", COUNTROWS(d))")]
+    [InlineData("FIRSTNONBLANK('Invoices'[Billing Date], [Net sales EUR])", "ROW(\"Days\", COUNTROWS(d))")]
+    [InlineData("LASTNONBLANK('Trend Date'[Month Start], [Net sales EUR])", "ROW(\"Sales\", CALCULATE([Net sales EUR], d))")]
+    public void SingleCellTablesRetainLineage(string expression, string output)
+    {
+        var dax = Success($"EVALUATE VAR d = {expression} RETURN {output}", Account).Dax;
+        Assert.Contains($"VAR d = CALCULATETABLE({expression}, KEEPFILTERS(", dax);
+    }
+
+    [Fact]
+    public void FirstDateFilterRemainsATable()
+    {
+        const string query = "DEFINE VAR fd = FIRSTDATE('Trend Date'[Month Start]) EVALUATE CALCULATETABLE(Invoices, fd)";
+        var dax = Success(query, Account with { Filters = [DateFilter] }).Dax;
+        Assert.Contains("VAR fd = CALCULATETABLE(FIRSTDATE('Trend Date'[Month Start]), KEEPFILTERS(", dax);
+    }
+
+    [Fact]
+    public void ProjectedCountInheritsForcedTopTarget()
+    {
+        const string query = """
+            EVALUATE VAR n = IF(HASONEVALUE('Account'[Account Type]), 1, 5)
+            -- @dax-interact: filter-target
+            VAR top = TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)
+            RETURN SELECTCOLUMNS(top, "K", 'Account'[Key], "N", n)
+            """;
+        var result = Success(query, Account);
+        Assert.Equal(2, result.AppliedStrategy.InjectedSites);
+        Assert.Contains("VAR n = CALCULATE(IF(HASONEVALUE('Account'[Account Type]), 1, 5), KEEPFILTERS(__ix_f1))", result.Dax);
+    }
+
+    [Fact]
+    public void ProjectedNestedCountIsRegisteredAfterTopTraversal()
+    {
+        const string query = """
+            EVALUATE VAR n = (VAR k = 1 RETURN IF(HASONEVALUE('Account'[Account Type]), k, 5))
+            RETURN SELECTCOLUMNS(TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC), "K", 'Account'[Key], "N", n)
+            """;
+        var result = Success(query, Account);
+        Assert.Equal("ok", result.Status);
+        Assert.Contains("VAR n = CALCULATE((VAR k = 1 RETURN IF(HASONEVALUE('Account'[Account Type]), k, 5)), KEEPFILTERS(__ix_f1))", result.Dax);
+    }
+
+    [Theory]
+    [InlineData("CALCULATETABLE(Invoices, FILTER(t, [X] > 100))")]
+    [InlineData("ROW(\"Rows\", COUNTROWS(t), \"Sales\", [Net sales EUR])")]
+    public void EarlierRowScopedScalarDoesNotAcquireContextTransition(string output)
+    {
+        var query = $"""
+            EVALUATE VAR t = ADDCOLUMNS(VALUES('Account'[Key]), "X", VAR total = SUM('Invoices'[Net Invoice Value]) RETURN total)
+            RETURN {output}
+            """;
+        var dax = Success(query, Account).Dax;
+        Assert.Contains("VAR total = SUM('Invoices'[Net Invoice Value]) RETURN total", dax);
+        Assert.Contains("KEEPFILTERS(", dax);
+    }
+
     [Fact]
     public void SharedMembershipListsDoNotExpandExponentially()
     {
@@ -203,6 +261,7 @@ public partial class EngineTests
     [Theory]
     [InlineData("CALCULATETABLE(-- @dax-interact: ignore-filters\n VAR n = COUNTROWS(VALUES('Account'[Account Type])) RETURN ADDCOLUMNS(TOPN(n, VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start], ASC), \"Sales\", [Net sales EUR]))")]
     [InlineData("ADDCOLUMNS(/* @dax-interact: ignore-filters */ VAR k = COUNTROWS(VALUES('Account'[Account Type])) RETURN TOPN(k, VALUES('Account'[Key]), 'Account'[Key], ASC), \"Sales\", [Net sales EUR])")]
+    [InlineData("\n-- @dax-interact: filter-target\nADDCOLUMNS(/* @dax-interact: ignore-filters */ VAR k = COUNTROWS(VALUES('Account'[Account Type])) RETURN TOPN(k, VALUES('Account'[Key]), 'Account'[Key], ASC), \"Sales\", [Net sales EUR])")]
     public void IgnoredLocalCountCannotInheritEnclosingHighlight(string output)
     {
         foreach (var mode in new[] { "dualQuery", "highlightOnly" })

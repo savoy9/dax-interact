@@ -66,6 +66,7 @@ internal sealed class Plan
     internal readonly HashSet<TextSpan> SharedTopCountTables = [];
     private readonly HashSet<TextSpan> countOnlyExpressions = [];
     private readonly Dictionary<int, bool> topCountVariables = [];
+    private readonly HashSet<int> requiredScalars = [];
     private readonly Dictionary<int, VariableDeclarationSyntax> localCountVariables = [];
     internal bool TopAfterOutput { get; private set; }
     private readonly HashSet<string> locals = new(Names.Comparer);
@@ -163,7 +164,8 @@ internal sealed class Plan
                     if (OrderEvaluates(item.Expression))
                         Sites.Add(new(item.Expression, "ranking", true, [], false));
                 }
-            foreach (var variable in Variables.Values) RegisterScalar(variable);
+            foreach (var variable in Variables.Values)
+                RegisterScalar(variable, required: requiredScalars.Contains(variable.Expression.Span.Start));
             if (localCountVariables.Count > 0 || OutputRanks.Count > 0 || topCountVariables.Count > 0)
                 ClassifyTopVariables();
             foreach (var site in Sites)
@@ -243,8 +245,7 @@ internal sealed class Plan
             value is Call unknown && !Aggregate(unknown.Function()) &&
             unknown.Function() is not ("CALCULATE" or "COALESCE" or "IF" or "EDATE" or "DATE" or "DIVIDE" or "ROUND"
                 or "SELECTEDVALUE" or "HASONEVALUE" or "HASONEFILTER" or "ISFILTERED" or "ISCROSSFILTERED" or "ISINSCOPE" or "SWITCH"
-                or "CONTAINS" or "CONTAINSROW" or "ISEMPTY" or "FIRSTDATE" or "LASTDATE" or "FIRSTNONBLANK"
-                or "LASTNONBLANK" or "FIRSTNONBLANKVALUE" or "LASTNONBLANKVALUE"))
+                or "CONTAINS" or "CONTAINSROW" or "ISEMPTY" or "FIRSTNONBLANKVALUE" or "LASTNONBLANKVALUE"))
         {
             if (evaluates || count || required) Ambiguous(expr);
             return;
@@ -434,7 +435,7 @@ internal sealed class Plan
         return e is QuotedNameSyntax ||
         e is IdentifierNameSyntax id && Model.Schema?.Tables.Any(t => Names.Equal(t.Name, id.ValueText)) == true ||
         e is Call fn && (IsFilterModifier(fn) || fn.Function() is "CALCULATETABLE" or "ADDCOLUMNS" or "SELECTCOLUMNS"
-            or "CROSSJOIN" or "EXCEPT" or "INTERSECT"
+            or "CROSSJOIN" or "EXCEPT" or "INTERSECT" or "FIRSTDATE" or "LASTDATE" or "FIRSTNONBLANK" or "LASTNONBLANK"
             or "SUMMARIZECOLUMNS" or "SUMMARIZE" or "ROW" or "TOPN" or "FILTER" or "TREATAS"
             or "ADDMISSINGITEMS" or "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" or "UNION" or "VALUES" or "DISTINCT"
             or "GENERATESERIES" or "CALENDAR" or "CALENDARAUTO" or "DATATABLE");
@@ -701,11 +702,21 @@ internal sealed class Plan
             case "SUMMARIZE":
             case "DISTINCT":
                 if (hint != "target") VisitInput(args[0], trackTop && kind != "SUMMARIZE");
+                else
+                {
+                    // A forced target skips input inference, but cannot change nested row limits.
+                    foreach (var top in args[0].DescendantNodes().Prepend(args[0]).OfType<Call>())
+                        if (top.Function() == "TOPN" && top.Args() is [var count, _, ..])
+                            VisitTopCount(top, count, false);
+                }
                 // An enclosing CALCULATETABLE may later remove this injection site.
                 MarkGrain(args[0], c);
                 break;
             case "SUMMARIZECOLUMNS":
                 foreach (var arg in args.TakeWhile(a => !a.IsLabel())) VisitTableDependencies(arg);
+                break;
+            case "FIRSTDATE" or "LASTDATE" or "FIRSTNONBLANK" or "LASTNONBLANK":
+                foreach (var arg in args) VisitTableDependencies(arg);
                 break;
             case "ROW":
             case "VALUES":
@@ -754,6 +765,11 @@ internal sealed class Plan
         VisitTableDependencies(input);
     }
 
+    private static bool Encloses(VariableDeclarationSyntax local, SyntaxNode node) =>
+        local.Parent is VariableExpressionSyntax scope &&
+        scope.Span.Start <= node.Span.Start && node.Span.End <= scope.Span.End &&
+        local.Span.End <= node.Span.Start;
+
     // Inline table operations inherit the enclosing context; pre-evaluated VARs do not.
     private void VisitTableDependencies(ExpressionSyntax input, bool registerLocals = true)
     {
@@ -762,7 +778,7 @@ internal sealed class Plan
             if (!IsTable(dep.Expression))
             {
                 if (registerLocals && dep.Declaration is VariableDeclarationSyntax local &&
-                    !InQueryChain(local) && local.Span.End <= input.Span.Start)
+                    !InQueryChain(local) && Encloses(local, input))
                     RegisterScalar(dep, required: true);
                 continue;
             }
@@ -804,8 +820,12 @@ internal sealed class Plan
             if (computed is not null && References(expr, computed)) complete = false;
             foreach (var dependency in Dependencies(expr, includeLocals: true, skipIgnored: true))
             {
-                bool outerLocal = dependency.Declaration is VariableDeclarationSyntax local && !InQueryChain(local);
-                if (outerLocal && dependency.Declaration.Span.End > c.Span.Start) continue;
+                bool outerLocal = false;
+                if (dependency.Declaration is VariableDeclarationSyntax local && !InQueryChain(local))
+                {
+                    if (!Encloses(local, c)) continue;
+                    outerLocal = true;
+                }
                 var value = Unwrap(dependency.Expression);
                 if (IsTable(value))
                 {
@@ -820,7 +840,8 @@ internal sealed class Plan
                 else
                 {
                     bool readsContext = ReadsFilterContext(value);
-                    if (outerLocal || readsContext) RegisterScalar(dependency, required: true);
+                    if (outerLocal) RegisterScalar(dependency, required: true);
+                    else if (readsContext) requiredScalars.Add(dependency.Expression.Span.Start);
                     if (Evaluates(value) || readsContext) complete = false;
                 }
             }
