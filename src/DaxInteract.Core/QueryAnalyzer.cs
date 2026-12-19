@@ -62,6 +62,10 @@ internal sealed class Plan
     internal readonly Dictionary<int, int> RankOnlyOwners = [];
     internal readonly HashSet<int> GrainScalars = [];
     internal readonly HashSet<TextSpan> InlineTopCounts = [];
+    internal readonly HashSet<TextSpan> GrainTableSpans = [];
+    internal readonly HashSet<TextSpan> SharedTopCountTables = [];
+    private readonly HashSet<TextSpan> countOnlyExpressions = [];
+    private readonly HashSet<int> topCountVariables = [];
     internal bool TopAfterOutput { get; private set; }
     private readonly HashSet<string> locals = new(Names.Comparer);
     private readonly HashSet<string> localMeasures = new(Names.Comparer);
@@ -167,7 +171,7 @@ internal sealed class Plan
                     if (OrderEvaluates(item.Expression))
                         Sites.Add(new(item.Expression, "ranking", true, [], false));
                 }
-            if (OutputRanks.Count > 0 && Variables.Count > 0) FindRankOnlyVariables();
+            if (Variables.Count > 0 && (OutputRanks.Count > 0 || topCountVariables.Count > 0)) ClassifyTopVariables();
             foreach (var site in Sites)
             {
                 if (site.Kind == "SUMMARIZECOLUMNS")
@@ -231,7 +235,7 @@ internal sealed class Plan
         return declaration is QueryVariableDefinitionSyntax;
     }
 
-    private void FindRankOnlyVariables()
+    private void ClassifyTopVariables()
     {
         Dictionary<int, TextSpan> rankOnly = [];
         var uses = Tree.Root.DescendantNodes().OfType<IdentifierNameSyntax>()
@@ -241,9 +245,16 @@ internal sealed class Plan
         foreach (var (name, variable) in Variables.OrderByDescending(pair => pair.Value.Declaration.Span.Start))
         {
             if (!uses.Contains(name)) continue;
+            var span = variable.Expression.Span;
             if (uses[name].All(id => id.Ancestors().Prepend(id).OfType<ExpressionSyntax>()
                 .Any(e => OutputRanks.ContainsKey(e.Span.Start) || rankOnly.ContainsKey(e.Span.Start))))
-                rankOnly.Add(variable.Expression.Span.Start, variable.Expression.Span);
+                rankOnly.Add(span.Start, span);
+            if (!topCountVariables.Contains(span.Start)) continue;
+            bool countOnly = uses[name].All(id => id.Ancestors().Prepend(id).OfType<ExpressionSyntax>()
+                .Any(e => countOnlyExpressions.Contains(e.Span)));
+            if (countOnly) countOnlyExpressions.Add(span);
+            if (IsTable(variable.Expression))
+                (countOnly ? GrainTableSpans : SharedTopCountTables).Add(span);
         }
         foreach (var site in Sites)
             foreach (var owner in rankOnly.Values)
@@ -389,8 +400,7 @@ internal sealed class Plan
                     !schema.Columns.Any(c => Names.Equal(c.Name, b.ValueText)),
                 IdentifierNameSyntax id when !InDefinition(id) && IsTableReference(ConsumerExpression(id)) =>
                     !Variables.ContainsKey(id.ValueText) && !schema.Tables.Any(t => Names.Equal(t.Name, id.ValueText)) &&
-                    !id.Ancestors().OfType<VariableExpressionSyntax>().Any(scope => scope.Declarations.Any(d =>
-                        d.Span.End <= id.Span.Start && Names.Equal(d.Identifier.ValueText, id.ValueText))),
+                    LocalDeclaration(id) is null,
                 _ => false
             };
             if (unknown) diagnostics.Add(Report("DAXR1002_UNKNOWN_REFERENCE", $"Unknown model reference {n}.",
@@ -439,7 +449,7 @@ internal sealed class Plan
             QualifiedNameSyntax q => q.QualifierName,
             QuotedNameSyntax t => t.ValueText,
             IdentifierNameSyntax id when id.Parent is not (Call or QualifiedNameSyntax or PrefixUnaryExpressionSyntax { OperatorToken.Text: "@" })
-                && !Variables.ContainsKey(id.ValueText) => id.ValueText,
+                && !Variables.ContainsKey(id.ValueText) && LocalDeclaration(id) is null => id.ValueText,
             _ => null
         })
         .OfType<string>().Distinct(Names.Comparer).ToArray();
@@ -449,6 +459,40 @@ internal sealed class Plan
         var trivia = Dax[n.FullSpan.Start..n.Span.Start];
         if (trivia.Contains("@dax-interact: ignore-filters", StringComparison.Ordinal)) return "ignore";
         return trivia.Contains("@dax-interact: filter-target", StringComparison.Ordinal) ? "target" : "";
+    }
+
+    private static VariableDeclarationSyntax? LocalDeclaration(IdentifierNameSyntax id) =>
+        id.Ancestors().OfType<VariableExpressionSyntax>().SelectMany(scope => scope.Declarations)
+            .FirstOrDefault(d => Names.Equal(d.Identifier.ValueText, id.ValueText) && Visible(id, d));
+
+    private void VisitTopCount(Call top, ExpressionSyntax count, bool forced)
+    {
+        VisitTableDependencies(count);
+        MarkGrain(count, top);
+        countOnlyExpressions.Add(count.Span);
+        foreach (var dependency in Dependencies(count)) topCountVariables.Add(dependency.Expression.Span.Start);
+        if (Hint(count) == "ignore") return;
+
+        var pending = new Stack<ExpressionSyntax>();
+        HashSet<int> seen = [];
+        pending.Push(count);
+        while (pending.TryPop(out var expression))
+        {
+            foreach (var id in expression.DescendantNodes().Prepend(expression).OfType<IdentifierNameSyntax>())
+            {
+                var local = LocalDeclaration(id);
+                if (local is null || InQueryChain(local) || !seen.Add(local.Span.Start)) continue;
+                if (Evaluates(local.Initializer) || Tables(local.Initializer).Length > 0)
+                    InlineTopCounts.Add(local.Initializer.Span);
+                pending.Push(local.Initializer);
+            }
+        }
+        var tables = Tables(count);
+        bool evaluates = Evaluates(count);
+        if (!evaluates && tables.Length == 0) return;
+        Sites.Add(new(count, "scalar", evaluates, tables, forced));
+        GrainScalars.Add(count.Span.Start);
+        InlineTopCounts.Add(count.Span);
     }
 
     private void Visit(ExpressionSyntax e, bool output, string hint = "", bool trackTop = true)
@@ -485,14 +529,7 @@ internal sealed class Plan
         switch (kind)
         {
             case "TOPN" when args.Length >= 2:
-                VisitTableDependencies(args[0]);
-                MarkGrain(args[0], c);
-                if (Evaluates(args[0]) && Hint(args[0]) != "ignore")
-                {
-                    Sites.Add(new(args[0], "scalar", true, Tables(args[0]), hint == "target"));
-                    GrainScalars.Add(args[0].Span.Start);
-                    InlineTopCounts.Add(args[0].Span);
-                }
+                VisitTopCount(c, args[0], hint == "target");
                 if (trackTop)
                 {
                     if (!Tops.Any(t => t.Span == c.Span)) Tops.Add(c);

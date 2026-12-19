@@ -111,6 +111,81 @@ public partial class EngineTests
     [Theory]
     [InlineData("dualQuery")]
     [InlineData("highlightOnly")]
+    public void TopCountOnlyTableKeepsBaselineRows(string mode)
+    {
+        const string query = """
+            EVALUATE VAR typesSeen = VALUES('Account'[Account Type])
+            VAR n = COUNTROWS(typesSeen)
+            RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)
+            """;
+        var result = Success(query, new(Highlights: Account.Filters, HighlightMode: mode));
+        var dax = result.HighlightDax ?? result.Dax;
+        Assert.Contains("VAR typesSeen = VALUES('Account'[Account Type])", dax);
+        Assert.Contains("VAR n = COUNTROWS(typesSeen)", dax);
+        Assert.Contains("TOPN(n, CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_hl1))", dax);
+        var filtered = Success(query, Account).Dax;
+        Assert.Contains("VAR typesSeen = CALCULATETABLE(VALUES('Account'[Account Type]), KEEPFILTERS(", filtered);
+        Assert.Contains("VAR n = CALCULATE(COUNTROWS(typesSeen), KEEPFILTERS(", filtered);
+    }
+
+    [Theory]
+    [InlineData("dualQuery")]
+    [InlineData("highlightOnly")]
+    public void SharedTopCountTableCannotBeHighlighted(string mode)
+    {
+        const string query = """
+            EVALUATE VAR rows = VALUES('Account'[Key])
+            VAR n = COUNTROWS(rows)
+            RETURN TOPN(n, rows, 'Account'[Key], ASC)
+            """;
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: mode), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET" &&
+            d.FixHint == "Use a separate table VAR for the TOPN count.");
+        Assert.Contains("VAR rows = CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(", Success(query, Account).Dax);
+    }
+
+    [Theory]
+    [InlineData("IF(HASONEVALUE('Account'[Account Type]), 1, 10)")]
+    [InlineData("IF(ISFILTERED('Account'[Account Type]), 1, 10)")]
+    [InlineData("IF(ISCROSSFILTERED('Account'[Account Type]), 1, 10)")]
+    [InlineData("SELECTEDVALUE('Account'[Key], 10)")]
+    public void ContextSensitiveCountRejectsEnclosingHighlightButAllowsPairs(string count)
+    {
+        var query = $"""EVALUATE ADDCOLUMNS(TOPN({count}, VALUES('Account'[Key]), 'Account'[Key], ASC), "Sales", [Net sales EUR])""";
+        var request = new InteractionRequest(Highlights: Account.Filters, HighlightMode: "dualQuery");
+        var result = DaxRewriter.Rewrite(query, request, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+        var paired = Success(query, request with { HighlightMode = "singleQuery" });
+        Assert.Contains($"TOPN({count}, VALUES(", paired.Dax);
+        Assert.Contains("\"__hl_Sales\", CALCULATE([Net sales EUR], KEEPFILTERS(", paired.Dax);
+        Assert.Contains($"TOPN(CALCULATE({count}, KEEPFILTERS(", Success(query, Account).Dax);
+    }
+
+    [Theory]
+    [InlineData("VAR n = COUNTROWS(VALUES('Account'[Account Type]))")]
+    [InlineData("VAR sizeValue = COUNTROWS(VALUES('Account'[Account Type])) VAR n = sizeValue")]
+    public void LocalCountInsideProjectionIsNotIsolatedFromHighlights(string declaration)
+    {
+        var query = $"""EVALUATE SELECTCOLUMNS({declaration} RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC), "K", 'Account'[Key])""";
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET" &&
+            d.FixHint == "Extract the TOPN count into a query-level VAR.");
+    }
+
+    [Fact]
+    public void LocalConstantCountIsNotAContextSensitiveTableReference()
+    {
+        const string query = """EVALUATE ADDCOLUMNS(VAR n = 2 + 3 RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC), "Sales", [Net sales EUR])""";
+        var result = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"));
+        Assert.Contains("VAR n = 2 + 3 RETURN TOPN(n, CALCULATETABLE(", result.HighlightDax);
+    }
+
+    [Theory]
+    [InlineData("dualQuery")]
+    [InlineData("highlightOnly")]
     public void EnclosingHighlightRequiresExtractedTopCount(string mode)
     {
         const string count = "COUNTROWS(VALUES('Account'[Account Type]))";
@@ -119,7 +194,7 @@ public partial class EngineTests
         var refused = DaxRewriter.Rewrite(query, request, Schema);
         Assert.Null(refused.Dax);
         Assert.Contains(refused.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET" &&
-            d.FixHint == "Extract the TOPN count into a VAR.");
+            d.FixHint == "Extract the TOPN count into a query-level VAR.");
         var extracted = query.Replace(count, "n").Replace("EVALUATE", $"EVALUATE VAR n = {count} RETURN");
         var result = Success(extracted, request);
         Assert.Contains($"VAR n = {count} RETURN", result.HighlightDax ?? result.Dax);

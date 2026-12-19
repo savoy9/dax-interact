@@ -228,11 +228,17 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             if (p.Mode == "nonVisual") targets = targets.Where(t => t.Kind == "SUMMARIZECOLUMNS").ToArray();
             if (highlight)
             {
-                targets = targets.Where(t => t.Kind != "scalar" || !plan.GrainScalars.Contains(t.Node.Span.Start)).ToArray();
+                targets = targets.Where(t => (t.Kind != "scalar" || !plan.GrainScalars.Contains(t.Node.Span.Start)) &&
+                    !plan.GrainTableSpans.Any(span => span.Start <= t.Node.Span.Start && t.Node.Span.End <= span.End)).ToArray();
                 foreach (var target in targets)
+                {
+                    if (plan.SharedTopCountTables.Any(span => span.Start <= target.Node.Span.Start && target.Node.Span.End <= span.End))
+                        throw new Refusal("Highlight would alter a table shared with the TOPN count.",
+                            "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Use a separate table VAR for the TOPN count.");
                     if (plan.InlineTopCounts.Any(count => target.Node.Span.Start <= count.Start && count.End <= target.Node.Span.End))
                         throw new Refusal("Highlight would alter an inline TOPN count expression.",
-                            "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Extract the TOPN count into a VAR.");
+                            "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Extract the TOPN count into a query-level VAR.");
+                }
             }
             if (targets.Length == 0 || !forced && plan.Analysis.Diagnostics.Any(d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET"))
                 throw MissingTarget();
