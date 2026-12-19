@@ -24,12 +24,21 @@ internal sealed partial class Writer
         if (!plan.Analysis.Capabilities.DynamicSort || plan.Output is not { } output)
             throw new Refusal("Cannot identify a unique sortable result.", "DAXR2030_SORT", evaluate);
         List<string> outer = [], inner = [];
+        bool usedRankingFilters = false;
+        string FilterRank(string expression)
+        {
+            usedRankingFilters = true;
+            Injected++;
+            return $"CALCULATE({expression}, {string.Join(", ", rankingFilters)})";
+        }
+
         HashSet<string> resolvedKeys = new(Names.Comparer);
         foreach (var key in keys)
         {
             if (key is null) throw new Refusal("Missing sort key.", "DAXR2030_SORT", output);
             string direction = Filters.Direction(key.Direction);
             string source, projected;
+            bool filterSource = false;
             Field? field = key.Column;
             if (key.Alias is { } alias && field is null && plan.Aliases.TryGetValue(alias, out var expr))
             {
@@ -38,8 +47,8 @@ internal sealed partial class Writer
                 ValidateRankSource(expr);
                 source = RenderExpression(expr);
                 field = FieldOf(expr);
-                if (!plan.TopAfterOutput && rankingFilters.Count != 0 && plan.Tops.SingleOrDefault() is { } cap && plan.RankEvaluates(expr, cap))
-                    source = $"CALCULATE({source}, {string.Join(", ", rankingFilters)})";
+                filterSource = !plan.TopAfterOutput && rankingFilters.Count != 0 &&
+                    plan.Tops.SingleOrDefault() is { } cap && plan.RankEvaluates(expr, cap);
             }
             else if (field is not null && key.Alias is null)
             {
@@ -96,6 +105,7 @@ internal sealed partial class Writer
             }
             if (!resolvedKeys.Add(field?.Dax ?? projected)) continue;
             if (plan.TopAfterOutput) source = projected;
+            else if (filterSource) source = FilterRank(source);
             keyTypes.Add(TypeOf(field));
             outer.Add($"{projected} {direction}");
             inner.Add($"{source}, {direction}");
@@ -115,9 +125,9 @@ internal sealed partial class Writer
                     var rank = args[2 + i * 2].WithoutIgnore();
                     string source = RenderExpression(rank);
                     if (rankingFilters.Count > 0 && plan.RankEvaluates(rank, top))
-                        source = $"CALCULATE({source}, {string.Join(", ", rankingFilters)})";
+                        source = FilterRank(source);
                     if (rankingFilters.Count > 0 && plan.OrderEvaluates(key.Expression))
-                        projected = $"CALCULATE({projected}, {string.Join(", ", rankingFilters)})";
+                        projected = FilterRank(projected);
                     outer.Add($"{projected} {dir}");
                     inner.Add($"{source}, {dir}");
                     keyTypes.Add(TypeOf(field));
@@ -128,6 +138,7 @@ internal sealed partial class Writer
             edits.RemoveAll(e => e.Start > start && e.End <= end);
             edits.Add((start, end, ", " + string.Join(", ", inner)));
         }
+        if (requiresRankingTarget && !usedRankingFilters) throw MissingTarget();
         string clause = "ORDER BY " + string.Join(", ", outer);
         if (order is null) Insert(cursorPosition, "\n" + clause);
         else

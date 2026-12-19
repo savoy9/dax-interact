@@ -261,10 +261,10 @@ internal sealed class Plan
             var args = call.Args();
             IEnumerable<ExpressionSyntax>? inputs = call.Function() switch
             {
-                "ADDCOLUMNS" or "SELECTCOLUMNS" or "DISTINCT" => args.Take(1),
+                "ADDCOLUMNS" or "DISTINCT" => args.Take(1),
                 "SUMMARIZECOLUMNS" or "SUMMARIZE" or "ROW" => args.TakeWhile(a => !a.IsLabel()),
                 "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" or "ADDMISSINGITEMS" => args,
-                "TOPN" => args.Skip(1).Take(1),
+                "SELECTCOLUMNS" or "TOPN" => args,
                 _ => null
             };
             if (inputs is not null)
@@ -288,9 +288,13 @@ internal sealed class Plan
         return expression;
     }
 
-    private bool IsTable(ExpressionSyntax expression)
+    private bool IsTable(ExpressionSyntax expression, HashSet<int>? seen = null)
     {
         var e = Unwrap(expression);
+        if (e is VariableExpressionSyntax scope) return IsTable(scope.Return.Expression, seen);
+        if (e is IdentifierNameSyntax alias && Variables.TryGetValue(alias.ValueText, out var variable) &&
+            Visible(alias, variable.Declaration))
+            return (seen ??= []).Add(e.Span.Start) && IsTable(variable.Expression, seen);
         return e is QuotedNameSyntax ||
         e is IdentifierNameSyntax id && Model.Schema?.Tables.Any(t => Names.Equal(t.Name, id.ValueText)) == true ||
         e is Call fn && fn.Function() is "CALCULATETABLE" or "ADDCOLUMNS" or "SELECTCOLUMNS"
@@ -331,9 +335,7 @@ internal sealed class Plan
                 BracketedNameSyntax b when b.Parent is not QualifiedNameSyntax =>
                     !locals.Contains(b.ValueText) && !localMeasures.Contains(b.ValueText) && !Model.IsMeasure(b.ValueText) &&
                     !schema.Columns.Any(c => Names.Equal(c.Name, b.ValueText)),
-                IdentifierNameSyntax id when !InDefinition(id) && (ConsumerExpression(id).Parent is EvaluateStatementSyntax ||
-                    id.Parent is ArgumentSyntax { Parent.Parent: Call parent } && parent.Function() == "CALCULATETABLE" &&
-                    parent.Args().FirstOrDefault()?.Span == id.Span) =>
+                IdentifierNameSyntax id when !InDefinition(id) && IsTableReference(ConsumerExpression(id)) =>
                     !Variables.ContainsKey(id.ValueText) && !schema.Tables.Any(t => Names.Equal(t.Name, id.ValueText)),
                 _ => false
             };
@@ -341,6 +343,10 @@ internal sealed class Plan
                 "Correct the reference or refresh the schema.", n.Span));
         }
     }
+
+    private static bool IsTableReference(ExpressionSyntax use) => use.Parent is EvaluateStatementSyntax ||
+        use.Parent is ArgumentSyntax { Parent.Parent: Call parent } && parent.Function() == "CALCULATETABLE" &&
+        parent.Args().FirstOrDefault()?.Span == use.Span;
 
     internal bool Evaluates(ExpressionSyntax e, Func<string, bool>? isAlias = null) => e.DescendantNodes().Prepend(e).Any(n => n switch
     {
@@ -420,10 +426,11 @@ internal sealed class Plan
             case "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" when args.Length == 2:
                 Visit(args[0], false, trackTop: trackTop);
                 Visit(args[1], output, trackTop: trackTop);
-                if (output && ComputedColumns(args[0]).Count > 0) HighlightSite = null;
+                if (output && (ComputedColumns(args[0]).Count > 0 ||
+                    Highlights.Any(p => HasAlias(args[0], "__hl_" + p.Alias, [])))) HighlightSite = null;
                 return;
             case "ADDMISSINGITEMS":
-                var source = args.FirstOrDefault(a => a is IdentifierNameSyntax or Call);
+                var source = args.FirstOrDefault(IsMissingItemsSource);
                 if (source is null) Ambiguous(c);
                 else Visit(source, output, trackTop: trackTop);
                 Sites.Add(new(c, kind, false, args.Where(a => a != source).SelectMany(Tables)
@@ -448,11 +455,15 @@ internal sealed class Plan
             case "ADDCOLUMNS":
                 if (Unwrap(args[0]) is IdentifierNameSyntax or Call && hint != "target") Visit(args[0], false, trackTop: trackTop);
                 break;
+            case "SUMMARIZE":
+            case "DISTINCT":
+                if (hint != "target" && (Unwrap(args[0]) is Call or VariableExpressionSyntax ||
+                    Unwrap(args[0]) is IdentifierNameSyntax idRef && Variables.ContainsKey(idRef.ValueText)))
+                    Visit(args[0], false, trackTop: trackTop);
+                break;
             case "SUMMARIZECOLUMNS":
             case "ROW":
             case "VALUES":
-            case "SUMMARIZE":
-            case "DISTINCT":
             case "CALENDAR":
             case "CALENDARAUTO":
             case "DATATABLE":
@@ -528,6 +539,9 @@ internal sealed class Plan
         names.Count > 0 && expr.DescendantNodes().Prepend(expr).OfType<BracketedNameSyntax>()
             .Any(b => b.Parent is not QualifiedNameSyntax && names.Contains(b.ValueText));
 
+    private static bool IsMissingItemsSource(ExpressionSyntax arg) =>
+        Unwrap(arg) is IdentifierNameSyntax or Call or VariableExpressionSyntax;
+
     private IEnumerable<Call> ProjectionLineage(ExpressionSyntax input)
     {
         HashSet<int> seen = [];
@@ -550,7 +564,7 @@ internal sealed class Plan
             {
                 case "TOPN" when args.Length >= 2: input = args[1]; break;
                 case "CALCULATETABLE" or "FILTER" or "DISTINCT" when args.Length > 0: input = args[0]; break;
-                case "ADDMISSINGITEMS" when args.FirstOrDefault(a => a is IdentifierNameSyntax or Call) is { } source:
+                case "ADDMISSINGITEMS" when args.FirstOrDefault(IsMissingItemsSource) is { } source:
                     input = source;
                     break;
                 case "ADDCOLUMNS" or "SELECTCOLUMNS" when args.Length > 0:

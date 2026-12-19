@@ -160,6 +160,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
     private readonly Dictionary<string, string> hoisted = new(StringComparer.Ordinal);
     private readonly HashSet<int> intersected = [];
     private readonly List<string> rankingFilters = [];
+    private bool requiresRankingTarget;
     internal int Injected { get; private set; }
     private void Insert(int position, string text) => edits.Add((position, position, text));
     private void Replace(SyntaxNode n, string text) => edits.Add((n.Span.Start, n.Span.End, text));
@@ -206,6 +207,9 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
         return name;
     }
 
+    private Refusal MissingTarget() => new("No unambiguous target for filter.", "DAXR2004_AMBIGUOUS_FILTER_TARGET",
+        plan.Output, "Add a filterSlot or filter-target hint.");
+
     internal void Inject(Filter[] filters, Filter[] highlights)
     {
         var applications = new Dictionary<Site, List<string>>();
@@ -222,18 +226,25 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             if (p.Mode == "nonVisual") targets = targets.Where(t => t.Kind == "SUMMARIZECOLUMNS").ToArray();
             if (highlight) targets = targets.Where(t => t.Kind != "scalar" || !plan.GrainScalars.Contains(t.Node.Span.Start)).ToArray();
             if (targets.Length == 0 || !forced && plan.Analysis.Diagnostics.Any(d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET"))
-                throw new Refusal("No unambiguous target for filter.", "DAXR2004_AMBIGUOUS_FILTER_TARGET",
-                    plan.Output, "Add a filterSlot or filter-target hint.");
+                throw MissingTarget();
             string expr = targets.Length > 1 || highlight || p.Kind != "set" || p.Values?.Length > 1 || p.Fields.Length > 1
                 ? Hoist(filter, highlight) : filter.Expression;
-            if (request.OrderBy?.Length > 0 && p.Mode == "keepFilters") rankingFilters.Add(filter.Apply(expr));
+            bool canRank = request.OrderBy?.Length > 0 && p.Mode == "keepFilters";
+            if (canRank) rankingFilters.Add(filter.Apply(expr));
+            bool applied = false;
             foreach (var target in targets)
             {
                 if (target.Kind == "ranking" && request.OrderBy?.Length > 0 && plan.OutputRanks.Contains(target.Node.Span.Start)) continue;
+                applied = true;
                 if (target.Kind is "SUMMARIZECOLUMNS" or "ADDMISSINGITEMS" && p.Mode == "keepFilters")
                     IntersectCluster((Call)target.Node, p.Fields);
                 if (!applications.TryGetValue(target, out var args)) applications[target] = args = [];
                 args.Add(filter.Apply(expr));
+            }
+            if (!applied)
+            {
+                if (!canRank) throw MissingTarget();
+                requiresRankingTarget = true;
             }
         }
         foreach (var (site, args) in applications)

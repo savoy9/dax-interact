@@ -130,6 +130,10 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("ROW(\"X\", CONTAINS(Invoices, @A, 1))")]
+    [InlineData("ROW(\"X\", CONTAINS(Invoices, 'Invoices'[Customer Key], 1, @A, 2))")]
+    [InlineData("ROW(\"X\", 1 IN @A)")]
+    [InlineData("VAR v = @A RETURN ROW(\"X\", 1 IN (v))")]
     [InlineData("VAR v = (VAR x = @A RETURN x) RETURN ROW(\"N\", COUNTROWS(v))")]
     [InlineData("ROW(\"N\", CALCULATE([Net sales EUR], (VAR w = 1 RETURN @A)))")]
     [InlineData("SUMMARIZE(Invoices, @A, \"N\", [Net sales EUR])")]
@@ -218,11 +222,118 @@ public partial class EngineTests
         Assert.Contains("VAR v = CALCULATE([Net sales EUR], KEEPFILTERS(", result.HighlightDax);
     }
 
-    [Fact]
-    public void ParenthesizedReturnValidatesUnknownTable()
+    [Theory]
+    [InlineData("(VAR x = 1 RETURN (UnknownTable))")]
+    [InlineData("CALCULATETABLE((UnknownTable))")]
+    [InlineData("CALCULATETABLE((VAR x = 1 RETURN (UnknownTable)))")]
+    public void ParenthesizedReturnValidatesUnknownTable(string expression)
     {
-        var analysis = QueryLinter.Check("EVALUATE (VAR x = 1 RETURN (UnknownTable))", null, Schema);
+        var analysis = QueryLinter.Check("EVALUATE " + expression, null, Schema);
         Assert.Contains(analysis.Diagnostics, d => d.Code == "DAXR1002_UNKNOWN_REFERENCE");
+    }
+
+    [Fact]
+    public void MembershipAndContainsAcceptScalarValues()
+    {
+        var config = new QueryConfig(new() { ["A"] = new("scalar", Default: J("2")) });
+        const string query = """EVALUATE ROW("X", @A IN { 1, 2 }, "Y", CONTAINS(Invoices, 'Invoices'[Customer Key], @A))""";
+        Assert.Equal(query.Replace("@A", "2"), Success(query, new(Config: config)).Dax);
+    }
+
+    [Fact]
+    public void ProjectedWindowKeyKeepsBaselineStart()
+    {
+        const string query = """
+            EVALUATE VAR WindowStart = [Trend start month]
+            VAR Months = SELECTCOLUMNS(GENERATESERIES(0, 23), "Key", EDATE(WindowStart, [Value]))
+            RETURN ADDCOLUMNS(Months, "Sales", [Net sales EUR])
+            """;
+        var dax = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains("VAR WindowStart = [Trend start month]", dax);
+        Assert.Contains("RETURN CALCULATETABLE(ADDCOLUMNS(Months, \"Sales\", [Net sales EUR]), KEEPFILTERS(__ix_hl1))", dax);
+    }
+
+    [Fact]
+    public void WindowCountAndRankKeepBaselineMeasures()
+    {
+        const string query = """
+            EVALUATE VAR MaxDate = [Trend end month]
+            VAR LimitRows = [Invoice line count]
+            VAR WindowDates = TOPN(LimitRows, VALUES('Trend Date'[Month Start]), ABS('Trend Date'[Month Start] - MaxDate), ASC)
+            RETURN SUMMARIZECOLUMNS('Trend Date'[Month Start], WindowDates, "Sales", [Net sales EUR])
+            """;
+        var dax = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains("VAR MaxDate = [Trend end month]", dax);
+        Assert.Contains("VAR LimitRows = [Invoice line count]", dax);
+        Assert.Contains("WindowDates, KEEPFILTERS(__ix_hl1), \"Sales\"", dax);
+    }
+
+    [Fact]
+    public void TableAliasDoesNotTurnProjectionMeasureIntoGrain()
+    {
+        const string query = """
+            EVALUATE VAR v = [Net sales EUR]
+            VAR t = ADDCOLUMNS(VALUES('Trend Date'[Month Start]), "A", v)
+            VAR u = t
+            RETURN ADDCOLUMNS(u, "B", [Invoiced EUR])
+            """;
+        var dax = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains("VAR v = CALCULATE([Net sales EUR], KEEPFILTERS(__ix_hl1))", dax);
+        Assert.Contains("RETURN CALCULATETABLE(ADDCOLUMNS(u, \"B\", [Invoiced EUR]), KEEPFILTERS(__ix_hl1))", dax);
+    }
+
+    [Theory]
+    [InlineData("SUMMARIZE(t, 'Account'[Key], [A], \"B\", [Invoiced EUR])")]
+    [InlineData("ADDCOLUMNS(DISTINCT(t), \"B\", [Invoiced EUR])")]
+    [InlineData("DISTINCT(t)")]
+    public void PrecomputedTableReceivesFilterBeforeGrouping(string output)
+    {
+        var query = $"EVALUATE VAR t = ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR]) RETURN {output}";
+        var dax = Success(query, Account).Dax;
+        Assert.Contains("VAR t = CALCULATETABLE(ADDCOLUMNS(", dax);
+        Assert.Contains("\"A\", [Net sales EUR]), KEEPFILTERS(__ix_f1))", dax);
+        if (output != "DISTINCT(t)") Assert.Contains($"RETURN CALCULATETABLE({output}, KEEPFILTERS(__ix_f1))", dax);
+    }
+
+    [Theory]
+    [InlineData("NATURALLEFTOUTERJOIN")]
+    [InlineData("NATURALINNERJOIN")]
+    public void LeftJoinColumnCannotBecomeHighlightKey(string join)
+    {
+        var query = $"""EVALUATE {join}(ADDCOLUMNS(VALUES('Account'[Key]), "__hl_B", 1), ADDCOLUMNS(VALUES('Account'[Key]), "B", [Invoiced EUR]))""";
+        var result = Success(query, new(Highlights: Account.Filters));
+        Assert.Equal("dualQuery", result.AppliedStrategy.HighlightMode);
+        Assert.Contains("\"B\", [Invoiced EUR]), KEEPFILTERS(__ix_hl1)", result.HighlightDax);
+        Assert.Null(DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "singleQuery"), Schema).Dax);
+    }
+
+    [Fact]
+    public void ReplacedOrderCannotDiscardOnlyFilterSite()
+    {
+        const string query = "EVALUATE VALUES('Trend Date'[Month Start]) ORDER BY [Net sales EUR] DESC";
+        var sort = new SortKey(Column: new("Trend Date", "Month Start"));
+        var result = DaxRewriter.Rewrite(query, Account with { OrderBy = [sort] }, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+        const string retained = """
+            EVALUATE TOPN(5, VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start], ASC, [Net sales EUR], DESC)
+            ORDER BY 'Trend Date'[Month Start] ASC, [Net sales EUR] DESC
+            """;
+        var ranked = Success(retained, Account with { OrderBy = [sort] });
+        Assert.Equal(2, ranked.AppliedStrategy.InjectedSites);
+        Assert.Equal(2, ranked.Dax!.Split("CALCULATE([Net sales EUR], KEEPFILTERS(").Length - 1);
+    }
+
+    [Fact]
+    public void ParenthesizedMissingItemsSourceIsFilteredAndTracked()
+    {
+        const string query = """
+            EVALUATE ADDCOLUMNS(ADDMISSINGITEMS('Trend Date'[Month Start],
+                (SUMMARIZECOLUMNS('Trend Date'[Month Start], "A", [Net sales EUR])), 'Trend Date'[Month Start]), "B", [Invoiced EUR])
+            """;
+        var result = Success(query, new(Highlights: Account.Filters));
+        Assert.Equal("dualQuery", result.AppliedStrategy.HighlightMode);
+        Assert.Contains("(SUMMARIZECOLUMNS('Trend Date'[Month Start], KEEPFILTERS(__ix_hl1), \"A\"", result.HighlightDax);
     }
 
     [Theory]

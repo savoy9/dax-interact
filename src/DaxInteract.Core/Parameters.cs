@@ -70,6 +70,7 @@ internal sealed partial class Writer
     private static bool RequiresTableOrColumn(ExpressionSyntax node)
     {
         if (node.Parent is EvaluateStatementSyntax) return true;
+        if (node.Parent is MembershipExpressionSyntax membership) return membership.Right.Span == node.Span;
         if (node.Parent is not ArgumentSyntax { Parent.Parent: Call call }) return false;
         var args = call.Args();
         int index = Array.FindIndex(args, arg => arg.Span == node.Span);
@@ -77,6 +78,7 @@ internal sealed partial class Writer
         {
             "TOPN" or "SAMPLE" => index == 1,
             "TOPNSKIP" => index == 2,
+            "CONTAINS" => index == 0 || index % 2 == 1,
             "UNION" or "INTERSECT" or "EXCEPT" or "CROSSJOIN" or "GENERATE" or "GENERATEALL"
                 or "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" or "ADDMISSINGITEMS"
                 or "CALCULATETABLE" or "VALUES" or "DISTINCT" or "ALL" or "ALLSELECTED" or "REMOVEFILTERS"
@@ -92,7 +94,7 @@ internal sealed partial class Writer
                 or "COUNTA" or "COUNTBLANK" or "DISTINCTCOUNT" or "DISTINCTCOUNTNOBLANK" or "STDEV.S" or "STDEV.P"
                 or "VAR.S" or "VAR.P" or "MEDIAN" or "PRODUCT" or "PERCENTILE.INC" or "PERCENTILE.EXC"
                 or "SUMX" or "COUNTX" or "COUNTAX" or "MINX" or "MAXX" or "AVERAGEX" or "MEDIANX" or "PRODUCTX"
-                or "CONCATENATEX" or "CONTAINS" or "CONTAINSROW" or "RANKX" => index == 0,
+                or "CONCATENATEX" or "CONTAINSROW" or "RANKX" => index == 0,
             _ => false
         };
     }
