@@ -235,7 +235,8 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
                     if (plan.SharedTopCountTables.Any(span => span.Start <= target.Node.Span.Start && target.Node.Span.End <= span.End))
                         throw new Refusal("Highlight would alter a table shared with the TOPN count.",
                             "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Use a separate table VAR for the TOPN count.");
-                    if (plan.InlineTopCounts.Any(count => target.Node.Span.Start <= count.Start && count.End <= target.Node.Span.End))
+                    if (plan.InlineTopCounts.Any(count => target.Node.Span.Start <= count.Span.Start && count.Span.End <= target.Node.Span.End &&
+                        (count.Evaluates || plan.Model.Schema is null || p.Fields.Any(f => count.Tables.Any(t => plan.Model.Reaches(f.Table, t))))))
                         throw new Refusal("Highlight would alter an inline TOPN count expression.",
                             "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Extract the TOPN count into a query-level VAR.");
                 }
