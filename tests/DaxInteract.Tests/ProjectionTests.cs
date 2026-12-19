@@ -35,7 +35,7 @@ public partial class EngineTests
     [InlineData("ADDCOLUMNS(ranked, \"Sales\", [Net sales EUR])")]
     [InlineData("DISTINCT(ranked)")]
     [InlineData("SUMMARIZE(ranked, 'Account'[Key])")]
-    [InlineData("FILTER(ranked, 'Account'[Key] > 0)")]
+    [InlineData("ADDCOLUMNS(FILTER(ranked, 'Account'[Key] > 0), \"Sales\", [Net sales EUR])")]
     [InlineData("CALCULATETABLE(ranked)")]
     public void ReturnedLocalRankedTableDoesNotHideItsContextSensitiveCount(string output)
     {
@@ -52,10 +52,48 @@ public partial class EngineTests
         }
     }
 
+    [Fact]
+    public void ReturnedFilterWithPrecomputedLocalCutoffIsRefused()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR ranked = TOPN(5, VALUES('Trend Date'[Month Start]), [Net sales EUR], DESC)
+                VAR cutoff = [Net sales EUR] * 0.1 RETURN FILTER(ranked, [Net sales EUR] > cutoff)
+            RETURN result
+            """;
+        var result = DaxRewriter.Rewrite(query, Account, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Fact]
+    public void LocalLiteralFilterRemainsEligible()
+    {
+        const string query = "EVALUATE CALCULATETABLE(Invoices, VAR f = TREATAS({1}, 'Account'[Key]) RETURN f)";
+        Assert.Contains("KEEPFILTERS(", Success(query, Account).Dax);
+    }
+
+    [Theory]
+    [InlineData("TOPN(1, VALUES('Account'[Key]), VAR f = ALLSELECTED('Account'[Account Type]) RETURN CALCULATE([Net sales EUR], f), DESC)")]
+    [InlineData("VALUES('Account'[Key]) ORDER BY VAR f = ALLSELECTED('Account'[Account Type]) RETURN CALCULATE([Net sales EUR], f) DESC")]
+    [InlineData("CALCULATETABLE(Invoices, VAR f = ALLSELECTED('Account'[Account Type]) RETURN f)")]
+    [InlineData("SUMMARIZECOLUMNS('Account'[Key], VAR f = ALLSELECTED('Account'[Account Type]) RETURN f)")]
+    public void LocalFilterCannotEscapeDependencyChecks(string output)
+    {
+        var result = DaxRewriter.Rewrite($"EVALUATE {output}", Account, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
     [Theory]
     [InlineData("ALLSELECTED('Account'[Account Type])")]
     [InlineData("ALLEXCEPT('Account', 'Account'[Key])")]
     [InlineData("KEEPFILTERS(ALLSELECTED('Account'[Account Type]))")]
+    [InlineData("FILTER(ALLSELECTED('Account'[Account Type]), TRUE())")]
+    [InlineData("FILTER(ALLEXCEPT('Account', 'Account'[Key]), TRUE())")]
+    [InlineData("TREATAS(ALLSELECTED('Account'[Account Type]), 'Account'[Account Type])")]
+    [InlineData("TREATAS(FILTER(VALUES('Account'[Key]), TRUE()), 'Account'[Key])")]
+    [InlineData("FILTER(DISTINCT('Account'[Key]), TRUE())")]
+    [InlineData("FILTER('Account', TRUE())")]
     public void ContextDependentFilterCannotEscapeDependencyChecks(string filter)
     {
         foreach (var output in new[]

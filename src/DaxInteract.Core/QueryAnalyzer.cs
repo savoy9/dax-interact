@@ -284,18 +284,24 @@ internal sealed class Plan
                 }
     }
 
-    internal IEnumerable<Variable> Dependencies(ExpressionSyntax expression)
+    internal IEnumerable<Variable> Dependencies(ExpressionSyntax expression, bool includeLocals = false)
     {
         var pending = new Stack<ExpressionSyntax>();
         HashSet<int> seen = [];
         pending.Push(expression);
         while (pending.TryPop(out var current))
             foreach (var id in current.DescendantNodes().Prepend(current).OfType<IdentifierNameSyntax>())
-                if (Variables.TryGetValue(id.ValueText, out var v) && Visible(id, v.Declaration) && seen.Add(v.Expression.Span.Start))
-                {
-                    yield return v;
-                    pending.Push(v.Expression);
-                }
+            {
+                Variable v;
+                if (includeLocals && LocalDeclaration(id) is { } local && !InQueryChain(local))
+                    v = new(local, local.Initializer);
+                else if (Variables.TryGetValue(id.ValueText, out var query) && Visible(id, query.Declaration))
+                    v = query;
+                else continue;
+                if (!seen.Add(v.Expression.Span.Start)) continue;
+                yield return v;
+                pending.Push(v.Expression);
+            }
     }
 
     private readonly HashSet<(int, int)> grainVisited = [];
@@ -618,9 +624,6 @@ internal sealed class Plan
                 Visit(args[0], false, trackTop: trackTop);
                 if (Evaluates(c)) Sites.Add(new(c, "table", true, Tables(c), hint == "target"));
                 return;
-            case "FILTER" when Unwrap(args[0]) is IdentifierNameSyntax input && IsVariable(input):
-                VisitInput(c, trackTop);
-                break;
             case "ADDCOLUMNS":
             case "SUMMARIZE":
             case "DISTINCT":
@@ -679,7 +682,7 @@ internal sealed class Plan
     // Inline table operations inherit the enclosing context; pre-evaluated VARs do not.
     private void VisitTableDependencies(ExpressionSyntax input)
     {
-        foreach (var dep in Dependencies(input))
+        foreach (var dep in Dependencies(input, includeLocals: true))
         {
             if (!IsTable(dep.Expression)) continue;
             var hint = Hint(dep.Declaration);
@@ -687,7 +690,8 @@ internal sealed class Plan
             // A filter-only wrapper may depend on window VARs; Dependencies visits those separately.
             if (hint == "ignore") continue;
             if (hint != "target" && Unwrap(dep.Expression) is Call filter &&
-                (filter.Function() is "TREATAS" or "FILTER" || PureFilter(filter)) &&
+                (PureFilter(filter) || filter.Function() is "TREATAS" or "FILTER" &&
+                    filter.Args() is [var first, ..] && SafeFilterSource(first)) &&
                 !Evaluates(filter) && OnlyFilterUses(dep))
             {
                 var tops = filter.DescendantNodes().OfType<Call>().Where(c => c.Function() == "TOPN").ToArray();
@@ -743,7 +747,8 @@ internal sealed class Plan
 
     private bool OnlyFilterUses(Variable dependency)
     {
-        var name = Variables.First(pair => pair.Value == dependency).Key;
+        var name = dependency.Declaration is VariableDeclarationSyntax local
+            ? local.Identifier.ValueText : Variables.First(pair => pair.Value == dependency).Key;
         return Tree.Root.DescendantNodes().OfType<IdentifierNameSyntax>()
             .Where(id => Names.Equal(id.ValueText, name) && Visible(id, dependency.Declaration))
             .All(id => Writer.IsFilterArgument(ConsumerExpression(id)));
@@ -751,6 +756,18 @@ internal sealed class Plan
 
     private static bool IsFilterModifier(Call call) => call.Function() is
         "ALL" or "ALLEXCEPT" or "ALLNOBLANKROW" or "ALLSELECTED" or "REMOVEFILTERS" or "KEEPFILTERS";
+
+    private bool SafeFilterSource(ExpressionSyntax source) => Unwrap(source) switch
+    {
+        TableConstructorExpressionSyntax or PrefixUnaryExpressionSyntax { OperatorToken.Text: "@" } => true,
+        IdentifierNameSyntax id => Variables.TryGetValue(id.ValueText, out var variable) && Visible(id, variable.Declaration),
+        // TOPN windows must also pass the source traversal check in VisitTableDependencies.
+        Call c when c.Function() is "ALL" or "ALLNOBLANKROW" or "GENERATESERIES" or "CALENDAR"
+            or "CALENDARAUTO" or "DATATABLE" or "TOPN" => true,
+        Call c when c.Function() is "FILTER" or "SELECTCOLUMNS" or "KEEPFILTERS" &&
+            c.Args() is [var first, ..] => SafeFilterSource(first),
+        _ => false
+    };
 
     private bool PureFilter(Call call)
     {
