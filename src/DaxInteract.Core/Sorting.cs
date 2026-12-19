@@ -24,17 +24,19 @@ internal sealed partial class Writer
         if (!plan.Analysis.Capabilities.DynamicSort || plan.Output is not { } output)
             throw new Refusal("Cannot identify a unique sortable result.", "DAXR2030_SORT", evaluate);
         List<string> outer = [], inner = [];
-        void KeepRankScalars(ExpressionSyntax key)
+        void KeepRankVariables(ExpressionSyntax key)
         {
-            if (deferredScalars.Count == 0) return;
+            if (deferredRankVars.Count == 0) return;
             foreach (var variable in plan.Dependencies(key))
             {
-                var span = variable.Expression.Span;
-                if (!deferredScalars.Remove(span.Start, out var filters)) continue;
-                Insert(span.Start, "CALCULATE(");
-                Insert(span.End, $", {string.Join(", ", filters)})");
-                Injected++;
-                pendingRankingFilters.ExceptWith(filters);
+                if (!deferredRankVars.Remove(variable.Expression.Span.Start, out var filters)) continue;
+                var applications = new Dictionary<Site, List<string>>();
+                foreach (var (site, predicate, text) in filters)
+                {
+                    AddApplication(applications, site, predicate, text);
+                    pendingRankingFilters.Remove(text);
+                }
+                ApplyFilters(applications);
             }
         }
 
@@ -136,8 +138,8 @@ internal sealed partial class Writer
                     if (!resolvedKeys.Add(field?.Dax ?? projected)) continue;
                     string dir = Names.Equal(key.DirectionToken.Text, "DESC") ? "DESC" : "ASC";
                     var rank = args[2 + i * 2].WithoutIgnore();
-                    KeepRankScalars(rank);
-                    KeepRankScalars(key.Expression);
+                    KeepRankVariables(rank);
+                    KeepRankVariables(key.Expression);
                     string source = RenderExpression(rank);
                     if (rankingFilters.Count > 0 && plan.RankEvaluates(rank, top))
                         source = FilterRank(source);

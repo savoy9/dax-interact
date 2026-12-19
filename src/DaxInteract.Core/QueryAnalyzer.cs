@@ -59,7 +59,7 @@ internal sealed class Plan
     private readonly HashSet<(int, bool, bool)> visited = [];
     internal readonly Dictionary<int, TextSpan> OutputRanks = [];
     internal readonly Site[] DynamicSortSites;
-    internal readonly HashSet<int> RankOnlyScalars = [];
+    internal readonly Dictionary<int, int> RankOnlyOwners = [];
     internal readonly HashSet<int> GrainScalars = [];
     internal bool TopAfterOutput { get; private set; }
     private readonly HashSet<string> locals = new(Names.Comparer);
@@ -162,10 +162,11 @@ internal sealed class Plan
                 foreach (var item in order.Items)
                 {
                     OutputRanks[item.Expression.Span.Start] = item.Expression.Span;
+                    VisitTableDependencies(item.Expression);
                     if (OrderEvaluates(item.Expression))
                         Sites.Add(new(item.Expression, "ranking", true, [], false));
                 }
-            if (OutputRanks.Count > 0 && Variables.Count > 0) FindRankOnlyScalars();
+            if (OutputRanks.Count > 0 && Variables.Count > 0) FindRankOnlyVariables();
             foreach (var site in Sites)
             {
                 if (site.Kind == "SUMMARIZECOLUMNS")
@@ -229,19 +230,27 @@ internal sealed class Plan
         return declaration is QueryVariableDefinitionSyntax;
     }
 
-    private void FindRankOnlyScalars()
+    private void FindRankOnlyVariables()
     {
+        Dictionary<int, TextSpan> rankOnly = [];
         var uses = Tree.Root.DescendantNodes().OfType<IdentifierNameSyntax>()
             .Where(id => Variables.TryGetValue(id.ValueText, out var v) && Visible(id, v.Declaration))
             .ToLookup(id => id.ValueText, Names.Comparer);
         // Visible uses follow declarations, so consumers are classified before their inputs.
         foreach (var (name, variable) in Variables.OrderByDescending(pair => pair.Value.Declaration.Span.Start))
         {
-            if (!uses.Contains(name) || IsTable(variable.Expression)) continue;
+            if (!uses.Contains(name)) continue;
             if (uses[name].All(id => id.Ancestors().Prepend(id).OfType<ExpressionSyntax>()
-                .Any(e => OutputRanks.ContainsKey(e.Span.Start) || RankOnlyScalars.Contains(e.Span.Start))))
-                RankOnlyScalars.Add(variable.Expression.Span.Start);
+                .Any(e => OutputRanks.ContainsKey(e.Span.Start) || rankOnly.ContainsKey(e.Span.Start))))
+                rankOnly.Add(variable.Expression.Span.Start, variable.Expression.Span);
         }
+        foreach (var site in Sites)
+            foreach (var owner in rankOnly.Values)
+                if (owner.Start <= site.Node.Span.Start && site.Node.Span.End <= owner.End)
+                {
+                    RankOnlyOwners[site.Node.Span.Start] = owner.Start;
+                    break;
+                }
     }
 
     internal IEnumerable<Variable> Dependencies(ExpressionSyntax expression)
@@ -476,6 +485,11 @@ internal sealed class Plan
         {
             case "TOPN" when args.Length >= 2:
                 VisitTableDependencies(args[0]);
+                if (Evaluates(args[0]) && Hint(args[0]) != "ignore")
+                {
+                    Sites.Add(new(args[0], "scalar", true, Tables(args[0]), hint == "target"));
+                    GrainScalars.Add(args[0].Span.Start);
+                }
                 if (trackTop)
                 {
                     if (!Tops.Any(t => t.Span == c.Span)) Tops.Add(c);
@@ -485,6 +499,7 @@ internal sealed class Plan
                 foreach (var rank in args.Skip(2).Where((_, i) => i % 2 == 0))
                 {
                     if (trackTop) OutputRanks[rank.Span.Start] = rank.Span;
+                    VisitTableDependencies(rank);
                     if (RankEvaluates(rank, c))
                         Sites.Add(new(rank, "ranking", true, [], hint == "target"));
                 }
@@ -552,6 +567,7 @@ internal sealed class Plan
         var value = Unwrap(input);
         if (value is Call treatas && treatas.Function() == "TREATAS")
         {
+            if (Hint(input) == "ignore" || Hint(treatas) == "ignore") return;
             if (Hint(input) == "target" || Hint(treatas) == "target") Visit(input, false, "target", trackTop);
             else Ambiguous(treatas);
             return;
@@ -583,9 +599,18 @@ internal sealed class Plan
             var hint = Hint(dep.Declaration);
             if (hint.Length == 0) hint = Hint(dep.Expression);
             // A filter-only wrapper may depend on window VARs; Dependencies visits those separately.
-            if (hint == "ignore" || hint != "target" && Unwrap(dep.Expression) is Call filter &&
-                (PureFilter(filter) || filter.Function() is "TREATAS" or "FILTER" && !Evaluates(filter)) &&
-                OnlyFilterUses(dep)) continue;
+            if (hint == "ignore") continue;
+            if (hint != "target" && Unwrap(dep.Expression) is Call filter &&
+                filter.Function() is "TREATAS" or "FILTER" && !Evaluates(filter) && OnlyFilterUses(dep))
+            {
+                var tops = filter.DescendantNodes().OfType<Call>().Where(c => c.Function() == "TOPN").ToArray();
+                if (tops.Length == 0) continue;
+                if (filter.Args().FirstOrDefault() is { } source &&
+                    tops.All(t => source.Span.Start <= t.Span.Start && t.Span.End <= source.Span.End))
+                    VisitInput(source, trackTop: false);
+                else Ambiguous(filter);
+                continue;
+            }
             Visit(dep.Expression, false, hint, trackTop: false);
         }
     }
@@ -631,7 +656,7 @@ internal sealed class Plan
         var name = Variables.First(pair => pair.Value == dependency).Key;
         return Tree.Root.DescendantNodes().OfType<IdentifierNameSyntax>()
             .Where(id => Names.Equal(id.ValueText, name) && Visible(id, dependency.Declaration))
-            .All(Writer.IsFilterArgument);
+            .All(id => Writer.IsFilterArgument(ConsumerExpression(id)));
     }
 
     private bool PureFilter(Call call)

@@ -161,7 +161,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
     private readonly HashSet<int> intersected = [];
     private readonly List<string> rankingFilters = [];
     private readonly HashSet<string> pendingRankingFilters = new(StringComparer.Ordinal);
-    private readonly Dictionary<int, List<string>> deferredScalars = [];
+    private readonly Dictionary<int, List<(Site Site, Predicate Predicate, string Text)>> deferredRankVars = [];
     internal int Injected { get; private set; }
     private void Insert(int position, string text) => edits.Add((position, position, text));
     private void Replace(SyntaxNode n, string text) => edits.Add((n.Span.Start, n.Span.End, text));
@@ -238,18 +238,15 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             foreach (var target in targets)
             {
                 if (target.Kind == "ranking" && request.OrderBy?.Length > 0 && plan.OutputRanks.ContainsKey(target.Node.Span.Start)) continue;
-                if (target.Kind == "scalar" && request.OrderBy?.Length > 0 && plan.RankOnlyScalars.Contains(target.Node.Span.Start))
+                if (request.OrderBy?.Length > 0 && plan.RankOnlyOwners.TryGetValue(target.Node.Span.Start, out var owner))
                 {
-                    if (!deferredScalars.TryGetValue(target.Node.Span.Start, out var pending))
-                        deferredScalars[target.Node.Span.Start] = pending = [];
-                    pending.Add(appliedFilter);
+                    if (!deferredRankVars.TryGetValue(owner, out var pending))
+                        deferredRankVars[owner] = pending = [];
+                    pending.Add((target, p, appliedFilter));
                     continue;
                 }
                 applied = true;
-                if (target.Kind is "SUMMARIZECOLUMNS" or "ADDMISSINGITEMS" && p.Mode == "keepFilters")
-                    IntersectCluster((Call)target.Node, p.Fields);
-                if (!applications.TryGetValue(target, out var args)) applications[target] = args = [];
-                args.Add(appliedFilter);
+                AddApplication(applications, target, p, appliedFilter);
             }
             if (!applied)
             {
@@ -257,6 +254,19 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
                 pendingRankingFilters.Add(appliedFilter);
             }
         }
+        ApplyFilters(applications);
+    }
+
+    private void AddApplication(Dictionary<Site, List<string>> applications, Site target, Predicate predicate, string text)
+    {
+        if (target.Kind is "SUMMARIZECOLUMNS" or "ADDMISSINGITEMS" && predicate.Mode == "keepFilters")
+            IntersectCluster((Call)target.Node, predicate.Fields);
+        if (!applications.TryGetValue(target, out var args)) applications[target] = args = [];
+        args.Add(text);
+    }
+
+    private void ApplyFilters(Dictionary<Site, List<string>> applications)
+    {
         foreach (var (site, args) in applications)
         {
             Injected++;
