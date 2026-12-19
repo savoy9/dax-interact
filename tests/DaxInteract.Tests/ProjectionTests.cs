@@ -5,6 +5,92 @@ namespace DaxInteract.Tests;
 public partial class EngineTests
 {
     [Theory]
+    [InlineData("DATESINPERIOD('Trend Date'[Month Start], DATE(2026, 1, 1), -3, MONTH)", "CALCULATE([Net sales EUR], selection)")]
+    [InlineData("DATESYTD('Trend Date'[Month Start])", "CALCULATE([Net sales EUR], selection)")]
+    [InlineData("(DATESYTD('Trend Date'[Month Start]))", "CALCULATE([Net sales EUR], selection)")]
+    [InlineData("LOOKUPVALUE('Account'[Account Type], 'Account'[Key], 1)", "selection")]
+    public void NonEvaluatingVariableDoesNotMakeOutputAmbiguous(string initializer, string value)
+    {
+        var query = $"""EVALUATE VAR selection = {initializer} RETURN ROW("Value", {value}, "Sales", [Net sales EUR])""";
+        Assert.Equal("Canonical", QueryLinter.Check(query, null, Schema).Tier);
+        var dax = Success(query, Account).Dax;
+        Assert.Contains($"VAR selection = {initializer} RETURN CALCULATETABLE(ROW(", dax);
+        Assert.Contains("KEEPFILTERS(", dax);
+    }
+
+    [Theory]
+    [InlineData("ALLSELECTED('Account'[Account Type])")]
+    [InlineData("ALLEXCEPT('Account', 'Account'[Key])")]
+    [InlineData("KEEPFILTERS(ALLSELECTED('Account'[Account Type]))")]
+    public void ContextDependentCalculateFilterIsNotExempt(string filter)
+    {
+        var query = $"""EVALUATE VAR f = {filter} RETURN SUMMARIZECOLUMNS('Trend Date'[Month Start], "Sales", CALCULATE([Net sales EUR], f))""";
+        var result = DaxRewriter.Rewrite(query, Account, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Theory]
+    [InlineData("dualQuery")]
+    [InlineData("highlightOnly")]
+    public void ReturnedLocalRankedTableDoesNotHideItsContextSensitiveCount(string mode)
+    {
+        const string query = """
+            EVALUATE CALCULATETABLE(VAR ranked = TOPN(IF(HASONEVALUE('Account'[Account Type]), 1, 10),
+                VALUES('Account'[Key]), 'Account'[Key], ASC) RETURN ranked)
+            """;
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: mode), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET" &&
+            d.FixHint == "Extract the TOPN count into a query-level VAR.");
+    }
+
+    [Fact]
+    public void LocalCountTableReceivesFiltersButNotHighlights()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR typesSeen = VALUES('Account'[Account Type])
+                VAR n = COUNTROWS(typesSeen) RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)
+            RETURN result
+            """;
+        var filtered = Success(query, Account).Dax;
+        Assert.Contains("VAR typesSeen = CALCULATETABLE(VALUES('Account'[Account Type]), KEEPFILTERS(__ix_f1))", filtered);
+        Assert.Contains("VAR n = CALCULATE(COUNTROWS(typesSeen), KEEPFILTERS(__ix_f1))", filtered);
+        var highlighted = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains("VAR typesSeen = VALUES('Account'[Account Type])", highlighted);
+        Assert.Contains("VAR n = COUNTROWS(typesSeen) RETURN TOPN(n, CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_hl1))", highlighted);
+    }
+
+    [Fact]
+    public void LocalCountTableSharedWithOutputCannotBeHighlighted()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR rows = VALUES('Account'[Key])
+                VAR n = COUNTROWS(rows) RETURN TOPN(n, rows, 'Account'[Key], ASC)
+            RETURN result
+            """;
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET" &&
+            d.FixHint == "Use a separate table VAR for the TOPN count.");
+    }
+
+    [Fact]
+    public void NestedLocalCountReceivesFiltersButNotHighlights()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR n = VAR base = 1 RETURN base + COUNTROWS(VALUES('Account'[Account Type]))
+                RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)
+            RETURN result
+            """;
+        const string count = "VAR base = 1 RETURN base + COUNTROWS(VALUES('Account'[Account Type]))";
+        Assert.Contains($"VAR n = CALCULATE({count}, KEEPFILTERS(__ix_f1))", Success(query, Account).Dax);
+        var highlighted = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains($"VAR n = {count}", highlighted);
+        Assert.Contains("TOPN(n, CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_hl1))", highlighted);
+    }
+
+    [Theory]
     [InlineData("TOPN(1, VALUES('Trend Date'[Month Start]), CALCULATE([Net sales EUR], winners), DESC)")]
     [InlineData("SUMMARIZE(FILTER(CALCULATETABLE(Invoices, winners), 'Invoices'[Net Invoice Value] > 0), 'Invoices'[Customer Key])")]
     [InlineData("SUMMARIZECOLUMNS('Account'[Key], winners, \"Sales\", [Net sales EUR])")]
@@ -864,6 +950,7 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("KEEPFILTERS(ALL('Account'[Account Type]))")]
     [InlineData("TREATAS({\"Key Account\"}, 'Account'[Account Type])")]
     [InlineData("FILTER(ALL('Account'), 'Account'[Key] > 0)")]
     [InlineData("TREATAS(@Types, 'Account'[Account Type])")]
