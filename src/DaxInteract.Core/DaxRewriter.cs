@@ -228,9 +228,13 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             if (p.Mode == "nonVisual") targets = targets.Where(t => t.Kind == "SUMMARIZECOLUMNS").ToArray();
             if (highlight)
             {
-                var grainScalars = sites.Where(t => t.Kind == "scalar" && plan.GrainScalars.Contains(t.Node.Span.Start) &&
+                var affectedGrain = sites.Where(t => (t.Kind == "scalar" && plan.GrainScalars.Contains(t.Node.Span.Start) ||
+                    plan.GrainTableSpans.Any(span => span.Start <= t.Node.Span.Start && t.Node.Span.End <= span.End)) &&
                     (t.Evaluates || plan.Model.Schema is null || p.Fields.Any(f => t.Tables.Any(table => plan.Model.Reaches(f.Table, table)))))
                     .Select(t => t.Node.Span).ToArray();
+                if (affectedGrain.Any(span => plan.SharedBoundScalars.Contains(span.Start)))
+                    throw new Refusal("Highlight would change a bound shared with the output.",
+                        "DAXR2004_AMBIGUOUS_FILTER_TARGET", plan.Output, "Use separate VARs for the bound and the projected value.");
                 targets = targets.Where(t => (t.Kind != "scalar" || !plan.GrainScalars.Contains(t.Node.Span.Start)) &&
                     !plan.GrainTableSpans.Any(span => span.Start <= t.Node.Span.Start && t.Node.Span.End <= span.End)).ToArray();
                 foreach (var target in targets)
@@ -243,7 +247,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
                         throw new Refusal("Highlight would alter an inline TOPN count expression.",
                             "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Extract the TOPN count into a query-level VAR.");
                     bool Enclosed(TextSpan span) => target.Node.Span.Start <= span.Start && span.End <= target.Node.Span.End;
-                    if (plan.SharedTopCountTables.Any(Enclosed) || plan.GrainTableSpans.Any(Enclosed) || grainScalars.Any(Enclosed))
+                    if (plan.SharedTopCountTables.Any(Enclosed) || affectedGrain.Any(Enclosed))
                         throw new Refusal("Highlight would change the inputs that determine the result rows.",
                             "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Extract the row selection inputs into query-level VARs.");
                 }

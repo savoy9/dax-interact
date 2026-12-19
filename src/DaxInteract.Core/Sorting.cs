@@ -175,9 +175,13 @@ internal sealed partial class Writer
         if (plan.TopAfterOutput || plan.Tops.SingleOrDefault() is not { } top) return;
         foreach (var node in expression.DescendantNodes().Prepend(expression))
         {
-            if (node is IdentifierNameSyntax id && id.Parent is not (QualifiedNameSyntax or CallExpressionSyntax) &&
-                plan.Variables.TryGetValue(id.ValueText, out var variable) && variable.Declaration.Span.End > top.Span.Start)
-                throw new Refusal($"VAR {id} is not in scope at TOPN.", "DAXR2030_SORT", id);
+            if (node is IdentifierNameSyntax id && id.Parent is not (QualifiedNameSyntax or CallExpressionSyntax))
+            {
+                bool outOfScope = Plan.LocalDeclaration(id) is { } local
+                    ? local.Span.Start < expression.Span.Start && !Plan.Encloses(local, top)
+                    : plan.Variables.TryGetValue(id.ValueText, out var variable) && variable.Declaration.Span.End > top.Span.Start;
+                if (outOfScope) throw new Refusal($"VAR {id} is not in scope at TOPN.", "DAXR2030_SORT", id);
+            }
             if (node is BracketedNameSyntax b && b.Parent is not QualifiedNameSyntax)
             {
                 var input = top.Args()[1];

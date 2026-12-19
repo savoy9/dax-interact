@@ -61,6 +61,7 @@ internal sealed class Plan
     internal readonly Site[] DynamicSortSites;
     internal readonly Dictionary<int, int> RankOnlyOwners = [];
     internal readonly HashSet<int> GrainScalars = [];
+    internal readonly HashSet<int> SharedBoundScalars = [];
     internal readonly List<(TextSpan Span, bool Evaluates, string[] Tables)> InlineTopCounts = [];
     internal readonly HashSet<TextSpan> GrainTableSpans = [];
     internal readonly HashSet<TextSpan> SharedTopCountTables = [];
@@ -344,6 +345,7 @@ internal sealed class Plan
 
     private readonly HashSet<(int, int)> grainVisited = [];
     private readonly HashSet<TextSpan> grainExpressions = [];
+    private readonly HashSet<int> generatorBounds = [];
     private readonly List<Variable> directGrainTables = [];
 
     private void MarkGrain(ExpressionSyntax expression, ExpressionSyntax? consumer = null)
@@ -373,8 +375,14 @@ internal sealed class Plan
                     if (!grainExpressions.Add(bound.Span)) continue;
                     foreach (var dependency in Dependencies(bound, includeLocals: true, skipIgnored: true))
                     {
+                        if (filter && dependency.Declaration is VariableDeclarationSyntax local &&
+                            !InQueryChain(local) && !Encloses(local, bound)) continue;
                         if (IsTable(dependency.Expression)) directGrainTables.Add(dependency);
-                        else GrainScalars.Add(dependency.Expression.Span.Start);
+                        else
+                        {
+                            GrainScalars.Add(dependency.Expression.Span.Start);
+                            if (!filter) generatorBounds.Add(dependency.Expression.Span.Start);
+                        }
                     }
                 }
                 return;
@@ -412,6 +420,11 @@ internal sealed class Plan
 
     private void ClassifyGrainTables()
     {
+        if (generatorBounds.Count > 0 && Output is { } output)
+            foreach (var projection in output.Projections())
+                foreach (var dependency in Dependencies(projection.Expression, includeLocals: true, skipIgnored: true))
+                    if (generatorBounds.Contains(dependency.Expression.Span.Start))
+                        SharedBoundScalars.Add(dependency.Expression.Span.Start);
         // Predicates and bounds determine grain; the output table itself still receives highlights.
         var tables = Sites.Where(s => s.Kind == "scalar" && GrainScalars.Contains(s.Node.Span.Start))
             .SelectMany(s => Dependencies(s.Node, includeLocals: true, skipIgnored: true))
@@ -584,7 +597,7 @@ internal sealed class Plan
         return trivia.Contains("@dax-interact: filter-target", StringComparison.Ordinal) ? "target" : "";
     }
 
-    private static VariableDeclarationSyntax? LocalDeclaration(IdentifierNameSyntax id) =>
+    internal static VariableDeclarationSyntax? LocalDeclaration(IdentifierNameSyntax id) =>
         id.Ancestors().OfType<VariableExpressionSyntax>().SelectMany(scope => scope.Declarations)
             .FirstOrDefault(d => Names.Equal(d.Identifier.ValueText, id.ValueText) && Visible(id, d));
 
@@ -643,6 +656,29 @@ internal sealed class Plan
         }
     }
 
+    private void TrackTop(Call top, bool output)
+    {
+        if (!Tops.Any(t => t.Span == top.Span)) Tops.Add(top);
+        TopAfterOutput |= output;
+    }
+
+    private void TrackInputCaps(ExpressionSyntax input)
+    {
+        while (ResolveInput(input) is Call call)
+        {
+            var args = call.Args();
+            if (call.Function() == "TOPN" && args.Length >= 2)
+            {
+                // An input cap precedes the projection and must use its source expressions.
+                TrackTop(call, output: false);
+                input = args[1];
+            }
+            else if (args.Length > 0 && call.Function() is "FILTER" or "CALCULATETABLE" or "DISTINCT")
+                input = args[0];
+            else break;
+        }
+    }
+
     private void Visit(ExpressionSyntax e, bool output, string hint = "", bool trackTop = true)
     {
         if (e is ParenthesizedExpressionSyntax && Hint(e) is { Length: > 0 } outerHint) hint = outerHint;
@@ -683,16 +719,13 @@ internal sealed class Plan
         {
             case "TOPN" when args.Length >= 2:
                 VisitTopCount(c, args[0], hint == "target");
-                if (trackTop)
-                {
-                    if (!Tops.Any(t => t.Span == c.Span)) Tops.Add(c);
-                    TopAfterOutput |= output;
-                }
+                if (trackTop) TrackTop(c, output);
+                MarkGrain(args[1], c);
                 Visit(args[1], output, hint, trackTop);
                 foreach (var rank in args.Skip(2).Where((_, i) => i % 2 == 0))
                 {
                     if (trackTop) OutputRanks[rank.Span.Start] = rank.Span;
-                    VisitTableDependencies(rank);
+                    VisitTableDependencies(rank, rowPredicate: true);
                     if (RankEvaluates(rank, c))
                         Sites.Add(new(rank, "ranking", true, [], hint == "target"));
                 }
@@ -727,6 +760,7 @@ internal sealed class Plan
                 else if (output) Output ??= c;
                 return;
             case "SELECTCOLUMNS":
+                MarkGrain(args[0], c);
                 RegisterOutput(c, output);
                 Visit(args[0], false, trackTop: trackTop);
                 if (Evaluates(c)) Sites.Add(new(c, "table", true, Tables(c), hint == "target"));
@@ -737,16 +771,15 @@ internal sealed class Plan
                 if (hint != "target") VisitInput(args[0], trackTop && kind != "SUMMARIZE");
                 else
                 {
-                    // This cap precedes the projection, so its keys need source expressions.
-                    if (trackTop && kind != "SUMMARIZE" && ResolveInput(args[0]) is Call directTop &&
-                        directTop.Function() == "TOPN" && directTop.Args().Length >= 2 && !Tops.Any(t => t.Span == directTop.Span))
-                        Tops.Add(directTop);
+                    if (trackTop && kind != "SUMMARIZE") TrackInputCaps(args[0]);
                     foreach (var nested in args[0].DescendantNodes().Prepend(args[0]).OfType<Call>())
                     {
                         if (nested.Function() == "TOPN" && nested.Args() is [var count, _, ..])
                             VisitTopCount(nested, count, false);
                         else if (nested.Function() == "FILTER")
                             foreach (var predicate in nested.Args().Skip(1)) VisitTableDependencies(predicate, rowPredicate: true);
+                        else if (nested.Function() is "CALENDAR" or "GENERATESERIES")
+                            foreach (var arg in nested.Args()) VisitTableDependencies(arg);
                     }
                 }
                 // An enclosing CALCULATETABLE may later remove this injection site.
@@ -803,7 +836,7 @@ internal sealed class Plan
         VisitTableDependencies(input);
     }
 
-    private static bool Encloses(VariableDeclarationSyntax local, SyntaxNode node) =>
+    internal static bool Encloses(VariableDeclarationSyntax local, SyntaxNode node) =>
         local.Parent is VariableExpressionSyntax scope &&
         scope.Span.Start <= node.Span.Start && node.Span.End <= scope.Span.End &&
         local.Span.End <= node.Span.Start;
@@ -819,12 +852,18 @@ internal sealed class Plan
             bool outerLocal = false;
             if (dep.Declaration is VariableDeclarationSyntax local && !InQueryChain(local))
             {
-                if (!Encloses(local, consumer)) continue;
+                if (!Encloses(local, consumer))
+                {
+                    if (rowPredicate && Unwrap(dep.Expression) is Call modifier && IsFilterModifier(modifier) &&
+                        !PureFilter(modifier) && OnlyFilterUses(dep)) Ambiguous(modifier);
+                    continue;
+                }
                 outerLocal = Encloses(local, input);
             }
             if (!IsTable(dep.Expression))
             {
                 if (registerLocals && outerLocal) requiredLocals[dep.Expression.Span.Start] = dep;
+                else if (registerLocals && ReadsFilterContext(dep.Expression)) requiredScalars.Add(dep.Expression.Span.Start);
                 continue;
             }
             var hint = Hint(dep.Declaration);
@@ -1108,13 +1147,8 @@ internal sealed class Plan
         HashSet<int> seen = [];
         while (current is not null && seen.Add(current.Span.Start))
         {
-            current = Unwrap(current);
+            current = ResolveInput(current);
             if (current.Span == top.Span) return false;
-            if (current is IdentifierNameSyntax id && Variables.TryGetValue(id.ValueText, out var v))
-            {
-                current = v.Expression;
-                continue;
-            }
             if (current is not Call call) break;
             if (call.Span != Output?.Span && call.Function() is "SELECTCOLUMNS" or "ADDCOLUMNS" &&
                 call.Projections().Any(p => Names.Equal(p.Alias, name))) return true;

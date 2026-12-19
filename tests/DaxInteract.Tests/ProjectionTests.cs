@@ -236,17 +236,85 @@ public partial class EngineTests
         Assert.Contains("KEEPFILTERS(", dax);
     }
 
-    [Fact]
-    public void ForcedProjectionSortRewritesTheInputCapUsingTheSourceMeasure()
+    [Theory]
+    [InlineData("TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC)")]
+    [InlineData("FILTER(TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC), TRUE())")]
+    [InlineData("VAR t = TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC) RETURN DISTINCT(CALCULATETABLE(t))")]
+    public void ForcedProjectionSortRewritesTheInputCapUsingTheSourceMeasure(string input)
     {
-        const string query = """
+        var query = $"""
             EVALUATE
             -- @dax-interact: filter-target
-            ADDCOLUMNS(TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC), "Sales", [Net sales EUR])
+            ADDCOLUMNS({input}, "Sales", [Net sales EUR])
             """;
-        var dax = Success(query, new(OrderBy: [new(Alias: "Sales", Direction: "asc")])).Dax;
-        Assert.Contains("TOPN(5, VALUES('Account'[Key]), [Net sales EUR], ASC)", dax);
-        Assert.EndsWith("ORDER BY [Sales] ASC", dax);
+        var sort = new InteractionRequest(OrderBy: [new(Alias: "Sales", Direction: "asc")]);
+        var first = Success(query, sort);
+        Assert.Contains("TOPN(5, VALUES('Account'[Key]), [Net sales EUR], ASC)", first.Dax);
+        Assert.EndsWith("ORDER BY [Sales] ASC", first.Dax);
+        var page = sort with { StartAt = new([J("5")], first.StateHash!) };
+        Assert.Contains(DaxRewriter.Rewrite(query, page, Schema).Diagnostics, d => d.Code == "DAXR2032_CAPPED_CURSOR");
+    }
+
+    [Fact]
+    public void ForcedSortRejectsMultipleCapsButNotPredicateWindows()
+    {
+        const string prefix = "EVALUATE\n-- @dax-interact: filter-target\n";
+        const string inner = "TOPN(10, VALUES('Account'[Key]), 'Account'[Key], DESC)";
+        var sort = new InteractionRequest(OrderBy: [new(Alias: "Sales")]);
+        var ambiguous = $"""{prefix}ADDCOLUMNS(TOPN(5, {inner}, [Net sales EUR], DESC), "Sales", [Net sales EUR])""";
+        var result = DaxRewriter.Rewrite(ambiguous, sort, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2030_SORT");
+        var predicate = $"""{prefix}ADDCOLUMNS(FILTER(VALUES('Account'[Key]), 'Account'[Key] IN {inner}), "Sales", [Net sales EUR])""";
+        Assert.Contains(inner, Success(predicate, sort).Dax);
+    }
+
+    [Fact]
+    public void MovedRankExpressionRequiresLexicallyVisibleLocal()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR ranked = TOPN(5, VALUES('Account'[Key]), 'Account'[Key], DESC)
+                VAR factor = 2 RETURN ADDCOLUMNS(ranked, "Sales", [Net sales EUR] * factor)
+            RETURN result
+            """;
+        var sort = new InteractionRequest(OrderBy: [new(Alias: "Sales", Direction: "asc")]);
+        var result = DaxRewriter.Rewrite(query, sort, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2030_SORT" && d.Message.Contains("factor"));
+        var valid = query.Replace("VAR factor = 2 RETURN", "RETURN").Replace("VAR ranked", "VAR factor = 2 VAR ranked");
+        Assert.Contains("[Net sales EUR] * factor, ASC)", Success(valid, sort).Dax);
+    }
+
+    [Theory]
+    [InlineData("VAR maxN = [Invoice line count] RETURN GENERATESERIES(1, maxN)")]
+    [InlineData("VAR maxD = [Trend end month] RETURN CALENDAR(DATE(2020, 1, 1), maxD)")]
+    public void ForcedProjectionProtectsLocalSeriesBounds(string input)
+    {
+        var query = $"EVALUATE\n-- @dax-interact: filter-target\nADDCOLUMNS({input}, \"Sales\", [Net sales EUR])";
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Theory]
+    [InlineData("UPPER(SELECTEDVALUE('Account'[Account Type]))")]
+    [InlineData("YEAR(LASTDATE('Invoices'[Billing Date]))")]
+    public void UnsupportedContextReadingFilterScalarIsRefused(string value)
+    {
+        var query = $"EVALUATE VAR cutoff = {value} RETURN DISTINCT(FILTER(VALUES('Account'[Key]), 'Account'[Key] > cutoff))";
+        var result = DaxRewriter.Rewrite(query, Account, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Fact]
+    public void RankLocalTableDoesNotAcquireContextTransition()
+    {
+        const string rank = "VAR t = VALUES('Invoices'[Billing Date]) RETURN IF(ISEMPTY(t), 1, 0)";
+        var query = $"EVALUATE TOPN(5, VALUES('Account'[Key]), {rank}, DESC)";
+        var dax = Success(query, Account).Dax;
+        Assert.Contains(rank, dax);
+        Assert.Contains("KEEPFILTERS(", dax);
     }
 
     [Fact]
@@ -289,6 +357,36 @@ public partial class EngineTests
         var dax = Success(query, Account).Dax;
         Assert.Contains(predicate, dax);
         Assert.Contains("KEEPFILTERS(", dax);
+        var request = new InteractionRequest(Highlights: Account.Filters, HighlightMode: "dualQuery");
+        Assert.Contains(predicate, Success(query, request).HighlightDax);
+        const string dates = "VAR staticDates = CALENDAR(DATE(2020, 1, 1), DATE(2020, 12, 31)) RETURN COUNTROWS(staticDates) > 0";
+        Assert.Contains(dates, Success(query.Replace(predicate, dates), request).HighlightDax);
+    }
+
+    [Theory]
+    [InlineData("[Trend end month]")]
+    [InlineData("LASTDATE('Invoices'[Billing Date])")]
+    public void SharedCalendarBoundCannotBeHighlighted(string value)
+    {
+        var query = $"""
+            EVALUATE VAR cutoff = {value}
+            RETURN SELECTCOLUMNS(CALENDAR(DATE(2020, 1, 1), cutoff), "End", cutoff, "Sales", [Net sales EUR])
+            """;
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Theory]
+    [InlineData("[Trend end month]", "SELECTCOLUMNS(CALENDAR(DATE(2020, 1, 1), cutoff), \"Sales\", [Net sales EUR])")]
+    [InlineData("[Invoice line count]", "SELECTCOLUMNS(GENERATESERIES(1, cutoff), \"Sales\", [Net sales EUR])")]
+    [InlineData("[Trend end month]", "TOPN(5, CALENDAR(DATE(2020, 1, 1), cutoff), [Net sales EUR], DESC)")]
+    public void ProjectionAndTopPreserveEvaluatingBounds(string value, string output)
+    {
+        var query = $"EVALUATE VAR cutoff = {value} RETURN {output}";
+        var highlighted = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains($"VAR cutoff = {value} RETURN", highlighted);
+        Assert.Contains("KEEPFILTERS(__ix_hl1)", highlighted);
     }
 
     [Theory]
@@ -757,7 +855,7 @@ public partial class EngineTests
     [Theory]
     [InlineData("COUNTROWS(winners)")]
     [InlineData("VAR score = COUNTROWS(winners) RETURN score")]
-    public void RetainedLocalTieBreakerIsFilteredInBothRankAndOrder(string score)
+    public void RetainedLocalTieBreakerFiltersOrderWithoutTransitioningRankLocals(string score)
     {
         var tie = $"VAR winners = VALUES('Account'[Key]) RETURN {score}";
         var query = $"""
@@ -765,7 +863,9 @@ public partial class EngineTests
             ORDER BY 'Trend Date'[Month Start] ASC, {tie} DESC
             """;
         var result = Success(query, Account with { OrderBy = [new(Column: new("Trend Date", "Month Start"), Direction: "desc")] });
-        Assert.Equal(2, result.Dax!.Split($"VAR winners = CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_f1)) RETURN {score}").Length - 1);
+        var clauses = result.Dax!.Split("ORDER BY");
+        Assert.Contains($"CALCULATE({tie}, KEEPFILTERS(__ix_f1))", clauses[0]);
+        Assert.Contains($"VAR winners = CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_f1)) RETURN {score}", clauses[1]);
     }
 
     [Fact]
