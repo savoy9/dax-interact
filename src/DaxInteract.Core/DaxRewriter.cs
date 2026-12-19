@@ -214,7 +214,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             if (request.OrderBy?.Length > 0 && p.Mode == "keepFilters") rankingFilters.Add(filter.Apply(expr));
             foreach (var target in targets)
             {
-                if (target.Kind == "ranking" && request.OrderBy?.Length > 0) continue;
+                if (target.Kind == "ranking" && request.OrderBy?.Length > 0 && plan.OutputRanks.Contains(target.Node.Span.Start)) continue;
                 if (target.Kind is "SUMMARIZECOLUMNS" or "ADDMISSINGITEMS" && p.Mode == "keepFilters")
                     IntersectCluster((Call)target.Node, p.Fields);
                 if (!applications.TryGetValue(target, out var args)) applications[target] = args = [];

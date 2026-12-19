@@ -56,7 +56,8 @@ internal sealed class Plan
     internal Call? Output { get; private set; }
     internal Call? HighlightSite { get; private set; }
     private readonly List<Diagnostic> diagnostics = [];
-    private readonly HashSet<(int, bool)> visited = [];
+    private readonly HashSet<(int, bool, bool)> visited = [];
+    internal readonly HashSet<int> OutputRanks = [];
     internal readonly HashSet<int> GrainScalars = [];
     internal bool TopAfterOutput { get; private set; }
     private readonly HashSet<string> locals = new(Names.Comparer);
@@ -206,7 +207,7 @@ internal sealed class Plan
     internal static bool Visible(IdentifierNameSyntax id, SyntaxNode declaration)
     {
         if (id.Span.Start < declaration.Span.End || InDefinition(id) ||
-            id.Parent is QualifiedNameSyntax or Call or PrefixUnaryExpressionSyntax) return false;
+            id.Parent is QualifiedNameSyntax or Call or PrefixUnaryExpressionSyntax { OperatorToken.Text: "@" }) return false;
         foreach (var scope in id.Ancestors().OfType<VariableExpressionSyntax>())
         {
             if (declaration.Parent?.Span == scope.Span) return true;
@@ -216,7 +217,7 @@ internal sealed class Plan
         return declaration is QueryVariableDefinitionSyntax;
     }
 
-    private IEnumerable<ExpressionSyntax> Dependencies(ExpressionSyntax expression)
+    private IEnumerable<Variable> Dependencies(ExpressionSyntax expression)
     {
         var pending = new Stack<ExpressionSyntax>();
         HashSet<int> seen = [];
@@ -225,14 +226,14 @@ internal sealed class Plan
             foreach (var id in current.DescendantNodes().Prepend(current).OfType<IdentifierNameSyntax>())
                 if (Variables.TryGetValue(id.ValueText, out var v) && Visible(id, v.Declaration) && seen.Add(v.Expression.Span.Start))
                 {
-                    yield return v.Expression;
+                    yield return v;
                     pending.Push(v.Expression);
                 }
     }
 
     private void MarkGrain(ExpressionSyntax expression)
     {
-        foreach (var dependency in Dependencies(expression)) GrainScalars.Add(dependency.Span.Start);
+        foreach (var dependency in Dependencies(expression)) GrainScalars.Add(dependency.Expression.Span.Start);
     }
 
     private static bool Aggregate(string name) => name is "SUM" or "SUMX" or "COUNTROWS" or "AVERAGE" or "MIN" or "MAX"
@@ -241,14 +242,24 @@ internal sealed class Plan
         or "MEDIANX" or "CONCATENATEX" or "STDEV.S" or "STDEV.P" or "STDEVX.S" or "STDEVX.P" or "VAR.S" or "VAR.P"
         or "VARX.S" or "VARX.P" or "PERCENTILE.INC" or "PERCENTILE.EXC" or "PERCENTILEX.INC" or "PERCENTILEX.EXC";
 
-    private bool IsTable(ExpressionSyntax e) => e is QuotedNameSyntax ||
+    internal static ExpressionSyntax Unwrap(ExpressionSyntax expression)
+    {
+        while (expression is ParenthesizedExpressionSyntax p) expression = p.Expression;
+        return expression;
+    }
+
+    private bool IsTable(ExpressionSyntax expression)
+    {
+        var e = Unwrap(expression);
+        return e is QuotedNameSyntax ||
         e is IdentifierNameSyntax id && Model.Schema?.Tables.Any(t => Names.Equal(t.Name, id.ValueText)) == true ||
         e is Call fn && fn.Function() is "CALCULATETABLE" or "ADDCOLUMNS" or "SELECTCOLUMNS"
             or "SUMMARIZECOLUMNS" or "SUMMARIZE" or "ROW" or "TOPN" or "FILTER" or "TREATAS"
             or "ADDMISSINGITEMS" or "NATURALLEFTOUTERJOIN" or "UNION" or "VALUES" or "DISTINCT"
             or "GENERATESERIES" or "CALENDAR" or "CALENDARAUTO" or "DATATABLE";
+    }
 
-    private bool DependsOnEvaluation(ExpressionSyntax e) => Evaluates(e) || Dependencies(e).Any(Evaluates);
+    private bool DependsOnEvaluation(ExpressionSyntax e) => Evaluates(e) || Dependencies(e).Any(v => Evaluates(v.Expression));
 
     private void AddVariable(string name, SyntaxNode declaration, ExpressionSyntax expression)
     {
@@ -296,7 +307,7 @@ internal sealed class Plan
         {
             QualifiedNameSyntax q => q.QualifierName,
             QuotedNameSyntax t => t.ValueText,
-            IdentifierNameSyntax id when id.Parent is not (Call or QualifiedNameSyntax or PrefixUnaryExpressionSyntax)
+            IdentifierNameSyntax id when id.Parent is not (Call or QualifiedNameSyntax or PrefixUnaryExpressionSyntax { OperatorToken.Text: "@" })
                 && !Variables.ContainsKey(id.ValueText) => id.ValueText,
             _ => null
         })
@@ -309,18 +320,20 @@ internal sealed class Plan
         return trivia.Contains("@dax-interact: filter-target", StringComparison.Ordinal) ? "target" : "";
     }
 
-    private void Visit(ExpressionSyntax e, bool output, string hint = "")
+    private void Visit(ExpressionSyntax e, bool output, string hint = "", bool trackTop = true)
     {
-        if (!visited.Add((e.Span.Start, output))) return;
+        if (e is ParenthesizedExpressionSyntax && Hint(e) is { Length: > 0 } outerHint) hint = outerHint;
+        e = Unwrap(e);
+        if (!visited.Add((e.Span.Start, output, trackTop))) return;
         if (e is VariableExpressionSyntax v)
         {
-            Visit(v.Return.Expression, output, hint);
+            Visit(v.Return.Expression, output, hint, trackTop);
             return;
         }
         if (Hint(e) is { Length: > 0 } h) hint = h;
         if (e is IdentifierNameSyntax id && Variables.TryGetValue(id.ValueText, out var variable))
         {
-            Visit(variable.Expression, output, Hint(variable.Declaration) is { Length: > 0 } vh ? vh : hint);
+            Visit(variable.Expression, output, Hint(variable.Declaration) is { Length: > 0 } vh ? vh : hint, trackTop);
             return;
         }
         if (hint == "ignore") return;
@@ -341,42 +354,48 @@ internal sealed class Plan
         switch (kind)
         {
             case "TOPN" when args.Length >= 2:
-                if (!Tops.Contains(c)) Tops.Add(c);
-                TopAfterOutput |= output;
-                Visit(args[1], output, hint);
+                if (trackTop)
+                {
+                    if (!Tops.Any(t => t.Span == c.Span)) Tops.Add(c);
+                    TopAfterOutput |= output;
+                }
+                Visit(args[1], output, hint, trackTop);
                 foreach (var rank in args.Skip(2).Where((_, i) => i % 2 == 0))
-                    if (!(output && rank is BracketedNameSyntax alias && Aliases.ContainsKey(alias.ValueText)) && Evaluates(rank))
+                {
+                    if (trackTop) OutputRanks.Add(rank.Span.Start);
+                    if (RankEvaluates(rank, c))
                         Sites.Add(new(rank, "ranking", true, [], hint == "target"));
+                }
                 return;
             case "NATURALLEFTOUTERJOIN" when args.Length == 2:
-                Visit(args[0], false);
-                Visit(args[1], output);
+                Visit(args[0], false, trackTop: trackTop);
+                Visit(args[1], output, trackTop: trackTop);
                 return;
             case "ADDMISSINGITEMS":
                 var source = args.FirstOrDefault(a => a is IdentifierNameSyntax or Call);
                 if (source is null) Ambiguous(c);
-                else Visit(source, output);
+                else Visit(source, output, trackTop: trackTop);
                 Sites.Add(new(c, kind, false, args.Where(a => a != source).SelectMany(Tables)
                     .Distinct(Names.Comparer).ToArray(), hint == "target"));
                 return;
             case "CALCULATETABLE":
                 Sites.Add(new(c, kind, Evaluates(args[0]), Tables(args[0]), hint == "target"));
-                if (args[0] is Call || args[0] is IdentifierNameSyntax variableRef && Variables.ContainsKey(variableRef.ValueText))
+                if (Unwrap(args[0]) is Call || Unwrap(args[0]) is IdentifierNameSyntax variableRef && Variables.ContainsKey(variableRef.ValueText))
                 {
-                    Visit(args[0], output);
+                    Visit(args[0], output, trackTop: trackTop);
                     // The enclosing CALCULATETABLE supplies the context for inline expressions,
                     // but a pre-evaluated VAR or SUMMARIZECOLUMNS needs its own site.
-                    Sites.RemoveAll(s => s.Node.Span == args[0].Span && s.Kind is "ROW" or "ADDCOLUMNS" or "VALUES" or "DISTINCT" or "table");
+                    Sites.RemoveAll(s => s.Node.Span == Unwrap(args[0]).Span && s.Kind is "ROW" or "ADDCOLUMNS" or "VALUES" or "DISTINCT" or "table");
                 }
                 else if (output) Output ??= c;
                 return;
             case "SELECTCOLUMNS":
                 RegisterOutput(c, output);
-                Visit(args[0], false);
+                Visit(args[0], false, trackTop: trackTop);
                 if (Evaluates(c)) Sites.Add(new(c, "table", true, Tables(c), hint == "target"));
                 return;
             case "ADDCOLUMNS":
-                if (args[0] is IdentifierNameSyntax or Call && hint != "target") Visit(args[0], false);
+                if (Unwrap(args[0]) is IdentifierNameSyntax or Call && hint != "target") Visit(args[0], false, trackTop: trackTop);
                 break;
             case "SUMMARIZECOLUMNS":
             case "ROW":
@@ -404,17 +423,25 @@ internal sealed class Plan
     {
         if (output) Output = c;
         bool complete = true;
+        var computed = output && c.Function() is "SELECTCOLUMNS" or "ADDCOLUMNS"
+            ? ComputedColumns(c.Args()[0]) : null;
         foreach (var p in c.Projections())
         {
             var expr = p.Expression.WithoutIgnore();
+            if (computed is not null && References(expr, computed)) complete = false;
             foreach (var dependency in Dependencies(expr))
             {
-                if (IsTable(dependency))
+                var value = Unwrap(dependency.Expression);
+                if (IsTable(value))
                 {
-                    Visit(dependency, false);
+                    var hint = Hint(dependency.Declaration);
+                    if (hint == "ignore") continue;
+                    if (hint != "target" && value is Call filter && PureFilter(filter) &&
+                        OnlyFilterUses(dependency)) continue;
+                    Visit(dependency.Expression, false, hint, trackTop: false);
                     complete = false;
                 }
-                else if (Evaluates(dependency)) complete = false;
+                else if (Evaluates(value)) complete = false;
             }
             if (!output) continue;
             if (!Aliases.TryAdd(p.Alias, p.Expression)) Ambiguous(c);
@@ -423,6 +450,86 @@ internal sealed class Plan
         if (output && complete && Highlights.Count > 0 && !Highlights.Any(p => Aliases.ContainsKey("__hl_" + p.Alias)))
             HighlightSite = c;
     }
+
+    private bool OnlyFilterUses(Variable dependency)
+    {
+        var name = Variables.First(pair => pair.Value == dependency).Key;
+        return Tree.Root.DescendantNodes().OfType<IdentifierNameSyntax>()
+            .Where(id => Names.Equal(id.ValueText, name) && Visible(id, dependency.Declaration))
+            .All(Writer.IsFilterArgument);
+    }
+
+    private bool PureFilter(Call call)
+    {
+        var args = call.Args();
+        return call.Function() switch
+        {
+            "TREATAS" => args.FirstOrDefault() is TableConstructorExpressionSyntax or PrefixUnaryExpressionSyntax { OperatorToken.Text: "@" }
+                && !DependsOnEvaluation(args[0]),
+            "FILTER" => args is [Call all, var predicate] && all.Function() == "ALL" && !DependsOnEvaluation(predicate),
+            _ => false
+        };
+    }
+
+    private static bool References(ExpressionSyntax expr, HashSet<string> names) =>
+        names.Count > 0 && expr.DescendantNodes().Prepend(expr).OfType<BracketedNameSyntax>()
+            .Any(b => b.Parent is not QualifiedNameSyntax && names.Contains(b.ValueText));
+
+    private IEnumerable<Call> ProjectionLineage(ExpressionSyntax input)
+    {
+        HashSet<int> seen = [];
+        while (seen.Add(input.Span.Start))
+        {
+            input = Unwrap(input);
+            if (input is IdentifierNameSyntax id && Variables.TryGetValue(id.ValueText, out var variable))
+            {
+                input = variable.Expression;
+                continue;
+            }
+            if (input is not Call call) yield break;
+            var args = call.Args();
+            switch (call.Function())
+            {
+                case "TOPN" when args.Length >= 2: input = args[1]; break;
+                case "CALCULATETABLE" or "FILTER" when args.Length > 0: input = args[0]; break;
+                case "ADDCOLUMNS" or "SELECTCOLUMNS" when args.Length > 0:
+                    yield return call;
+                    input = args[0];
+                    break;
+                case "SUMMARIZECOLUMNS" or "SUMMARIZE" or "ROW": yield return call; yield break;
+                default: yield break;
+            }
+        }
+    }
+
+    private HashSet<string> ComputedColumns(ExpressionSyntax input)
+    {
+        HashSet<string> names = new(Names.Comparer);
+        foreach (var call in ProjectionLineage(input).Reverse())
+        {
+            var computed = call.Projections().Where(p => DependsOnEvaluation(p.Expression) || References(p.Expression, names))
+                .Select(p => p.Alias).ToArray();
+            if (call.Function() == "SELECTCOLUMNS") names.Clear();
+            names.UnionWith(computed);
+        }
+        return names;
+    }
+
+    internal bool RankAlias(string name, Call top)
+    {
+        foreach (var call in ProjectionLineage(top.Args()[1]))
+        {
+            if (call.Projections().Any(p => Names.Equal(p.Alias, name))) return true;
+            if (call.Function() == "SELECTCOLUMNS") break;
+        }
+        return false;
+    }
+
+    internal bool RankEvaluates(ExpressionSyntax rank, Call top) => Evaluates(rank) &&
+        !rank.DescendantNodes().Prepend(rank).OfType<BracketedNameSyntax>()
+            .Any(b => b.Parent is not QualifiedNameSyntax && RankAlias(b.ValueText, top));
+
+    internal bool IsMeasure(string name) => localMeasures.Contains(name) || Model.IsMeasure(name);
 
     private void Ambiguous(SyntaxNode node)
     {
@@ -453,6 +560,7 @@ internal sealed class Plan
         HashSet<int> seen = [];
         while (current is not null && seen.Add(current.Span.Start))
         {
+            current = Unwrap(current);
             if (current.Span == top.Span) return false;
             if (current is IdentifierNameSyntax id && Variables.TryGetValue(id.ValueText, out var v))
             {

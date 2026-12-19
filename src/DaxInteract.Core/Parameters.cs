@@ -34,7 +34,7 @@ internal sealed partial class Writer
         bool constructor = call?.Function() == "TREATAS" && args.Length > 0 && args[0].Span == node.Span;
         return binding.Kind switch
         {
-            "scalar" => parent is null && !constructor && target == node && !RequiresTable(node),
+            "scalar" => parent is null && !constructor && target == node && ScalarCompatible(node),
             "filterValues" => constructor && fields.Length > 0 && args.Length == fields.Length + 1 &&
                 args.Skip(1).Zip(fields).All(pair => pair.First is QualifiedNameSyntax q &&
                     pair.Second.Matches(new(q.QualifierName, q.ObjectName))),
@@ -44,7 +44,23 @@ internal sealed partial class Writer
         };
     }
 
-    private static bool RequiresTable(ExpressionSyntax node)
+    private static bool ScalarCompatible(ExpressionSyntax node)
+    {
+        if (RequiresTableOrColumn(node)) return false;
+        while (node.Parent is ParenthesizedExpressionSyntax parens) node = parens;
+        var declaration = node.Parent;
+        string? name = declaration switch
+        {
+            QueryVariableDefinitionSyntax v => v.Identifier.ValueText,
+            VariableDeclarationSyntax v => v.Identifier.ValueText,
+            _ => null
+        };
+        return name is null || !node.SyntaxTree.Root.DescendantNodes().OfType<IdentifierNameSyntax>().Any(id =>
+            Names.Equal(id.ValueText, name) && Plan.Visible(id, declaration!) &&
+            (RequiresTableOrColumn(id) || FilterParent(id) is not null));
+    }
+
+    private static bool RequiresTableOrColumn(ExpressionSyntax node)
     {
         while (true)
         {
@@ -60,10 +76,15 @@ internal sealed partial class Writer
             "TOPN" or "SAMPLE" => index == 1,
             "TOPNSKIP" => index == 2,
             "UNION" or "INTERSECT" or "EXCEPT" or "CROSSJOIN" or "GENERATE" or "GENERATEALL"
-                or "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" or "ADDMISSINGITEMS" or "SUMMARIZE"
+                or "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" or "ADDMISSINGITEMS"
                 or "CALCULATETABLE" or "VALUES" or "DISTINCT" or "ALL" or "ALLSELECTED" or "REMOVEFILTERS"
                 or "KEEPFILTERS" or "NONVISUAL" or "TREATAS" => true,
-            "COUNTROWS" or "FILTER" or "SELECTCOLUMNS" or "ADDCOLUMNS" or "GROUPBY" or "ISEMPTY"
+            "MIN" or "MAX" when call.Args().Length == 2 => false,
+            "COUNTROWS" or "FILTER" or "SELECTCOLUMNS" or "ADDCOLUMNS" or "GROUPBY" or "ISEMPTY" or "SUMMARIZE"
+                or "STDEVX.P" or "STDEVX.S" or "VARX.P" or "VARX.S" or "PERCENTILEX.INC" or "PERCENTILEX.EXC"
+                or "SUM" or "AVERAGE" or "AVERAGEA" or "MIN" or "MINA" or "MAX" or "MAXA" or "COUNT"
+                or "COUNTA" or "COUNTBLANK" or "DISTINCTCOUNT" or "DISTINCTCOUNTNOBLANK" or "STDEV.S" or "STDEV.P"
+                or "VAR.S" or "VAR.P" or "MEDIAN" or "PRODUCT" or "PERCENTILE.INC" or "PERCENTILE.EXC"
                 or "SUMX" or "COUNTX" or "COUNTAX" or "MINX" or "MAXX" or "AVERAGEX" or "MEDIANX" or "PRODUCTX"
                 or "CONCATENATEX" or "CONTAINS" or "CONTAINSROW" or "RANKX" => index == 0,
             _ => false
@@ -81,7 +102,7 @@ internal sealed partial class Writer
         var groups = plan.Parameters.GroupBy(p => p.Operand.ToString(), Names.Comparer)
             .OrderBy(g => plan.Bindings[g.Key] switch
             {
-                { Kind: "filterSlot", Column: null, Columns: null } => 2,
+                { Kind: "filterSlot", Fields.Length: 0 } => 2,
                 { Kind: "filterSlot" } => 1,
                 _ => 0
             });
@@ -223,6 +244,8 @@ internal sealed partial class Writer
                 edits.Add((v.Return.ReturnKeyword.Span.Start, v.Return.ReturnKeyword.Span.End, ""));
         return remaining.ToArray();
     }
+
+    internal static bool IsFilterArgument(ExpressionSyntax e) => FilterParent(UnwrapSlot(e)) is not null;
 
     private static Call? FilterParent(ExpressionSyntax e)
     {
