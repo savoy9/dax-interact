@@ -136,6 +136,9 @@ public static class DaxRewriter
                 if (parsed.GetDiagnostics().Count != 0 || parsed.Root is not QueryCompilationUnitSyntax { Statements.Count: 1 } ||
                     parsed.Root.DescendantNodes().OfType<PrefixUnaryExpressionSyntax>().Any(p => p.OperatorToken.Text == "@"))
                     throw new Refusal("Rewritten query failed syntax validation.", "DAXR2099_OUTPUT", plan.Evaluate);
+                if (plan.Evaluate!.StartAt is not null && request.StartAt is null &&
+                    request.OrderBy is not { Length: > 0 } && filters.Length == 0 && highlights.Length == 0 &&
+                    plan.Parameters.Count == 0) return plan.Dax;
                 return parsed.Text.Text;
             }
             return Result(Emit(first), second.Tree is not null ? Emit(second) : null);
@@ -245,7 +248,8 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             if (arg is QualifiedNameSyntax || removed.TryGetValue(call, out var indexes) &&
                 indexes.Contains(Array.FindIndex(call.Args(), a => a.Span == arg.Span))) continue;
             var target = arg is Call nonvisual && nonvisual.Function() == "NONVISUAL" && nonvisual.Args().Length == 1 ? nonvisual.Args()[0] : arg;
-            if (target is Call keep && keep.Function() == "KEEPFILTERS") continue;
+            if (target is Call keep && keep.Function() is "KEEPFILTERS" or "ROLLUPADDISSUBTOTAL"
+                or "ROLLUP" or "ROLLUPGROUP" or "ROLLUPISSUBTOTAL") continue;
             var expression = target;
             HashSet<string> seen = new(Names.Comparer);
             while (expression is IdentifierNameSyntax id && seen.Add(id.ValueText) && plan.Variables.TryGetValue(id.ValueText, out var v))

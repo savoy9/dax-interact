@@ -14,9 +14,7 @@ internal sealed partial class Writer
         var evaluate = plan.Evaluate!;
         var order = evaluate.OrderBy;
         cursorPosition = order?.Span.End ?? evaluate.Expression.Span.End;
-        if (evaluate.StartAt is { } original && (request.StartAt is not null || request.OrderBy?.Length > 0 ||
-            request.Filters?.Length > 0 || request.Highlights?.Length > 0 || plan.Parameters.Count > 0))
-            Replace(original, "");
+        if (evaluate.StartAt is { } original) Replace(original, "");
         if (request.OrderBy is not { Length: > 0 } keys)
         {
             if (order is not null && request.StartAt is not null)
@@ -26,6 +24,7 @@ internal sealed partial class Writer
         if (!plan.Analysis.Capabilities.DynamicSort || plan.Output is not { } output)
             throw new Refusal("Cannot identify a unique sortable result.", "DAXR2030_SORT", evaluate);
         List<string> outer = [], inner = [];
+        HashSet<string> backingKeys = new(Names.Comparer);
         foreach (var key in keys)
         {
             if (key is null) throw new Refusal("Missing sort key.", "DAXR2030_SORT", output);
@@ -36,6 +35,7 @@ internal sealed partial class Writer
             {
                 projected = QuoteBracketedName(alias);
                 expr = expr.WithoutIgnore();
+                ValidateRankSource(expr);
                 source = expr.ToString();
                 field = FieldOf(expr);
                 if (!plan.TopAfterOutput && rankingFilters.Count != 0 && plan.Evaluates(expr))
@@ -50,6 +50,7 @@ internal sealed partial class Writer
                 var match = plan.Aliases.FirstOrDefault(pair => FieldOf(pair.Value) is { } f && field.Matches(f));
                 if (match.Key is not null)
                 {
+                    ValidateRankSource(match.Value);
                     projected = QuoteBracketedName(match.Key);
                     source = match.Value.WithoutIgnore().ToString();
                 }
@@ -60,12 +61,14 @@ internal sealed partial class Writer
             if (field is not null && plan.Model.Column(field)?.SortByColumn is { Length: > 0 } backing)
             {
                 var sort = new Field(field.Table, backing);
+                if (!backingKeys.Add(sort.Dax)) continue;
                 if (plan.Model.Column(sort) is null) throw new Refusal("Missing SortByColumn metadata.", node: output);
                 source = projected = sort.Dax;
                 field = sort;
                 var match = plan.Aliases.FirstOrDefault(pair => FieldOf(pair.Value) is { } f && sort.Matches(f));
                 if (match.Key is not null)
                 {
+                    ValidateRankSource(match.Value);
                     projected = QuoteBracketedName(match.Key);
                     source = match.Value.WithoutIgnore().ToString();
                 }
@@ -85,8 +88,8 @@ internal sealed partial class Writer
                 }
                 else if (!IsProjected(output, sort))
                 {
-                    if (output.Function() != "SUMMARIZECOLUMNS")
-                        throw new Refusal("Project the backing sort column first.", node: output);
+                    if (output.Function() != "SUMMARIZECOLUMNS" || plan.Sites.Any(s => s.Kind == "ADDMISSINGITEMS"))
+                        throw new Refusal("Project the backing sort column in every grouping stage first.", "DAXR2030_SORT", output);
                     Insert(output.ArgumentList.OpenParenToken.Span.End, source + ", ");
                 }
             }
@@ -107,7 +110,7 @@ internal sealed partial class Writer
                     string dir = Names.Equal(key.DirectionToken.Text, "DESC") ? "DESC" : "ASC";
                     var rank = args[2 + i * 2].WithoutIgnore();
                     string source = rank.ToString();
-                    if (rankingFilters.Count > 0 && plan.Evaluates(rank))
+                    if (!plan.TopAfterOutput && rankingFilters.Count > 0 && plan.Evaluates(rank))
                         source = $"CALCULATE({source}, {string.Join(", ", rankingFilters)})";
                     outer.Add($"{key.Expression} {dir}");
                     inner.Add($"{source}, {dir}");
@@ -119,6 +122,20 @@ internal sealed partial class Writer
         string clause = "ORDER BY " + string.Join(", ", outer);
         if (order is null) Insert(cursorPosition, "\n" + clause);
         else Replace(order, clause);
+    }
+
+    private void ValidateRankSource(ExpressionSyntax expression)
+    {
+        if (plan.TopAfterOutput || plan.Tops.SingleOrDefault() is not { } top) return;
+        foreach (var node in expression.DescendantNodes().Prepend(expression))
+        {
+            if (node is IdentifierNameSyntax id && id.Parent is not (QualifiedNameSyntax or CallExpressionSyntax) &&
+                plan.Variables.TryGetValue(id.ValueText, out var variable) && variable.Declaration.Span.End > top.Span.Start)
+                throw new Refusal($"VAR {id} is not in scope at TOPN.", "DAXR2030_SORT", id);
+            if (node is BracketedNameSyntax b && b.Parent is not QualifiedNameSyntax &&
+                (!plan.Model.IsMeasure(b.ValueText) || plan.ComputedAfterTop(b.ValueText, top)))
+                throw new Refusal($"Cannot resolve {b} at TOPN.", "DAXR2030_SORT", b);
+        }
     }
 
     private string? TypeOf(Field? field) => field is null ? null : plan.Model.Column(field)?.DataType;

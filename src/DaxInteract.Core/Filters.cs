@@ -109,7 +109,9 @@ internal sealed class Filters(ModelIndex model)
             var incoming = CompileAll(p.IncomingFilters);
             if (incoming.Any(f => f.Predicate.Mode != "keepFilters" || f.Predicate.Parameter is not null))
                 throw new Refusal("Ranking scope accepts only intersecting filters.");
-            string ranking = $"TOPN({p.Count}, ALL({columns}), CALCULATE({p.OrderBy.Trim()}), {Direction(p.Direction)})";
+            string candidates = fields.Length == 1 ? $"VALUES({columns})"
+                : $"SUMMARIZE({QuoteTableName(fields[0].Table)}, {columns})";
+            string ranking = $"TOPN({p.Count}, {candidates}, CALCULATE({p.OrderBy.Trim()}), {Direction(p.Direction)})";
             if (incoming.Length > 0)
                 ranking = $"CALCULATETABLE({ranking}, {string.Join(", ", incoming.Select(f => f.Apply(f.Expression)))})";
             return new(p, $"CALCULATETABLE({ranking}, REMOVEFILTERS())");
@@ -140,7 +142,7 @@ internal sealed class Filters(ModelIndex model)
                 {
                     "equals" => Equal(col),
                     "startsWith" => Equal($"LEFT({col}, LEN({quoted}))"),
-                    "contains" when p.CaseSensitive => $"CONTAINSSTRINGEXACT({col}, {escaped})",
+                    "contains" when p.CaseSensitive => $"CONTAINSSTRINGEXACT({col}, {quoted})",
                     "contains" => $"CONTAINSSTRING({col}, {escaped})",
                     _ => throw new Refusal("Unsupported text comparison.")
                 };

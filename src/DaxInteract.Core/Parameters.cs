@@ -34,13 +34,38 @@ internal sealed partial class Writer
         bool constructor = call?.Function() == "TREATAS" && args.Length > 0 && args[0].Span == node.Span;
         return binding.Kind switch
         {
-            "scalar" => parent is null && !constructor && target == node &&
-                !(call?.Function() is "CALCULATETABLE" or "SELECTCOLUMNS" or "ADDCOLUMNS" && args[0].Span == node.Span),
+            "scalar" => parent is null && !constructor && target == node && !RequiresTable(node),
             "filterValues" => constructor && fields.Length > 0 && args.Length == fields.Length + 1 &&
                 args.Skip(1).Zip(fields).All(pair => pair.First is QualifiedNameSyntax q &&
                     pair.Second.Matches(new(q.QualifierName, q.ObjectName))),
             "filterTable" => parent is not null || node.Parent is VariableDeclarationSyntax or QueryVariableDefinitionSyntax,
             "filterSlot" => parent is not null && target == node,
+            _ => false
+        };
+    }
+
+    private static bool RequiresTable(ExpressionSyntax node)
+    {
+        while (true)
+        {
+            if (node.Parent is ParenthesizedExpressionSyntax parens) node = parens;
+            else if (node.Parent is ReturnClauseSyntax { Parent: VariableExpressionSyntax scope }) node = scope;
+            else break;
+        }
+        if (node.Parent is EvaluateStatementSyntax) return true;
+        if (node.Parent is not ArgumentSyntax { Parent.Parent: Call call }) return false;
+        int index = Array.FindIndex(call.Args(), arg => arg.Span == node.Span);
+        return call.Function() switch
+        {
+            "TOPN" or "SAMPLE" => index == 1,
+            "TOPNSKIP" => index == 2,
+            "UNION" or "INTERSECT" or "EXCEPT" or "CROSSJOIN" or "GENERATE" or "GENERATEALL"
+                or "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" or "ADDMISSINGITEMS" or "SUMMARIZE"
+                or "CALCULATETABLE" or "VALUES" or "DISTINCT" or "ALL" or "ALLSELECTED" or "REMOVEFILTERS"
+                or "KEEPFILTERS" or "NONVISUAL" or "TREATAS" => true,
+            "COUNTROWS" or "FILTER" or "SELECTCOLUMNS" or "ADDCOLUMNS" or "GROUPBY" or "ISEMPTY"
+                or "SUMX" or "COUNTX" or "COUNTAX" or "MINX" or "MAXX" or "AVERAGEX" or "MEDIANX" or "PRODUCTX"
+                or "CONCATENATEX" or "CONTAINS" or "CONTAINSROW" or "RANKX" => index == 0,
             _ => false
         };
     }
@@ -64,7 +89,7 @@ internal sealed partial class Writer
         {
             var name = group.Key;
             var binding = plan.Bindings[name];
-            Field[] fields = binding.Columns ?? (binding.Column is null ? [] : [binding.Column]);
+            var fields = binding.Fields;
             bool Matches(Filter filter)
             {
                 var p = filter.Predicate;
@@ -139,7 +164,11 @@ internal sealed partial class Writer
                         if (wrapper.Function() == "KEEPFILTERS" && matches[0].Predicate.Mode != "keepFilters" ||
                             wrapper.Function() == "NONVISUAL" && parent?.Function() != "SUMMARIZECOLUMNS")
                             throw new Refusal("Conflicting filter wrapper.", node: node);
-                        Replace(node, matches[0].Expression);
+                        var match = matches[0];
+                        if (parent?.Function() is "SUMMARIZECOLUMNS" or "ADDMISSINGITEMS" && match.Predicate.Mode == "keepFilters")
+                            IntersectCluster(parent, match.Predicate.Fields);
+                        Replace(node, wrapper.Function() == "NONVISUAL" && match.Predicate.Mode == "keepFilters"
+                            ? match.Apply(match.Expression) : match.Expression);
                         continue;
                     }
                     if (binding.Kind == "filterSlot" && parent is null ||
@@ -152,8 +181,11 @@ internal sealed partial class Writer
                         foreach (var use in Uses(target.Parent!))
                         {
                             var wrapped = UnwrapSlot(use);
-                            if (FilterParent(wrapped) is null || wrapped is Call w && w.Function() != "KEEPFILTERS")
+                            var useParent = FilterParent(wrapped);
+                            if (useParent is null || wrapped is Call w && w.Function() != "KEEPFILTERS")
                                 throw new Refusal("Filter variable has a non-filter consumer.", node: use);
+                            if (useParent.Function() is "SUMMARIZECOLUMNS" or "ADDMISSINGITEMS")
+                                IntersectCluster(useParent, matches[0].Predicate.Fields);
                             if (wrapped == use)
                             {
                                 Insert(use.Span.Start, "KEEPFILTERS(");
@@ -162,7 +194,7 @@ internal sealed partial class Writer
                             }
                         }
                     }
-                    if (parent?.Function() == "SUMMARIZECOLUMNS")
+                    if (parent?.Function() is "SUMMARIZECOLUMNS" or "ADDMISSINGITEMS")
                         foreach (var f in matches.Where(f => f.Predicate.Mode == "keepFilters"))
                             IntersectCluster(parent, f.Predicate.Fields);
                     Replace(node, string.Join(", ", matches.Select(f =>
@@ -201,6 +233,7 @@ internal sealed partial class Writer
         {
             "CALCULATETABLE" or "CALCULATE" when index > 0 => call,
             "SUMMARIZECOLUMNS" when index >= 0 && !args.Take(index).Any(a => a.IsLabel()) => call,
+            "ADDMISSINGITEMS" when args.Take(index).Any(a => a is IdentifierNameSyntax or Call) => call,
             _ => null
         };
     }
@@ -210,8 +243,7 @@ internal sealed partial class Writer
         var name = plan.Variables.SingleOrDefault(pair => pair.Value.Declaration.Span.Start == declaration.Span.Start).Key;
         if (name is null) throw new Refusal("Unsupported local filter scope.", node: declaration);
         return plan.Tree.Root.DescendantNodes().OfType<IdentifierNameSyntax>()
-            .Where(i => Names.Equal(i.ValueText, name) && i.Parent is not (PrefixUnaryExpressionSyntax or QualifiedNameSyntax or Call)
-                && !Plan.InDefinition(i));
+            .Where(i => Names.Equal(i.ValueText, name) && Plan.Visible(i, declaration));
     }
 
     private void Elide(ExpressionSyntax target)

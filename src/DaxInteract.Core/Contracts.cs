@@ -23,7 +23,10 @@ public sealed record Predicate(string Kind, Field? Column = null, string? Operat
 }
 
 public sealed record Binding(string Kind, Field? Column = null, JsonElement? Default = null,
-    string? OnEmpty = null, Field[]? Columns = null);
+    string? OnEmpty = null, Field[]? Columns = null)
+{
+    internal Field[] Fields => Columns is { Length: > 0 } ? Columns : Column is null ? [] : [Column];
+}
 public sealed record QueryConfig(Dictionary<string, Binding>? Parameters = null);
 public sealed record SortKey(string? Alias = null, Field? Column = null, string Direction = "asc");
 public sealed record Cursor(JsonElement[] Values, string StateHash);

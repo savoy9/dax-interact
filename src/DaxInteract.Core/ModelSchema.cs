@@ -70,11 +70,15 @@ internal sealed class ModelIndex
         while (pending.TryDequeue(out var table))
         {
             if (!seen.Add(table)) continue;
-            foreach (var r in Schema.Relationships.Where(r => r.IsActive && Names.Equal(r.FromTable, table)
-                && (Names.Equal(r.ToCardinality, "one") || r.ToCardinality == "1")))
+            foreach (var r in Schema.Relationships.Where(r => r.IsActive &&
+                (Names.Equal(r.ToCardinality, "one") || r.ToCardinality == "1")))
             {
-                if (Names.Equal(r.ToTable, target)) return true;
-                pending.Enqueue(r.ToTable);
+                string? next = Names.Equal(r.FromTable, table) ? r.ToTable :
+                    Names.Equal(r.ToTable, table) && (Names.Equal(r.FromCardinality, "one") || r.FromCardinality == "1")
+                        ? r.FromTable : null;
+                if (next is null) continue;
+                if (Names.Equal(next, target)) return true;
+                pending.Enqueue(next);
             }
         }
         return false;

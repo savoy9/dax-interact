@@ -15,6 +15,15 @@
     {"table":"Invoices","name":"Ingestion Row Id","isKey":true},
     {"table":"Invoices","name":"Ship Date"},
     {"table":"Invoices","name":"Customer Key"},
+    {"table":"Invoices","name":"Region Key"},
+    {"table":"Invoices","name":"Rate Key"},
+    {"table":"Invoices","name":"Document Type Key"},
+    {"table":"Customers","name":"Key","isKey":true},
+    {"table":"Regions","name":"Key","isKey":true},
+    {"table":"Budget Rate","name":"Key","isKey":true},
+    {"table":"Invoice Document Type","name":"Key","isKey":true},
+    {"table":"Products","name":"Type Key"},
+    {"table":"Product Type","name":"Key","isKey":true},
     {"table":"Invoices","name":"Product Key"},
     {"table":"Invoices","name":"Net Invoice Quantity"},
     {"table":"Invoices","name":"Local Currency"},
@@ -30,6 +39,11 @@
     {"table":"Budget Rate","name":"Rate"}
   ],
   "relationships": [
+    {"fromTable":"Invoices","fromColumn":"Customer Key","toTable":"Customers","toColumn":"Key"},
+    {"fromTable":"Invoices","fromColumn":"Region Key","toTable":"Regions","toColumn":"Key"},
+    {"fromTable":"Invoices","fromColumn":"Rate Key","toTable":"Budget Rate","toColumn":"Key"},
+    {"fromTable":"Invoices","fromColumn":"Document Type Key","toTable":"Invoice Document Type","toColumn":"Key"},
+    {"fromTable":"Products","fromColumn":"Type Key","toTable":"Product Type","toColumn":"Key"},
     {"fromTable":"Invoices","fromColumn":"Billing Date","toTable":"Trend Date","toColumn":"Month Start","isActive":true},
     {"fromTable":"Invoices","fromColumn":"Customer Key","toTable":"Account","toColumn":"Key","fromCardinality":"many","toCardinality":"one","crossFilterBehavior":"oneDirection","isActive":true},
     {"fromTable":"Invoices","fromColumn":"Product Key","toTable":"Products","toColumn":"Key","isActive":true}

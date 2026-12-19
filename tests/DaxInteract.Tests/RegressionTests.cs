@@ -192,13 +192,14 @@ public partial class EngineTests
     public void IsolatedRankingAndLiteralText()
     {
         var rank = new Predicate("topN", Count: 4, RankingFields: [Type], OrderBy: "'Invoices'[Net sales EUR]");
-        Assert.Contains("CALCULATETABLE(TOPN(4, ALL('Account'[Account Type]), CALCULATE('Invoices'[Net sales EUR]), DESC), REMOVEFILTERS())",
+        Assert.Contains("CALCULATETABLE(TOPN(4, VALUES('Account'[Account Type]), CALCULATE('Invoices'[Net sales EUR]), DESC), REMOVEFILTERS())",
             Success(Kpi, new([rank])).Dax);
         Assert.Contains("CALCULATETABLE(CALCULATETABLE(TOPN(", Success(Kpi, new([rank with { IncomingFilters = [DateFilter] }])).Dax);
         Assert.Null(DaxRewriter.Rewrite(Kpi, new([rank with { OrderBy = "'Invoices'[Unknown]" }]), Schema).Dax);
         var text = new Predicate("text", Type, "contains", Value: J("\"~*?\""), CaseSensitive: true,
             GroupOnKeys: [], Columns: [], RankingFields: []);
-        Assert.Contains("CONTAINSSTRINGEXACT('Account'[Account Type], \"~~~*~?\")", Success(Kpi, new([text])).Dax);
+        Assert.Contains("CONTAINSSTRINGEXACT('Account'[Account Type], \"~*?\")", Success(Kpi, new([text])).Dax);
+        Assert.Contains("CONTAINSSTRING('Account'[Account Type], \"~~~*~?\")", Success(Kpi, new([text with { CaseSensitive = false }])).Dax);
         Assert.Contains("LEFT('Account'[Account Type], LEN(\"~*?\")) = \"~*?\"",
             Success(Kpi, new([text with { Operator = "startsWith", CaseSensitive = false }])).Dax);
     }
@@ -260,6 +261,163 @@ public partial class EngineTests
         var expected = Success(Kpi, Account).Dax;
         await Task.WhenAll(Enumerable.Range(0, 32).Select(i => Task.Run(() =>
             Assert.Equal(i % 2 == 0 ? expected : Kpi, registry.RewritePrepared(current, i % 2 == 0 ? Account : new()).Dax))));
+    }
+
+    [Fact]
+    public void RankingScopeRetainsCandidateRestrictions()
+    {
+        var key = new Field("Account", "Key");
+        var rank = new Predicate("topN", Count: 1, RankingFields: [key], OrderBy: "[Net sales EUR]",
+            IncomingFilters: [new("set", key, Values: [J("2"), J("1")])]);
+        var one = Success(Kpi, new([rank]));
+        Assert.Contains("CALCULATETABLE(CALCULATETABLE(TOPN(1, VALUES('Account'[Key]), CALCULATE([Net sales EUR]), DESC), KEEPFILTERS(TREATAS({ 1, 2 }, 'Account'[Key]))), REMOVEFILTERS())", one.Dax);
+        var many = Success(Kpi, new([rank with { RankingFields = [key, Type] }]));
+        Assert.Contains("TOPN(1, SUMMARIZE('Account', 'Account'[Key], 'Account'[Account Type])", many.Dax);
+    }
+
+    [Fact]
+    public void AuthoredCursorDoesNotInvalidateItsReplacement()
+    {
+        const string query = "EVALUATE VALUES('Account'[Key]) ORDER BY 'Account'[Key] START AT 1";
+        var first = Success(query, new());
+        Assert.Equal(query, first.Dax);
+        var second = Success(query, new(StartAt: new([J("2")], first.StateHash!)));
+        Assert.Equal(first.StateHash, second.StateHash);
+        Assert.Equal(query.Replace("START AT 1", "START AT 2"), second.Dax!.Trim().ReplaceLineEndings(" "));
+        Assert.DoesNotContain(second.Diagnostics, d => d.Code == "DAXR3030_STALE_CURSOR");
+    }
+
+    [Theory]
+    [InlineData("ROLLUPADDISSUBTOTAL('Account'[Account Type], \"Total\")")]
+    [InlineData("ROLLUPGROUP('Account'[Account Type])")]
+    [InlineData("ROLLUP('Account'[Account Type])")]
+    [InlineData("ROLLUPISSUBTOTAL('Account'[Account Type], \"Total\")")]
+    public void GroupingModifiersAreNeverFilterTables(string group)
+    {
+        var r = Success($"EVALUATE SUMMARIZECOLUMNS({group}, ALL('Account'))", Account);
+        Assert.Contains($"SUMMARIZECOLUMNS({group}, KEEPFILTERS(ALL('Account')), KEEPFILTERS(", r.Dax);
+    }
+
+    [Theory]
+    [InlineData("KEEPFILTERS(@P)", "KEEPFILTERS(TREATAS(")]
+    [InlineData("NONVISUAL(@P)", "NONVISUAL(KEEPFILTERS(TREATAS(")]
+    [InlineData("F", "KEEPFILTERS(F)")]
+    public void BoundFilterClusters(string slot, string expected)
+    {
+        var query = "EVALUATE " + (slot == "F" ? "VAR F = @P RETURN " : "") +
+            $"SUMMARIZECOLUMNS('Account'[Account Type], ALL('Account'), {slot})";
+        var config = new QueryConfig(new() { ["P"] = new("filterTable", Type, Columns: []) });
+        var r = Success(query, Account with { Config = config });
+        Assert.Contains("KEEPFILTERS(ALL('Account')), " + expected, r.Dax);
+        Assert.Equal(0, r.AppliedStrategy.InjectedSites);
+    }
+
+    [Theory]
+    [InlineData("DISTINCTCOUNT('Invoices'[Customer Key])")]
+    [InlineData("COUNT('Invoices'[Customer Key])")]
+    [InlineData("COUNTAX(Invoices, 'Invoices'[Customer Key])")]
+    [InlineData("CONCATENATEX(Invoices, 'Invoices'[Customer Key])")]
+    [InlineData("[Net sales EUR]")]
+    public void PrecomputedScalarDisablesPartialPairing(string aggregation)
+    {
+        string query = $"EVALUATE VAR v = {aggregation} VAR w = v * 2 RETURN ROW(\"A\", w, \"B\", [Invoiced EUR])";
+        var analysis = QueryLinter.Check(query, null, Schema);
+        Assert.All(analysis.Variables, v => Assert.Equal("evaluation", v.Classification));
+        Assert.False(analysis.Capabilities.SingleQueryHighlight);
+        var r = Success(query, new(Highlights: Account.Filters));
+        Assert.Equal("dualQuery", r.AppliedStrategy.HighlightMode);
+        Assert.Contains($"VAR v = CALCULATE({aggregation}, KEEPFILTERS(", r.HighlightDax);
+        Assert.Null(DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "singleQuery"), Schema).Dax);
+    }
+
+    [Fact]
+    public void PrecomputedTableAndScalarKpiReceiveHighlightAtDefinition()
+    {
+        const string table = """EVALUATE VAR t = CALCULATETABLE(Invoices) RETURN ROW("N", COUNTROWS(t))""";
+        var r = Success(table, new(Highlights: Account.Filters));
+        Assert.Equal("dualQuery", r.AppliedStrategy.HighlightMode);
+        Assert.Contains("VAR t = CALCULATETABLE(Invoices, KEEPFILTERS(__ix_hl1))", r.HighlightDax);
+        Assert.Contains("VAR t = CALCULATETABLE(Invoices, KEEPFILTERS(", Success(table, Account).Dax);
+        const string scalar = """EVALUATE VAR v = [Net sales EUR] RETURN ROW("Sales", v)""";
+        Assert.Contains("VAR v = CALCULATE([Net sales EUR], KEEPFILTERS(__ix_hl1))",
+            Success(scalar, new(Highlights: Account.Filters, HighlightMode: "highlightOnly")).Dax);
+    }
+
+    [Theory]
+    [InlineData("EVALUATE SELECTCOLUMNS(ADDCOLUMNS(TOPN(5, Invoices, 'Invoices'[Billing Date], ASC), \"Computed\", [Net sales EUR]), \"X\", [Computed])")]
+    [InlineData("EVALUATE VAR T = TOPN(5, Invoices, 'Invoices'[Billing Date], ASC) VAR Later = 2 RETURN SELECTCOLUMNS(T, \"X\", Later)")]
+    public void RankSourceMustExistAtTop(string query)
+    {
+        var r = DaxRewriter.Rewrite(query, new(OrderBy: [new("X")]), Schema);
+        Assert.Null(r.Dax);
+        Assert.Contains(r.Diagnostics, d => d.Code == "DAXR2030_SORT");
+    }
+
+    [Fact]
+    public void OutputAliasesWinOverSameNamedMeasures()
+    {
+        const string query = """
+            EVALUATE TOPN(5, SELECTCOLUMNS(Invoices, "X", 'Invoices'[Billing Date], "Net sales EUR", [Invoiced EUR]),
+            [X], ASC, [Net sales EUR], DESC) ORDER BY [X] ASC, [Net sales EUR] DESC
+            """;
+        Assert.DoesNotContain("CALCULATE([Net sales EUR]", Success(query, Account).Dax);
+        Assert.Contains("[X], DESC, [Net sales EUR], DESC)",
+            Success(query, Account with { OrderBy = [new("X", Direction: "desc")] }).Dax);
+    }
+
+    [Fact]
+    public void SharedBackingColumnAndAddMissingConsistency()
+    {
+        const string grouped = "SUMMARIZECOLUMNS('Trend Date'[Year Month])";
+        var request = new InteractionRequest(OrderBy: [new(Column: Month), new(Column: Month)]);
+        Assert.Equal("EVALUATE SUMMARIZECOLUMNS('Trend Date'[Month Start], 'Trend Date'[Year Month])\nORDER BY 'Trend Date'[Month Start] ASC",
+            Success("EVALUATE " + grouped, request).Dax);
+        var missing = $"EVALUATE ADDMISSINGITEMS('Trend Date'[Year Month], {grouped}, 'Trend Date'[Year Month])";
+        var r = DaxRewriter.Rewrite(missing, request, Schema);
+        Assert.Contains(r.Diagnostics, d => d.Code == "DAXR2030_SORT");
+        var inner = """EVALUATE ADDMISSINGITEMS('Trend Date'[Year Month], SUMMARIZECOLUMNS('Trend Date'[Year Month], "X", SUM('Invoices'[Net Invoice Value])), 'Trend Date'[Year Month])""";
+        Assert.Equal(1, Success(inner, Account).AppliedStrategy.InjectedSites);
+    }
+
+    [Fact]
+    public void InnerShadowDoesNotConsumeOuterFilter()
+    {
+        const string query = """
+            EVALUATE VAR F = @P RETURN CALCULATETABLE(ROW("X", VAR F = 2 RETURN F + 1), F)
+            """;
+        var config = new QueryConfig(new() { ["P"] = new("filterTable", Type) });
+        var cleared = Success(query, new(Config: config));
+        Assert.Contains("VAR F = 2 RETURN F + 1", cleared.Dax);
+        Assert.DoesNotContain(", F)", cleared.Dax);
+        Assert.Contains("VAR F = 2 RETURN F + 1), KEEPFILTERS(F)", Success(query, Account with { Config = config }).Dax);
+    }
+
+    [Theory]
+    [InlineData("@A")]
+    [InlineData("VAR v = 1 RETURN @A")]
+    [InlineData("ROW(\"N\", COUNTROWS(@A))")]
+    [InlineData("TOPN(1, @A, [Net sales EUR], ASC)")]
+    [InlineData("FILTER(@A, TRUE())")]
+    [InlineData("SUMMARIZE(@A, 'Invoices'[Billing Date])")]
+    [InlineData("UNION(Invoices, @A)")]
+    [InlineData("VALUES(@A)")]
+    [InlineData("ADDMISSINGITEMS('Trend Date'[Month Start], @A)")]
+    public void ScalarBindingCannotSupplyTable(string expression)
+    {
+        var config = new QueryConfig(new() { ["A"] = new("scalar", Default: J("1")) });
+        var r = DaxRewriter.Rewrite("EVALUATE " + expression, new(Config: config), Schema);
+        Assert.Null(r.Dax);
+        Assert.Contains(r.Diagnostics, d => d.Code == "DAXR2021_BINDING");
+    }
+
+    [Fact]
+    public void ReverseOneToOnePathCanSupplyBackingKey()
+    {
+        var schema = Schema with { Relationships = [new("Trend Date", "Month Start", "Invoices", "Billing Date", "one", "one")] };
+        const string query = """EVALUATE SELECTCOLUMNS(Invoices, "Month", RELATED('Trend Date'[Year Month]))""";
+        Assert.Contains("RELATED('Trend Date'[Month Start])", Success(query, new(OrderBy: [new("Month")]), schema).Dax);
+        foreach (var target in new[] { "Customers", "Regions", "Product Type", "Budget Rate", "Invoice Document Type" })
+            Assert.Contains(Schema.Relationships, r => r.ToTable == target && r.IsActive);
     }
 
     [Fact]
