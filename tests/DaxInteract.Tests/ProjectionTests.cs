@@ -67,6 +67,11 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("DISTINCT(ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR]))")]
+    [InlineData("ADDMISSINGITEMS('Account'[Key], SUMMARIZECOLUMNS('Account'[Key], \"A\", [Net sales EUR]), 'Account'[Key])")]
+    [InlineData("(VAR x = 1 RETURN ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR]))")]
+    [InlineData("SUMMARIZE(ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR]), 'Account'[Key], [A])")]
+    [InlineData("ADDCOLUMNS(VALUES('Account'[Key]), \"__hl_B\", 1)")]
     [InlineData("ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR])")]
     [InlineData("SELECTCOLUMNS(Invoices, \"A\", [Net sales EUR])")]
     [InlineData("SUMMARIZECOLUMNS('Account'[Key], \"A\", [Net sales EUR])")]
@@ -108,7 +113,7 @@ public partial class EngineTests
         foreach (var request in new[] { Account, Account with { OrderBy = [new("X", Direction: "desc")] } })
         {
             var result = Success(query, request);
-            Assert.Contains("CALCULATE([X] + [Invoiced EUR], KEEPFILTERS(", result.Dax);
+            Assert.Equal(2, result.Dax!.Split("CALCULATE([X] + [Invoiced EUR], KEEPFILTERS(").Length - 1);
             Assert.DoesNotContain("CALCULATE([X],", result.Dax);
         }
     }
@@ -125,6 +130,8 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("VAR v = (VAR x = @A RETURN x) RETURN ROW(\"N\", COUNTROWS(v))")]
+    [InlineData("ROW(\"N\", CALCULATE([Net sales EUR], (VAR w = 1 RETURN @A)))")]
     [InlineData("SUMMARIZE(Invoices, @A, \"N\", [Net sales EUR])")]
     [InlineData("GROUPBY(Invoices, @A, \"N\", COUNTX(CURRENTGROUP(), 1))")]
     [InlineData("SUMMARIZE(Invoices, 'Invoices'[Customer Key], \"N\", 1, @A, 2)")]
@@ -152,11 +159,70 @@ public partial class EngineTests
             EVALUATE VAR t =
                 -- @dax-interact: ignore-filters
                 CALCULATETABLE(Invoices)
-            RETURN ROW("N", COUNTROWS(t))
+            RETURN ROW("N", CALCULATE([Net sales EUR], t))
             """;
         var result = Success(query, Account with { Highlights = [DateFilter], HighlightMode = "singleQuery" });
         Assert.Contains("CALCULATETABLE(Invoices)", result.Dax);
-        Assert.Contains("\"__hl_N\", CALCULATE(COUNTROWS(t), KEEPFILTERS(", result.Dax);
+        Assert.Contains("\"__hl_N\", CALCULATE(CALCULATE([Net sales EUR], t), KEEPFILTERS(", result.Dax);
+    }
+
+    [Fact]
+    public void RankingReplaysBindingsAndDiscardsOldRankAndOrderEdits()
+    {
+        const string query = """
+            EVALUATE VAR Selected = TREATAS(@Types, 'Account'[Account Type])
+            RETURN SELECTCOLUMNS(TOPN(5, Invoices, @Scale, DESC),
+                "Sales", CALCULATE([Net sales EUR], Selected) * @Scale)
+            ORDER BY @Scale DESC
+            """;
+        var config = new QueryConfig(new()
+        {
+            ["Types"] = new("filterValues", Type, OnEmpty: "elide"),
+            ["Scale"] = new("scalar", Default: J("3"))
+        });
+        var result = Success(query, new([DateFilter], Config: config, OrderBy: [new("Sales")]));
+        Assert.DoesNotContain("Selected", result.Dax);
+        Assert.DoesNotContain("@Scale", result.Dax);
+        Assert.Equal(2, result.Dax!.Split("CALCULATE([Net sales EUR] ) * 3").Length - 1);
+        Assert.Contains("TOPN(5, CALCULATETABLE(Invoices, KEEPFILTERS(", result.Dax);
+        Assert.EndsWith("ORDER BY [Sales] ASC", result.Dax);
+    }
+
+    [Fact]
+    public void RetainedRankAndOrderReplayScalarBinding()
+    {
+        const string query = """
+            EVALUATE TOPN(5, SELECTCOLUMNS(Invoices, "X", 1), [X], ASC, [Invoiced EUR] * @Scale, DESC)
+            ORDER BY [X] ASC, [Invoiced EUR] * @Scale DESC
+            """;
+        var config = new QueryConfig(new() { ["Scale"] = new("scalar", Default: J("2")) });
+        var result = Success(query, Account with { Config = config, OrderBy = [new("X")] });
+        Assert.Equal(2, result.Dax!.Split("CALCULATE([Invoiced EUR] * 2, KEEPFILTERS(").Length - 1);
+    }
+
+    [Fact]
+    public void SummarizeRetainsComputedGroupingColumn()
+    {
+        const string query = """EVALUATE SUMMARIZE(ADDCOLUMNS(VALUES('Account'[Key]), "A", [Net sales EUR]), 'Account'[Key], [A], "B", [Invoiced EUR])""";
+        Assert.Equal("dualQuery", Success(query, new(Highlights: Account.Filters)).AppliedStrategy.HighlightMode);
+    }
+
+    [Fact]
+    public void InnerProjectionScalarIsNotAGrainDependency()
+    {
+        const string query = """
+            EVALUATE VAR v = [Net sales EUR]
+            RETURN ADDCOLUMNS(ADDCOLUMNS(VALUES('Trend Date'[Month Start]), "A", v), "B", [Invoiced EUR])
+            """;
+        var result = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"));
+        Assert.Contains("VAR v = CALCULATE([Net sales EUR], KEEPFILTERS(", result.HighlightDax);
+    }
+
+    [Fact]
+    public void ParenthesizedReturnValidatesUnknownTable()
+    {
+        var analysis = QueryLinter.Check("EVALUATE (VAR x = 1 RETURN (UnknownTable))", null, Schema);
+        Assert.Contains(analysis.Diagnostics, d => d.Code == "DAXR1002_UNKNOWN_REFERENCE");
     }
 
     [Theory]
@@ -262,6 +328,8 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("", "NATURALLEFTOUTERJOIN(ADDCOLUMNS(VALUES('Account'[Key]), \"S\", 1), VALUES('Account'[Key]))", "S")]
+    [InlineData("", "NATURALINNERJOIN(VALUES('Account'[Key]), ADDCOLUMNS(VALUES('Account'[Key]), \"S\", 1))", "S")]
     [InlineData("", "SUMMARIZECOLUMNS('Account'[Key], \"S\", [Net sales EUR])", "S")]
     [InlineData("", "ADDCOLUMNS(Invoices, \"S\", [Net sales EUR])", "S")]
     [InlineData("", "SELECTCOLUMNS(Invoices, \"S\", [Net sales EUR])", "S")]

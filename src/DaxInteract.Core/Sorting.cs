@@ -36,7 +36,7 @@ internal sealed partial class Writer
                 projected = QuoteBracketedName(alias);
                 expr = expr.WithoutIgnore();
                 ValidateRankSource(expr);
-                source = expr.ToString();
+                source = RenderExpression(expr);
                 field = FieldOf(expr);
                 if (!plan.TopAfterOutput && rankingFilters.Count != 0 && plan.Tops.SingleOrDefault() is { } cap && plan.RankEvaluates(expr, cap))
                     source = $"CALCULATE({source}, {string.Join(", ", rankingFilters)})";
@@ -52,7 +52,7 @@ internal sealed partial class Writer
                 {
                     ValidateRankSource(match.Value);
                     projected = QuoteBracketedName(match.Key);
-                    source = match.Value.WithoutIgnore().ToString();
+                    source = RenderExpression(match.Value.WithoutIgnore());
                 }
                 else if (!resolvedKeys.Contains(field.Dax) && !IsProjected(output, field))
                     throw new Refusal("Sort column is not projected.", "DAXR2030_SORT", output);
@@ -71,7 +71,7 @@ internal sealed partial class Writer
                 {
                     ValidateRankSource(match.Value);
                     projected = QuoteBracketedName(match.Key);
-                    source = match.Value.WithoutIgnore().ToString();
+                    source = RenderExpression(match.Value.WithoutIgnore());
                 }
                 else if (output.Function() == "SELECTCOLUMNS")
                 {
@@ -109,22 +109,32 @@ internal sealed partial class Writer
                 {
                     var key = order.Items[i];
                     var field = FieldOf(key.Expression);
-                    if (!resolvedKeys.Add(field?.Dax ?? key.Expression.ToString())) continue;
+                    string projected = RenderExpression(key.Expression);
+                    if (!resolvedKeys.Add(field?.Dax ?? projected)) continue;
                     string dir = Names.Equal(key.DirectionToken.Text, "DESC") ? "DESC" : "ASC";
                     var rank = args[2 + i * 2].WithoutIgnore();
-                    string source = rank.ToString();
+                    string source = RenderExpression(rank);
                     if (rankingFilters.Count > 0 && plan.RankEvaluates(rank, top))
                         source = $"CALCULATE({source}, {string.Join(", ", rankingFilters)})";
-                    outer.Add($"{key.Expression} {dir}");
+                    if (rankingFilters.Count > 0 && plan.OrderEvaluates(key.Expression))
+                        projected = $"CALCULATE({projected}, {string.Join(", ", rankingFilters)})";
+                    outer.Add($"{projected} {dir}");
                     inner.Add($"{source}, {dir}");
                     keyTypes.Add(TypeOf(field));
                 }
             }
-            edits.Add((args[1].Span.End, top.ArgumentList.CloseParenToken.Span.Start, ", " + string.Join(", ", inner)));
+            int start = args[1].Span.End, end = top.ArgumentList.CloseParenToken.Span.Start;
+            // A wrapper closing at start belongs to the input table, not the old ranks.
+            edits.RemoveAll(e => e.Start > start && e.End <= end);
+            edits.Add((start, end, ", " + string.Join(", ", inner)));
         }
         string clause = "ORDER BY " + string.Join(", ", outer);
         if (order is null) Insert(cursorPosition, "\n" + clause);
-        else Replace(order, clause);
+        else
+        {
+            edits.RemoveAll(e => e.Start >= order.Span.Start && e.End <= order.Span.End);
+            Replace(order, clause);
+        }
     }
 
     private void ValidateRankSource(ExpressionSyntax expression)

@@ -166,10 +166,11 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
 
     internal DaxSyntaxTree Render() => plan.Tree.WithChanges(Changes(plan.Tree.Root.FullSpan));
 
-    private IEnumerable<TextChange> Changes(TextSpan span)
+    private IEnumerable<TextChange> Changes(TextSpan span, bool expression = false)
     {
         int pos = span.Start;
-        foreach (var group in edits.Where(e => span.Start <= e.Start && e.End <= span.End)
+        foreach (var group in edits.Where(e => span.Start <= e.Start && e.End <= span.End &&
+            (!expression || e.Start < span.End))
             .GroupBy(e => e.Start).OrderBy(g => g.Key))
         {
             if (group.Key < pos || group.Count(e => e.End > e.Start) > 1)
@@ -184,7 +185,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
         var span = expression.Span;
         var text = new StringBuilder();
         int pos = span.Start;
-        foreach (var change in Changes(span))
+        foreach (var change in Changes(span, expression: true))
         {
             text.Append(plan.Dax, pos, change.Span.Start - pos).Append(change.NewText);
             pos = change.Span.End;

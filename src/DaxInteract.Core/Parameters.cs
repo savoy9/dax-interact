@@ -51,7 +51,7 @@ internal sealed partial class Writer
         pending.Push(node);
         while (pending.TryPop(out var use))
         {
-            while (use.Parent is ParenthesizedExpressionSyntax parens) use = parens;
+            use = Plan.ConsumerExpression(use);
             if (RequiresTableOrColumn(use) || FilterParent(use) is not null) return false;
             var declaration = use.Parent;
             string? name = declaration switch
@@ -69,12 +69,6 @@ internal sealed partial class Writer
 
     private static bool RequiresTableOrColumn(ExpressionSyntax node)
     {
-        while (true)
-        {
-            if (node.Parent is ParenthesizedExpressionSyntax parens) node = parens;
-            else if (node.Parent is ReturnClauseSyntax { Parent: VariableExpressionSyntax scope }) node = scope;
-            else break;
-        }
         if (node.Parent is EvaluateStatementSyntax) return true;
         if (node.Parent is not ArgumentSyntax { Parent.Parent: Call call }) return false;
         var args = call.Args();
