@@ -62,10 +62,27 @@ public partial class EngineTests
             RETURN result
             """;
         Assert.Contains("VAR cutoff = CALCULATE([Net sales EUR] * 0.1, KEEPFILTERS(__ix_f1))", Success(query, Account).Dax);
+        var highlight = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains("VAR cutoff = [Net sales EUR] * 0.1", highlight);
+        Assert.Contains("KEEPFILTERS(__ix_hl1)", highlight);
         var unknown = query.Replace("[Net sales EUR] * 0.1", "LOOKUPVALUE('Account'[Key], 'Account'[Account Type], \"Key Account\")");
         var result = DaxRewriter.Rewrite(unknown, Account, Schema);
         Assert.Null(result.Dax);
         Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Fact]
+    public void LocalDateCutoffIsFilteredButNotHighlighted()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR cutoff = [Trend start month]
+                RETURN ADDCOLUMNS(FILTER(VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start] >= cutoff), "Sales", [Net sales EUR])
+            RETURN result
+            """;
+        Assert.Contains("VAR cutoff = CALCULATE([Trend start month], KEEPFILTERS(__ix_f1))", Success(query, Account).Dax);
+        var highlight = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains("VAR cutoff = [Trend start month]", highlight);
+        Assert.Contains("KEEPFILTERS(__ix_hl1)", highlight);
     }
 
     [Fact]
@@ -81,16 +98,33 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public void TrailingHintDoesNotIgnoreTheNextDeclaration(string newline)
+    {
+        var query = $"DEFINE VAR a = 1 -- @dax-interact: ignore-filters{newline}VAR b = [Net sales EUR]{newline}" +
+            "EVALUATE SUMMARIZECOLUMNS('Trend Date'[Month Start], \"S\", [Net sales EUR], \"B\", b)";
+        Assert.Contains("VAR b = CALCULATE([Net sales EUR], KEEPFILTERS(__ix_f1))", Success(query, Account).Dax);
+    }
+
+    [Theory]
+    [InlineData("EVALUATE CALCULATETABLE(Invoices, -- @dax-interact: ignore-filters\n VAR f = VAR types = VALUES('Account'[Account Type]) RETURN TREATAS(types, 'Account'[Account Type]) RETURN f)")]
+    [InlineData("EVALUATE VAR result = -- @dax-interact: ignore-filters\n VAR n = VAR types = VALUES('Account'[Account Type]) RETURN COUNTROWS(types) RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC) RETURN result")]
+    [InlineData("DEFINE VAR types = VALUES('Account'[Account Type]) /* @dax-interact: ignore-filters */ VAR f = TREATAS(types, 'Account'[Account Type]) EVALUATE SUMMARIZECOLUMNS('Trend Date'[Month Start], \"Sales\", CALCULATE([Net sales EUR], f))")]
+    [InlineData("DEFINE VAR types = VALUES('Account'[Account Type]) /* @dax-interact: ignore-filters */ VAR n = COUNTROWS(types) EVALUATE ROW(\"N\", n, \"S\", [Net sales EUR])")]
     [InlineData("EVALUATE /* @dax-interact: ignore-filters */ VAR n = VAR types = VALUES('Account'[Account Type]) RETURN COUNTROWS(types) RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)")]
     [InlineData("DEFINE /* @dax-interact: ignore-filters */ VAR f = VAR types = VALUES('Account'[Account Type]) RETURN TREATAS(types, 'Account'[Account Type]) EVALUATE CALCULATETABLE(Invoices, f)")]
     public void IgnoredVariableProtectsNestedTables(string query)
     {
         var dax = Success(query, Account).Dax;
-        Assert.Contains("VAR types = VALUES('Account'[Account Type]) RETURN", dax);
+        Assert.Contains("VAR types = VALUES('Account'[Account Type])", dax);
         Assert.Contains("KEEPFILTERS(", dax);
     }
 
     [Theory]
+    [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), 'Account'[Key] IN TOPN(1, VALUES('Account'[Key]), 'Account'[Key], ASC)) EVALUATE ROW(\"Sales\", CALCULATE([Net sales EUR], f))")]
+    [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), NOT ISEMPTY('Account')) EVALUATE CALCULATETABLE(Invoices, f)")]
+    [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), CONTAINS('Account', 'Account'[Account Type], \"Key Account\")) EVALUATE CALCULATETABLE(Invoices, f)")]
     [InlineData("EVALUATE VAR f = TREATAS({SELECTEDVALUE('Account'[Account Type])}, 'Account'[Account Type]) RETURN CALCULATETABLE(Invoices, f)")]
     [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), ISFILTERED('Account'[Account Type])) EVALUATE CALCULATETABLE(Invoices, f)")]
     [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), SELECTEDVALUE('Account'[Account Type]) = \"Key Account\") EVALUATE CALCULATETABLE(Invoices, f)")]
@@ -309,15 +343,31 @@ public partial class EngineTests
     }
 
     [Fact]
-    public void RetainedLocalTieBreakerIsFilteredInBothRankAndOrder()
+    public void ReplacedRankCannotKeepFiltersOnLocalWinners()
     {
-        const string tie = "VAR t = VALUES('Account'[Account Type]) RETURN COUNTROWS(t)";
+        const string query = """
+            EVALUATE VAR result = VAR winners = VALUES('Account'[Key])
+                RETURN TOPN(1, VALUES('Trend Date'[Month Start]), COUNTROWS(winners), DESC)
+            RETURN result
+            """;
+        var request = Account with { OrderBy = [new(Column: new("Trend Date", "Month Start"))] };
+        var result = DaxRewriter.Rewrite(query, request, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Theory]
+    [InlineData("COUNTROWS(winners)")]
+    [InlineData("VAR score = COUNTROWS(winners) RETURN score")]
+    public void RetainedLocalTieBreakerIsFilteredInBothRankAndOrder(string score)
+    {
+        var tie = $"VAR winners = VALUES('Account'[Key]) RETURN {score}";
         var query = $"""
             EVALUATE TOPN(5, VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start], ASC, {tie}, DESC)
             ORDER BY 'Trend Date'[Month Start] ASC, {tie} DESC
             """;
         var result = Success(query, Account with { OrderBy = [new(Column: new("Trend Date", "Month Start"), Direction: "desc")] });
-        Assert.Equal(2, result.Dax!.Split("VAR t = CALCULATETABLE(VALUES('Account'[Account Type]), KEEPFILTERS(__ix_f1)) RETURN COUNTROWS(t)").Length - 1);
+        Assert.Equal(2, result.Dax!.Split($"VAR winners = CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_f1)) RETURN {score}").Length - 1);
     }
 
     [Fact]

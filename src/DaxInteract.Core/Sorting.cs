@@ -40,7 +40,7 @@ internal sealed partial class Writer
         {
             if (deferredRankVars.Count == 0) return;
             FlushRankOwner(key.Span.Start);
-            foreach (var variable in plan.Dependencies(key)) FlushRankOwner(variable.Expression.Span.Start);
+            foreach (var variable in plan.Dependencies(key, includeLocals: true)) FlushRankOwner(variable.Expression.Span.Start);
         }
 
         string FilterRank(string expression)

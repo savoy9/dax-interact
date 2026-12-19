@@ -265,7 +265,10 @@ internal sealed class Plan
         // A consumer can contain its input declaration, so order by completion, not start.
         foreach (var local in localCountVariables.Values.OrderByDescending(d => d.Span.End))
             ClassifyCountVariable(local.Initializer, identifiers[local.Identifier.ValueText].Where(id => Visible(id, local)));
-        foreach (var (name, variable) in Variables.OrderByDescending(pair => pair.Value.Declaration.Span.End))
+        var locals = Tree.Root.DescendantNodes().OfType<VariableDeclarationSyntax>()
+            .Where(d => !InQueryChain(d))
+            .Select(d => KeyValuePair.Create(d.Identifier.ValueText, new Variable(d, d.Initializer)));
+        foreach (var (name, variable) in Variables.Concat(locals).OrderByDescending(pair => pair.Value.Declaration.Span.End))
         {
             var uses = identifiers[name].Where(id => Visible(id, variable.Declaration)).ToArray();
             if (uses.Length == 0) continue;
@@ -295,6 +298,15 @@ internal sealed class Plan
         }
     }
 
+    private Variable? ResolveVariable(IdentifierNameSyntax id, bool includeLocals)
+    {
+        if (includeLocals && LocalDeclaration(id) is { } local && !InQueryChain(local))
+            return new(local, local.Initializer);
+        return Variables.TryGetValue(id.ValueText, out var query) && Visible(id, query.Declaration) ? query : null;
+    }
+
+    private bool Ignored(Variable v) => Hint(v.Declaration) == "ignore" || Hint(v.Expression) == "ignore";
+
     internal IEnumerable<Variable> Dependencies(ExpressionSyntax expression, bool includeLocals = false, bool skipIgnored = false)
     {
         var pending = new Stack<ExpressionSyntax>();
@@ -303,14 +315,10 @@ internal sealed class Plan
         while (pending.TryPop(out var current))
             foreach (var id in current.DescendantNodes().Prepend(current).OfType<IdentifierNameSyntax>())
             {
-                Variable v;
-                if (includeLocals && LocalDeclaration(id) is { } local && !InQueryChain(local))
-                    v = new(local, local.Initializer);
-                else if (Variables.TryGetValue(id.ValueText, out var query) && Visible(id, query.Declaration))
-                    v = query;
-                else continue;
+                if (ResolveVariable(id, includeLocals) is not { } v) continue;
+                if (skipIgnored && (Ignored(v) || id.Span != current.Span && id.Ancestors().TakeWhile(a => a.Span != current.Span)
+                    .OfType<VariableDeclarationSyntax>().Any(d => Hint(d) == "ignore" || Hint(d.Initializer) == "ignore"))) continue;
                 if (!seen.Add(v.Expression.Span.Start)) continue;
-                if (skipIgnored && (Hint(v.Declaration) == "ignore" || Hint(v.Expression) == "ignore")) continue;
                 yield return v;
                 pending.Push(v.Expression);
             }
@@ -322,8 +330,8 @@ internal sealed class Plan
     {
         expression = Unwrap(expression);
         if (!grainVisited.Add((expression.Span.Start, consumer?.Span.Start ?? -1))) return;
-        if (expression is IdentifierNameSyntax id && Variables.TryGetValue(id.ValueText, out var v) &&
-            Visible(id, v.Declaration) && IsTable(v.Expression))
+        if (expression is IdentifierNameSyntax id && ResolveVariable(id, includeLocals: true) is { } v &&
+            !Ignored(v) && IsTable(v.Expression))
         {
             MarkGrain(v.Expression, consumer);
             return;
@@ -363,7 +371,8 @@ internal sealed class Plan
                 return;
             }
         }
-        foreach (var dependency in Dependencies(expression)) GrainScalars.Add(dependency.Expression.Span.Start);
+        foreach (var dependency in Dependencies(expression, includeLocals: true, skipIgnored: true))
+            GrainScalars.Add(dependency.Expression.Span.Start);
     }
 
     private static bool Aggregate(string name) => name is "SUM" or "SUMX" or "COUNTROWS" or "AVERAGE" or "MIN" or "MAX"
@@ -497,9 +506,15 @@ internal sealed class Plan
     private string Hint(SyntaxNode n)
     {
         int start = n.FullSpan.Start;
-        // Same-line block comments belong to the token preceding VAR.
+        // A comment after a comma or assignment introduces the pending expression.
+        // A trailing comment on a completed declaration must not reach the next line.
         if (start > 0 && n is VariableDeclarationSyntax or QueryVariableDefinitionSyntax)
-            start = Tree.Root.FindToken(start - 1).Span.End;
+        {
+            var previous = Tree.Root.FindToken(start - 1);
+            int prevEnd = previous.Span.End;
+            if (previous.Text is "," or "=" || !Dax.AsSpan(prevEnd, start - prevEnd).ContainsAny('\r', '\n'))
+                start = prevEnd;
+        }
         var trivia = Dax[start..n.Span.Start];
         if (trivia.Contains("@dax-interact: ignore-filters", StringComparison.Ordinal)) return "ignore";
         return trivia.Contains("@dax-interact: filter-target", StringComparison.Ordinal) ? "target" : "";
@@ -509,9 +524,7 @@ internal sealed class Plan
         id.Ancestors().OfType<VariableExpressionSyntax>().SelectMany(scope => scope.Declarations)
             .FirstOrDefault(d => Names.Equal(d.Identifier.ValueText, id.ValueText) && Visible(id, d));
 
-    private bool IsVariable(IdentifierNameSyntax id) =>
-        LocalDeclaration(id) is { } local && !InQueryChain(local) ||
-        Variables.TryGetValue(id.ValueText, out var variable) && Visible(id, variable.Declaration);
+    private bool IsVariable(IdentifierNameSyntax id) => ResolveVariable(id, includeLocals: true) is not null;
 
     private void VisitTopCount(Call top, ExpressionSyntax count, bool forced)
     {
@@ -523,7 +536,7 @@ internal sealed class Plan
         while (pending.TryPop(out var current))
         {
             var expression = current.Expression;
-            VisitTableDependencies(expression);
+            if (!current.Ignore) VisitTableDependencies(expression);
             MarkGrain(expression, top);
             foreach (var dependency in Dependencies(expression))
             {
@@ -535,7 +548,7 @@ internal sealed class Plan
                 var local = LocalDeclaration(id);
                 if (local is null || InQueryChain(local) || !seen.Add(local.Span.Start)) continue;
                 localCountVariables[local.Span.Start] = local;
-                pending.Push((local.Initializer, ignoreCount || Hint(local) == "ignore" || Hint(local.Initializer) == "ignore"));
+                pending.Push((local.Initializer, current.Ignore || Hint(local) == "ignore" || Hint(local.Initializer) == "ignore"));
             }
             if (current.Ignore) continue;
             var tables = Tables(expression);
@@ -744,7 +757,7 @@ internal sealed class Plan
         {
             var expr = p.Expression.WithoutIgnore();
             if (computed is not null && References(expr, computed)) complete = false;
-            foreach (var dependency in Dependencies(expr))
+            foreach (var dependency in Dependencies(expr, skipIgnored: true))
             {
                 var value = Unwrap(dependency.Expression);
                 if (IsTable(value))
@@ -795,7 +808,9 @@ internal sealed class Plan
     {
         static bool Reads(ExpressionSyntax root) => root.DescendantNodes().Prepend(root).OfType<Call>().Any(c =>
             c.Function() is "SELECTEDVALUE" or "HASONEVALUE" or "HASONEFILTER" or "ISFILTERED"
-                or "ISCROSSFILTERED" or "ISINSCOPE" or "FILTERS" or "ALLSELECTED" or "ALLEXCEPT" ||
+                or "ISCROSSFILTERED" or "ISINSCOPE" or "FILTERS" or "ALLSELECTED" or "ALLEXCEPT"
+                or "ISEMPTY" or "CONTAINS" or "CONTAINSROW" or "CALCULATETABLE" or "FIRSTDATE" or "LASTDATE"
+                or "FIRSTNONBLANK" or "LASTNONBLANK" or "FIRSTNONBLANKVALUE" or "LASTNONBLANKVALUE" ||
             // A TOPN source is visited and filtered separately, not exempted with its wrapper.
             c.Function() is "VALUES" or "DISTINCT" && !c.Ancestors().OfType<Call>().Any(parent =>
                 parent.Function() == "TOPN" && parent.Args() is [_, var table, ..] && Unwrap(table).Span == c.Span));
@@ -804,12 +819,11 @@ internal sealed class Plan
 
     private bool PureFilter(Call call)
     {
-        if (ReadsFilterContext(call)) return false;
+        if (ReadsFilterContext(call) || call.DescendantNodes().OfType<Call>().Any(c => c.Function() == "TOPN")) return false;
         var args = call.Args();
         return call.Function() switch
         {
-            "ALL" or "ALLNOBLANKROW" => !DependsOnEvaluation(call) &&
-                !call.DescendantNodes().OfType<Call>().Any(c => c.Function() == "TOPN"),
+            "ALL" or "ALLNOBLANKROW" => !DependsOnEvaluation(call),
             "KEEPFILTERS" when args is [Call inner] => PureFilter(inner),
             "TREATAS" => args.FirstOrDefault() is TableConstructorExpressionSyntax or PrefixUnaryExpressionSyntax { OperatorToken.Text: "@" }
                 && !DependsOnEvaluation(args[0]),
