@@ -20,6 +20,40 @@ public partial class EngineTests
     }
 
     [Fact]
+    public void TreatAsRowSourceCannotSilentlyBypassFiltering()
+    {
+        const string query = "EVALUATE VAR t = TREATAS({1, 2}, 'Account'[Key]) RETURN DISTINCT(FILTER(t, 'Account'[Key] > 0))";
+        var result = DaxRewriter.Rewrite(query, Account, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Theory]
+    [InlineData("ADDCOLUMNS(FILTER(TOPN(5, Invoices, 'Invoices'[Net Invoice Value], DESC), 'Invoices'[Net Invoice Value] > 0), \"B\", [Invoiced EUR])", true)]
+    [InlineData("DISTINCT(FILTER(TOPN(5, Invoices, 'Invoices'[Net Invoice Value], DESC), 'Invoices'[Net Invoice Value] > 0))", true)]
+    [InlineData("SUMMARIZE(FILTER(TOPN(5, Invoices, 'Invoices'[Net Invoice Value], DESC), 'Invoices'[Net Invoice Value] > 0), 'Invoices'[Customer Key])", false)]
+    public void FilterPreservesOutputCapButNotAcrossAggregation(string expression, bool outputCap)
+    {
+        var query = $"EVALUATE {expression} ORDER BY 'Invoices'[Net Invoice Value] DESC";
+        var result = Success(query, new(OrderBy: [new(Column: new("Invoices", "Customer Key"))]));
+        var expected = outputCap ? expression.Replace("'Invoices'[Net Invoice Value], DESC", "'Invoices'[Customer Key], ASC") : expression;
+        Assert.Equal($"EVALUATE {expected} ORDER BY 'Invoices'[Customer Key] ASC", result.Dax);
+    }
+
+    [Fact]
+    public void FilterPredicateTableDoesNotCapOutput()
+    {
+        const string query = """
+            EVALUATE VAR t = TOPN(2, Invoices, 'Invoices'[Net Invoice Value], DESC)
+            RETURN ADDCOLUMNS(FILTER(Invoices, COUNTROWS(t) > 0), "B", [Invoiced EUR])
+            """;
+        var result = Success(query, Account with { OrderBy = [new(Column: new("Invoices", "Customer Key"))] });
+        Assert.Contains("TOPN(2, CALCULATETABLE(Invoices, KEEPFILTERS(", result.Dax);
+        Assert.Contains("'Invoices'[Net Invoice Value], DESC)", result.Dax);
+        Assert.EndsWith("ORDER BY 'Invoices'[Customer Key] ASC", result.Dax);
+    }
+
+    [Fact]
     public void InlineFilterStillVisitsPrecomputedInput()
     {
         const string query = """
@@ -163,6 +197,9 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("UNION(ROW(\"A\", [Net sales EUR]), ROW(\"A\", [Invoiced EUR]))")]
+    [InlineData("CROSSJOIN(VALUES('Account'[Key]), ROW(\"__hl_B\", 1))")]
+    [InlineData("DISTINCT(UNION(ROW(\"A\", [Net sales EUR]), ROW(\"A\", [Invoiced EUR])))")]
     [InlineData("DISTINCT(ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR]))")]
     [InlineData("ADDMISSINGITEMS('Account'[Key], SUMMARIZECOLUMNS('Account'[Key], \"A\", [Net sales EUR]), 'Account'[Key])")]
     [InlineData("(VAR x = 1 RETURN ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR]))")]
@@ -336,12 +373,17 @@ public partial class EngineTests
         Assert.Equal(query.Replace("@A", "2"), Success(query, new(Config: config)).Dax);
     }
 
-    [Fact]
-    public void ProjectedWindowKeyKeepsBaselineStart()
+    [Theory]
+    [InlineData("", "GENERATESERIES(0, 23)")]
+    [InlineData("VAR offsets = GENERATESERIES(0, 23)", "offsets")]
+    [InlineData("VAR offsets = GENERATESERIES(0, 23) VAR seriesAlias = (offsets)", "seriesAlias")]
+    [InlineData("VAR offsets = GENERATESERIES(0, 23)", "(VAR x = 1 RETURN offsets)")]
+    public void ProjectedWindowKeyKeepsBaselineStart(string declarations, string source)
     {
-        const string query = """
+        var query = $"""
             EVALUATE VAR WindowStart = [Trend start month]
-            VAR Months = SELECTCOLUMNS(GENERATESERIES(0, 23), "Key", EDATE(WindowStart, [Value]))
+            {declarations}
+            VAR Months = SELECTCOLUMNS({source}, "Key", EDATE(WindowStart, [Value]))
             RETURN ADDCOLUMNS(Months, "Sales", [Net sales EUR])
             """;
         var dax = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
@@ -508,6 +550,7 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("DISTINCT(UNION(ROW(\"Computed\", [Net sales EUR]), ROW(\"Computed\", [Invoiced EUR])))")]
     [InlineData("ADDCOLUMNS(VALUES('Account'[Key]), \"Computed\", [Net sales EUR])")]
     [InlineData("SUMMARIZECOLUMNS('Account'[Key], \"Computed\", [Net sales EUR])")]
     [InlineData("SELECTCOLUMNS(Invoices, \"Computed\", [Net sales EUR])")]

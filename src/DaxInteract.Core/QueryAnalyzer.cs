@@ -279,7 +279,7 @@ internal sealed class Plan
             if (call.Function() == "SELECTCOLUMNS" && args.Length > 0)
             {
                 MarkGrain(args[0], call);
-                bool synthetic = Unwrap(args[0]) is Call source && source.Function() is
+                bool synthetic = ResolveInput(args[0]) is Call source && source.Function() is
                     "GENERATESERIES" or "CALENDAR" or "CALENDARAUTO" or "DATATABLE" or "ROW";
                 foreach (var projection in call.Projections())
                     if (synthetic || !DependsOnEvaluation(projection.Expression) ||
@@ -318,13 +318,23 @@ internal sealed class Plan
         return expression;
     }
 
-    private bool IsTable(ExpressionSyntax expression, HashSet<int>? seen = null)
+    private ExpressionSyntax ResolveInput(ExpressionSyntax expression)
     {
-        var e = Unwrap(expression);
-        if (e is VariableExpressionSyntax scope) return IsTable(scope.Return.Expression, seen);
-        if (e is IdentifierNameSyntax alias && Variables.TryGetValue(alias.ValueText, out var variable) &&
-            Visible(alias, variable.Declaration))
-            return (seen ??= []).Add(e.Span.Start) && IsTable(variable.Expression, seen);
+        HashSet<int>? seen = null;
+        while (true)
+        {
+            expression = Unwrap(expression);
+            if (expression is VariableExpressionSyntax scope) expression = scope.Return.Expression;
+            else if (expression is IdentifierNameSyntax alias && Variables.TryGetValue(alias.ValueText, out var variable) &&
+                Visible(alias, variable.Declaration) && (seen ??= []).Add(alias.Span.Start))
+                expression = variable.Expression;
+            else return expression;
+        }
+    }
+
+    private bool IsTable(ExpressionSyntax expression)
+    {
+        var e = ResolveInput(expression);
         return e is QuotedNameSyntax ||
         e is IdentifierNameSyntax id && Model.Schema?.Tables.Any(t => Names.Equal(t.Name, id.ValueText)) == true ||
         e is Call fn && fn.Function() is "CALCULATETABLE" or "ADDCOLUMNS" or "SELECTCOLUMNS"
@@ -512,6 +522,12 @@ internal sealed class Plan
     private void VisitInput(ExpressionSyntax input, bool trackTop)
     {
         var value = Unwrap(input);
+        if (value is Call filter && filter.Function() == "FILTER" && filter.Args() is [var table, .. var predicates])
+        {
+            VisitInput(table, trackTop);
+            foreach (var predicate in predicates) VisitTableDependencies(predicate);
+            return;
+        }
         if (value is VariableExpressionSyntax ||
             value is IdentifierNameSyntax id && Variables.ContainsKey(id.ValueText) ||
             value is Call call && call.Function() is "TOPN" or "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN"
@@ -521,13 +537,19 @@ internal sealed class Plan
             Visit(input, false, trackTop: trackTop);
             return;
         }
-        // Inline table operations inherit the enclosing context; pre-evaluated VARs do not.
+        VisitTableDependencies(input);
+    }
+
+    // Inline table operations inherit the enclosing context; pre-evaluated VARs do not.
+    private void VisitTableDependencies(ExpressionSyntax input)
+    {
         foreach (var dep in Dependencies(input))
         {
             if (!IsTable(dep.Expression)) continue;
             var hint = Hint(dep.Declaration);
             if (hint.Length == 0) hint = Hint(dep.Expression);
-            if (hint == "ignore" || hint != "target" && Unwrap(dep.Expression) is Call filter && PureFilter(filter)) continue;
+            if (hint == "ignore" || hint != "target" && Unwrap(dep.Expression) is Call filter &&
+                PureFilter(filter) && OnlyFilterUses(dep)) continue;
             Visit(dep.Expression, false, hint, trackTop: false);
         }
     }
@@ -538,6 +560,8 @@ internal sealed class Plan
         var computed = output && c.Function() is "SELECTCOLUMNS" or "ADDCOLUMNS" or "SUMMARIZE"
             ? ComputedColumns(c.Args()[0]) : null;
         bool complete = c.Function() != "ADDCOLUMNS" || computed is not { Count: > 0 };
+        if (output && c.Function() is "ADDCOLUMNS" or "SELECTCOLUMNS" && !HasKnownLineage(c.Args()[0], []))
+            complete = false;
         if (c.Function() == "SUMMARIZE" && computed is not null && computed.Overlaps(GroupKeys(c))) complete = false;
         foreach (var p in c.Projections())
         {
@@ -593,22 +617,33 @@ internal sealed class Plan
     internal static bool IsMissingItemsSource(ExpressionSyntax arg) =>
         Unwrap(arg) is IdentifierNameSyntax or Call or VariableExpressionSyntax;
 
+    private bool HasKnownLineage(ExpressionSyntax input, Dictionary<int, bool> cache)
+    {
+        input = ResolveInput(input);
+        if (input is QuotedNameSyntax or QualifiedNameSyntax) return true;
+        if (input is IdentifierNameSyntax id)
+            return Model.Schema?.Tables.Any(t => Names.Equal(t.Name, id.ValueText)) == true;
+        if (input is not Call call) return false;
+        if (!cache.TryAdd(input.Span.Start, false)) return cache[input.Span.Start];
+        var args = call.Args();
+        return cache[input.Span.Start] = call.Function() switch
+        {
+            "VALUES" or "CALENDAR" or "CALENDARAUTO" or "DATATABLE" or "GENERATESERIES" or "ROW" or "SUMMARIZECOLUMNS" => true,
+            "TOPN" when args.Length >= 2 => HasKnownLineage(args[1], cache),
+            "CALCULATETABLE" or "FILTER" or "DISTINCT" or "ADDCOLUMNS" or "SELECTCOLUMNS" or "SUMMARIZE"
+                when args.Length > 0 => HasKnownLineage(args[0], cache),
+            "ADDMISSINGITEMS" when args.FirstOrDefault(IsMissingItemsSource) is { } source => HasKnownLineage(source, cache),
+            "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" when args.Length == 2 => args.All(side => HasKnownLineage(side, cache)),
+            _ => false
+        };
+    }
+
     private IEnumerable<Call> ProjectionLineage(ExpressionSyntax input)
     {
         HashSet<int> seen = [];
         while (seen.Add(input.Span.Start))
         {
-            input = Unwrap(input);
-            if (input is VariableExpressionSyntax scope)
-            {
-                input = scope.Return.Expression;
-                continue;
-            }
-            if (input is IdentifierNameSyntax id && Variables.TryGetValue(id.ValueText, out var variable))
-            {
-                input = variable.Expression;
-                continue;
-            }
+            input = ResolveInput(input);
             if (input is not Call call) yield break;
             var args = call.Args();
             switch (call.Function())
