@@ -53,6 +53,58 @@ public partial class EngineTests
     }
 
     [Fact]
+    public void NestedFilterAppliesContextToPrecomputedCutoff()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR ranked = TOPN(5, VALUES('Trend Date'[Month Start]), [Net sales EUR], DESC)
+                VAR cutoff = [Net sales EUR] * 0.1
+                RETURN ADDCOLUMNS(FILTER(ranked, [Net sales EUR] > cutoff), "Sales", [Net sales EUR])
+            RETURN result
+            """;
+        Assert.Contains("VAR cutoff = CALCULATE([Net sales EUR] * 0.1, KEEPFILTERS(__ix_f1))", Success(query, Account).Dax);
+        var unknown = query.Replace("[Net sales EUR] * 0.1", "LOOKUPVALUE('Account'[Key], 'Account'[Account Type], \"Key Account\")");
+        var result = DaxRewriter.Rewrite(unknown, Account, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Fact]
+    public void NestedFilterKeepsRowScopedCutoffInRowContext()
+    {
+        const string query = """
+            EVALUATE ADDCOLUMNS(FILTER(VALUES('Trend Date'[Month Start]),
+                VAR cutoff = [Net sales EUR] * 0.1 RETURN [Net sales EUR] > cutoff), "Sales", [Net sales EUR])
+            """;
+        var dax = Success(query, Account).Dax;
+        Assert.Contains("CALCULATETABLE(ADDCOLUMNS(", dax);
+        Assert.Contains("VAR cutoff = [Net sales EUR] * 0.1 RETURN [Net sales EUR] > cutoff", dax);
+    }
+
+    [Theory]
+    [InlineData("EVALUATE /* @dax-interact: ignore-filters */ VAR n = VAR types = VALUES('Account'[Account Type]) RETURN COUNTROWS(types) RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)")]
+    [InlineData("DEFINE /* @dax-interact: ignore-filters */ VAR f = VAR types = VALUES('Account'[Account Type]) RETURN TREATAS(types, 'Account'[Account Type]) EVALUATE CALCULATETABLE(Invoices, f)")]
+    public void IgnoredVariableProtectsNestedTables(string query)
+    {
+        var dax = Success(query, Account).Dax;
+        Assert.Contains("VAR types = VALUES('Account'[Account Type]) RETURN", dax);
+        Assert.Contains("KEEPFILTERS(", dax);
+    }
+
+    [Theory]
+    [InlineData("EVALUATE VAR f = TREATAS({SELECTEDVALUE('Account'[Account Type])}, 'Account'[Account Type]) RETURN CALCULATETABLE(Invoices, f)")]
+    [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), ISFILTERED('Account'[Account Type])) EVALUATE CALCULATETABLE(Invoices, f)")]
+    [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), SELECTEDVALUE('Account'[Account Type]) = \"Key Account\") EVALUATE CALCULATETABLE(Invoices, f)")]
+    [InlineData("DEFINE VAR f = TREATAS(GENERATESERIES(1, IF(ISFILTERED('Account'[Account Type]), 5, 0)), 'Account'[Key]) EVALUATE CALCULATETABLE(Invoices, f)")]
+    [InlineData("DEFINE VAR flag = HASONEVALUE('Account'[Key]) VAR f = FILTER(ALL('Account'[Key]), flag) EVALUATE CALCULATETABLE(Invoices, f)")]
+    [InlineData("EVALUATE VAR f = FILTER(ALL('Account'[Key]), ISFILTERED('Account'[Account Type])) RETURN ROW(\"Sales\", CALCULATE([Net sales EUR], f))")]
+    public void ContextReadingFilterWrappersAreNotPure(string query)
+    {
+        var result = DaxRewriter.Rewrite(query, Account, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Fact]
     public void ReturnedFilterWithPrecomputedLocalCutoffIsRefused()
     {
         const string query = """
@@ -235,6 +287,37 @@ public partial class EngineTests
         var live = Success(query, request with { Filters = [DateFilter] });
         Assert.Contains("VAR winners = TOPN(1, VALUES('Account'[Key]), [Net sales EUR], DESC)", live.Dax);
         Assert.Contains("TOPN(1, CALCULATETABLE(VALUES('Trend Date'[Month Start]), KEEPFILTERS(", live.Dax);
+    }
+
+    [Fact]
+    public void ReplacingLocalRankCannotDiscardTheOnlyFilterOrHighlight()
+    {
+        const string top = """
+            EVALUATE TOPN(1, VALUES('Trend Date'[Month Start]), VAR winners = TOPN(1, VALUES('Account'[Key]), [Net sales EUR], DESC)
+                RETURN CALCULATE([Net sales EUR], winners), DESC)
+            """;
+        const string order = "EVALUATE VALUES('Trend Date'[Month Start]) ORDER BY VAR t = VALUES('Account'[Account Type]) RETURN COUNTROWS(t) DESC";
+        var request = Account with { OrderBy = [new(Column: new("Trend Date", "Month Start"))] };
+        var highlight = new InteractionRequest(Highlights: Account.Filters, HighlightMode: "dualQuery", OrderBy: request.OrderBy);
+        foreach (var (query, interaction) in new[] { (top, request), (order, request), (order, highlight) })
+        {
+            var result = DaxRewriter.Rewrite(query, interaction, Schema);
+            Assert.Null(result.Dax);
+            Assert.Null(result.HighlightDax);
+            Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+        }
+    }
+
+    [Fact]
+    public void RetainedLocalTieBreakerIsFilteredInBothRankAndOrder()
+    {
+        const string tie = "VAR t = VALUES('Account'[Account Type]) RETURN COUNTROWS(t)";
+        var query = $"""
+            EVALUATE TOPN(5, VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start], ASC, {tie}, DESC)
+            ORDER BY 'Trend Date'[Month Start] ASC, {tie} DESC
+            """;
+        var result = Success(query, Account with { OrderBy = [new(Column: new("Trend Date", "Month Start"), Direction: "desc")] });
+        Assert.Equal(2, result.Dax!.Split("VAR t = CALCULATETABLE(VALUES('Account'[Account Type]), KEEPFILTERS(__ix_f1)) RETURN COUNTROWS(t)").Length - 1);
     }
 
     [Fact]

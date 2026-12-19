@@ -162,7 +162,7 @@ internal sealed class Plan
                         Sites.Add(new(item.Expression, "ranking", true, [], false));
                 }
             foreach (var variable in Variables.Values) RegisterScalar(variable);
-            if (localCountVariables.Count > 0 || Variables.Count > 0 && (OutputRanks.Count > 0 || topCountVariables.Count > 0))
+            if (localCountVariables.Count > 0 || OutputRanks.Count > 0 || topCountVariables.Count > 0)
                 ClassifyTopVariables();
             foreach (var site in Sites)
             {
@@ -227,7 +227,7 @@ internal sealed class Plan
         return declaration is QueryVariableDefinitionSyntax;
     }
 
-    private void RegisterScalar(Variable variable)
+    private void RegisterScalar(Variable variable, bool required = false)
     {
         var expr = variable.Expression;
         if (Hint(variable.Declaration) == "ignore" || Hint(expr) == "ignore" || IsTable(expr)) return;
@@ -242,7 +242,7 @@ internal sealed class Plan
             unknown.Function() is not ("CALCULATE" or "COALESCE" or "IF" or "EDATE" or "DATE" or "DIVIDE" or "ROUND"
                 or "SELECTEDVALUE" or "HASONEVALUE" or "HASONEFILTER" or "ISFILTERED" or "ISCROSSFILTERED" or "ISINSCOPE" or "SWITCH"))
         {
-            if (evaluates || count) Ambiguous(expr);
+            if (evaluates || count || required) Ambiguous(expr);
             return;
         }
         Sites.Add(new(expr, "scalar", evaluates, tables, forced));
@@ -276,15 +276,26 @@ internal sealed class Plan
             if (topCountVariables.ContainsKey(span.Start)) ClassifyCountVariable(variable.Expression, uses);
         }
         foreach (var site in Sites)
+        {
             foreach (var owner in rankOnly.Values)
                 if (owner.Start <= site.Node.Span.Start && site.Node.Span.End <= owner.End)
                 {
                     RankOnlyOwners[site.Node.Span.Start] = owner.Start;
                     break;
                 }
+            var span = site.Node.Span;
+            if (RankOnlyOwners.ContainsKey(span.Start) || OutputRanks.ContainsKey(span.Start)) continue;
+            // Nested TOPN rankings also disappear when their enclosing key is replaced.
+            foreach (var rank in OutputRanks.Values)
+                if (rank.Start <= span.Start && span.End <= rank.End)
+                {
+                    RankOnlyOwners[span.Start] = rank.Start;
+                    break;
+                }
+        }
     }
 
-    internal IEnumerable<Variable> Dependencies(ExpressionSyntax expression, bool includeLocals = false)
+    internal IEnumerable<Variable> Dependencies(ExpressionSyntax expression, bool includeLocals = false, bool skipIgnored = false)
     {
         var pending = new Stack<ExpressionSyntax>();
         HashSet<int> seen = [];
@@ -299,6 +310,7 @@ internal sealed class Plan
                     v = query;
                 else continue;
                 if (!seen.Add(v.Expression.Span.Start)) continue;
+                if (skipIgnored && (Hint(v.Declaration) == "ignore" || Hint(v.Expression) == "ignore")) continue;
                 yield return v;
                 pending.Push(v.Expression);
             }
@@ -484,7 +496,11 @@ internal sealed class Plan
 
     private string Hint(SyntaxNode n)
     {
-        var trivia = Dax[n.FullSpan.Start..n.Span.Start];
+        int start = n.FullSpan.Start;
+        // Same-line block comments belong to the token preceding VAR.
+        if (start > 0 && n is VariableDeclarationSyntax or QueryVariableDefinitionSyntax)
+            start = Tree.Root.FindToken(start - 1).Span.End;
+        var trivia = Dax[start..n.Span.Start];
         if (trivia.Contains("@dax-interact: ignore-filters", StringComparison.Ordinal)) return "ignore";
         return trivia.Contains("@dax-interact: filter-target", StringComparison.Ordinal) ? "target" : "";
     }
@@ -664,7 +680,14 @@ internal sealed class Plan
         if (value is Call filter && filter.Function() == "FILTER" && filter.Args() is [var table, .. var predicates])
         {
             VisitInput(table, trackTop);
-            foreach (var predicate in predicates) VisitTableDependencies(predicate);
+            foreach (var predicate in predicates)
+            {
+                VisitTableDependencies(predicate);
+                foreach (var dep in Dependencies(predicate, includeLocals: true, skipIgnored: true))
+                    if (dep.Declaration is VariableDeclarationSyntax local && !InQueryChain(local) &&
+                        local.Span.End <= predicate.Span.Start && !IsTable(dep.Expression))
+                        RegisterScalar(dep, required: true);
+            }
             return;
         }
         if (value is VariableExpressionSyntax ||
@@ -682,16 +705,15 @@ internal sealed class Plan
     // Inline table operations inherit the enclosing context; pre-evaluated VARs do not.
     private void VisitTableDependencies(ExpressionSyntax input)
     {
-        foreach (var dep in Dependencies(input, includeLocals: true))
+        foreach (var dep in Dependencies(input, includeLocals: true, skipIgnored: true))
         {
             if (!IsTable(dep.Expression)) continue;
             var hint = Hint(dep.Declaration);
             if (hint.Length == 0) hint = Hint(dep.Expression);
             // A filter-only wrapper may depend on window VARs; Dependencies visits those separately.
-            if (hint == "ignore") continue;
             if (hint != "target" && Unwrap(dep.Expression) is Call filter &&
                 (PureFilter(filter) || filter.Function() is "TREATAS" or "FILTER" &&
-                    filter.Args() is [var first, ..] && SafeFilterSource(first)) &&
+                    filter.Args() is [var first, ..] && SafeFilterSource(first) && !ReadsFilterContext(filter)) &&
                 !Evaluates(filter) && OnlyFilterUses(dep))
             {
                 var tops = filter.DescendantNodes().OfType<Call>().Where(c => c.Function() == "TOPN").ToArray();
@@ -769,8 +791,20 @@ internal sealed class Plan
         _ => false
     };
 
+    private bool ReadsFilterContext(ExpressionSyntax expression)
+    {
+        static bool Reads(ExpressionSyntax root) => root.DescendantNodes().Prepend(root).OfType<Call>().Any(c =>
+            c.Function() is "SELECTEDVALUE" or "HASONEVALUE" or "HASONEFILTER" or "ISFILTERED"
+                or "ISCROSSFILTERED" or "ISINSCOPE" or "FILTERS" or "ALLSELECTED" or "ALLEXCEPT" ||
+            // A TOPN source is visited and filtered separately, not exempted with its wrapper.
+            c.Function() is "VALUES" or "DISTINCT" && !c.Ancestors().OfType<Call>().Any(parent =>
+                parent.Function() == "TOPN" && parent.Args() is [_, var table, ..] && Unwrap(table).Span == c.Span));
+        return Reads(expression) || Dependencies(expression, includeLocals: true, skipIgnored: true).Any(v => Reads(v.Expression));
+    }
+
     private bool PureFilter(Call call)
     {
+        if (ReadsFilterContext(call)) return false;
         var args = call.Args();
         return call.Function() switch
         {

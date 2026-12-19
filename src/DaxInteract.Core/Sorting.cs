@@ -24,20 +24,23 @@ internal sealed partial class Writer
         if (!plan.Analysis.Capabilities.DynamicSort || plan.Output is not { } output)
             throw new Refusal("Cannot identify a unique sortable result.", "DAXR2030_SORT", evaluate);
         List<string> outer = [], inner = [];
+        void FlushRankOwner(int start)
+        {
+            if (!deferredRankVars.Remove(start, out var filters)) return;
+            var applications = new Dictionary<Site, List<string>>();
+            foreach (var (site, predicate, text) in filters)
+            {
+                AddApplication(applications, site, predicate, text);
+                pendingRankingFilters.Remove(text);
+            }
+            ApplyFilters(applications);
+        }
+
         void KeepRankVariables(ExpressionSyntax key)
         {
             if (deferredRankVars.Count == 0) return;
-            foreach (var variable in plan.Dependencies(key))
-            {
-                if (!deferredRankVars.Remove(variable.Expression.Span.Start, out var filters)) continue;
-                var applications = new Dictionary<Site, List<string>>();
-                foreach (var (site, predicate, text) in filters)
-                {
-                    AddApplication(applications, site, predicate, text);
-                    pendingRankingFilters.Remove(text);
-                }
-                ApplyFilters(applications);
-            }
+            FlushRankOwner(key.Span.Start);
+            foreach (var variable in plan.Dependencies(key)) FlushRankOwner(variable.Expression.Span.Start);
         }
 
         string FilterRank(string expression)
@@ -134,12 +137,14 @@ internal sealed partial class Writer
                 {
                     var key = order.Items[i];
                     var field = FieldOf(key.Expression);
-                    string projected = RenderExpression(key.Expression);
-                    if (!resolvedKeys.Add(field?.Dax ?? projected)) continue;
+                    if (!resolvedKeys.Add(field?.Dax ?? RenderExpression(key.Expression))) continue;
                     string dir = Names.Equal(key.DirectionToken.Text, "DESC") ? "DESC" : "ASC";
-                    var rank = args[2 + i * 2].WithoutIgnore();
-                    KeepRankVariables(rank);
+                    var rawRank = args[2 + i * 2];
+                    var rank = rawRank.WithoutIgnore();
+                    KeepRankVariables(rawRank);
+                    if (rank.Span != rawRank.Span) KeepRankVariables(rank);
                     KeepRankVariables(key.Expression);
+                    string projected = RenderExpression(key.Expression);
                     string source = RenderExpression(rank);
                     if (rankingFilters.Count > 0 && plan.RankEvaluates(rank, top))
                         source = FilterRank(source);
