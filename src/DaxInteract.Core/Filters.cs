@@ -101,12 +101,18 @@ internal sealed class Filters(ModelIndex model)
             foreach (var b in order.Root.DescendantNodes().OfType<BracketedNameSyntax>())
                 if (model.Schema is not null && b.Parent is not QualifiedNameSyntax && !model.IsMeasure(b.ValueText))
                     throw new Refusal("Unknown ranking measure.");
+            if (fields.Any(f => !Names.Equal(f.Table, fields[0].Table)))
+                throw new Refusal("Ranking columns must belong to one table.");
+            foreach (var q in order.Root.DescendantNodes().OfType<QualifiedNameSyntax>())
+                if (model.Schema is not null && model.Column(new(q.QualifierName, q.ObjectName)) is null &&
+                    !model.IsMeasure(q.ObjectName, q.QualifierName)) throw new Refusal("Unknown ranking reference.");
             var incoming = CompileAll(p.IncomingFilters);
             if (incoming.Any(f => f.Predicate.Mode != "keepFilters" || f.Predicate.Parameter is not null))
                 throw new Refusal("Ranking scope accepts only intersecting filters.");
-            string ranking = $"TOPN({p.Count}, SUMMARIZECOLUMNS({columns}), CALCULATE({p.OrderBy.Trim()}), {Direction(p.Direction)})";
-            return new(p, incoming.Length == 0 ? ranking :
-                $"CALCULATETABLE({ranking}, {string.Join(", ", incoming.Select(f => f.Apply(f.Expression)))})");
+            string ranking = $"TOPN({p.Count}, ALL({columns}), CALCULATE({p.OrderBy.Trim()}), {Direction(p.Direction)})";
+            if (incoming.Length > 0)
+                ranking = $"CALCULATETABLE({ranking}, {string.Join(", ", incoming.Select(f => f.Apply(f.Expression)))})";
+            return new(p, $"CALCULATETABLE({ranking}, REMOVEFILTERS())");
         }
         if (fields.Length != 1) throw new Refusal("Expected exactly one filter column.");
         string condition;
@@ -126,14 +132,16 @@ internal sealed class Filters(ModelIndex model)
                 string quoted = QuoteStringLiteral(s);
                 if (p.Operator == "equals" && !p.CaseSensitive && model.Schema is { CaseSensitive: false })
                     return new(p, $"TREATAS({{ {quoted} }}, {col})");
+                string escaped = QuoteStringLiteral(s.Replace("~", "~~").Replace("*", "~*").Replace("?", "~?"));
                 string Equal(string left) => p.CaseSensitive ? $"EXACT({left}, {quoted})"
+                    : model.Schema is { CaseSensitive: false } ? $"{left} = {quoted}"
                     : $"EXACT(UPPER({left}), UPPER({quoted}))";
                 condition = p.Operator switch
                 {
                     "equals" => Equal(col),
                     "startsWith" => Equal($"LEFT({col}, LEN({quoted}))"),
-                    "contains" when p.CaseSensitive => $"CONTAINSSTRINGEXACT({col}, {quoted})",
-                    "contains" => $"CONTAINSSTRING({col}, {QuoteStringLiteral(s.Replace("~", "~~").Replace("*", "~*").Replace("?", "~?"))})",
+                    "contains" when p.CaseSensitive => $"CONTAINSSTRINGEXACT({col}, {escaped})",
+                    "contains" => $"CONTAINSSTRING({col}, {escaped})",
                     _ => throw new Refusal("Unsupported text comparison.")
                 };
                 break;

@@ -5,7 +5,7 @@ namespace DaxInteract.Core;
 
 internal sealed partial class Writer
 {
-    private int keyCount;
+    private readonly List<string?> keyTypes = [];
     private int cursorPosition;
 
     internal void Sort()
@@ -14,11 +14,15 @@ internal sealed partial class Writer
         var evaluate = plan.Evaluate!;
         var order = evaluate.OrderBy;
         cursorPosition = order?.Span.End ?? evaluate.Expression.Span.End;
-        keyCount = order?.Items.Count ?? 0;
         if (evaluate.StartAt is { } original && (request.StartAt is not null || request.OrderBy?.Length > 0 ||
             request.Filters?.Length > 0 || request.Highlights?.Length > 0 || plan.Parameters.Count > 0))
             Replace(original, "");
-        if (request.OrderBy is not { Length: > 0 } keys) return;
+        if (request.OrderBy is not { Length: > 0 } keys)
+        {
+            if (order is not null && request.StartAt is not null)
+                foreach (var item in order.Items) keyTypes.Add(TypeOf(FieldOf(item.Expression)));
+            return;
+        }
         if (!plan.Analysis.Capabilities.DynamicSort || plan.Output is not { } output)
             throw new Refusal("Cannot identify a unique sortable result.", "DAXR2030_SORT", evaluate);
         List<string> outer = [], inner = [];
@@ -31,9 +35,11 @@ internal sealed partial class Writer
             if (key.Alias is { } alias && field is null && plan.Aliases.TryGetValue(alias, out var expr))
             {
                 projected = QuoteBracketedName(alias);
+                expr = expr.WithoutIgnore();
                 source = expr.ToString();
-                if (expr is QualifiedNameSyntax q) field = new(q.QualifierName, q.ObjectName);
-                if (plan.Tops.Count > 0 && plan.Tops[0].Span.Start < output.Span.Start) source = projected;
+                field = FieldOf(expr);
+                if (!plan.TopAfterOutput && rankingFilters.Count != 0 && plan.Evaluates(expr))
+                    source = $"CALCULATE({source}, {string.Join(", ", rankingFilters)})";
             }
             else if (field is not null && key.Alias is null)
             {
@@ -41,10 +47,13 @@ internal sealed partial class Writer
                     plan.Model.Schema is not null && plan.Model.Column(field) is null)
                     throw new Refusal("Unknown sort column.", "DAXR2030_SORT", output);
                 source = projected = field.Dax;
-                var match = plan.Aliases.FirstOrDefault(pair => pair.Value is QualifiedNameSyntax q &&
-                    field.Matches(new(q.QualifierName, q.ObjectName)));
-                if (match.Key is not null) projected = QuoteBracketedName(match.Key);
-                else if (!IsProjected(field)) throw new Refusal("Sort column is not projected.", "DAXR2030_SORT", output);
+                var match = plan.Aliases.FirstOrDefault(pair => FieldOf(pair.Value) is { } f && field.Matches(f));
+                if (match.Key is not null)
+                {
+                    projected = QuoteBracketedName(match.Key);
+                    source = match.Value.WithoutIgnore().ToString();
+                }
+                else if (!IsProjected(output, field)) throw new Refusal("Sort column is not projected.", "DAXR2030_SORT", output);
             }
             else throw new Refusal("Expected a projected alias or column.", "DAXR2030_SORT", output);
 
@@ -53,52 +62,115 @@ internal sealed partial class Writer
                 var sort = new Field(field.Table, backing);
                 if (plan.Model.Column(sort) is null) throw new Refusal("Missing SortByColumn metadata.", node: output);
                 source = projected = sort.Dax;
-                var aliasKey = plan.Aliases.FirstOrDefault(pair => pair.Value is QualifiedNameSyntax q &&
-                    sort.Matches(new(q.QualifierName, q.ObjectName))).Key;
-                if (aliasKey is not null) projected = QuoteBracketedName(aliasKey);
+                field = sort;
+                var match = plan.Aliases.FirstOrDefault(pair => FieldOf(pair.Value) is { } f && sort.Matches(f));
+                if (match.Key is not null)
+                {
+                    projected = QuoteBracketedName(match.Key);
+                    source = match.Value.WithoutIgnore().ToString();
+                }
                 else if (output.Function() == "SELECTCOLUMNS")
                 {
+                    if (!IsProjected(output.Args()[0], sort))
+                    {
+                        var from = BaseTable(output.Args()[0]);
+                        if (from is null || !plan.Model.CanRelate(from, sort.Table))
+                            throw new Refusal("No many-to-one path for backing column.", "DAXR2030_SORT", output);
+                        source = $"RELATED({sort.Dax})";
+                    }
                     string name = "__ix_sort" + outer.Count;
                     if (plan.Aliases.ContainsKey(name)) throw new Refusal("Sort projection collision.", node: output);
                     Insert(output.ArgumentList.CloseParenToken.Span.Start, $", {QuoteStringLiteral(name)}, {source}");
                     projected = QuoteBracketedName(name);
                 }
-                else if (!IsProjected(sort))
+                else if (!IsProjected(output, sort))
                 {
                     if (output.Function() != "SUMMARIZECOLUMNS")
                         throw new Refusal("Project the backing sort column first.", node: output);
                     Insert(output.ArgumentList.OpenParenToken.Span.End, source + ", ");
                 }
             }
+            if (plan.TopAfterOutput) source = projected;
+            keyTypes.Add(TypeOf(field));
             outer.Add($"{projected} {direction}");
             inner.Add($"{source}, {direction}");
         }
         if (plan.Tops.SingleOrDefault() is { } top)
         {
             var args = top.Args();
+            if (order is not null && plan.Aligned(top))
+            {
+                for (int i = 1; i < order.Items.Count; i++)
+                {
+                    var key = order.Items[i];
+                    if (outer.Any(s => s.StartsWith(key.Expression + " ", StringComparison.OrdinalIgnoreCase))) continue;
+                    string dir = Names.Equal(key.DirectionToken.Text, "DESC") ? "DESC" : "ASC";
+                    var rank = args[2 + i * 2].WithoutIgnore();
+                    string source = rank.ToString();
+                    if (rankingFilters.Count > 0 && plan.Evaluates(rank))
+                        source = $"CALCULATE({source}, {string.Join(", ", rankingFilters)})";
+                    outer.Add($"{key.Expression} {dir}");
+                    inner.Add($"{source}, {dir}");
+                    keyTypes.Add(TypeOf(FieldOf(key.Expression)));
+                }
+            }
             edits.Add((args[1].Span.End, top.ArgumentList.CloseParenToken.Span.Start, ", " + string.Join(", ", inner)));
         }
         string clause = "ORDER BY " + string.Join(", ", outer);
         if (order is null) Insert(cursorPosition, "\n" + clause);
         else Replace(order, clause);
-        keyCount = keys.Length;
     }
 
-    private bool IsProjected(Field field) => plan.Output!.Function() switch
+    private string? TypeOf(Field? field) => field is null ? null : plan.Model.Column(field)?.DataType;
+
+    private Field? FieldOf(ExpressionSyntax expression)
     {
-        "SUMMARIZECOLUMNS" or "VALUES" or "SUMMARIZE" => plan.Output!.Args().OfType<QualifiedNameSyntax>()
-            .Any(q => field.Matches(new(q.QualifierName, q.ObjectName))),
-        "ADDCOLUMNS" => plan.Sites.Any(s => s.Node is CallExpressionSyntax c && c.Function() == "SUMMARIZECOLUMNS" &&
-            c.Args().OfType<QualifiedNameSyntax>().Any(q => field.Matches(new(q.QualifierName, q.ObjectName)))),
-        "CALCULATETABLE" => plan.Output!.Args()[0] is QuotedNameSyntax t && Names.Equal(t.ValueText, field.Table),
-        _ => false
-    };
+        if (expression is BracketedNameSyntax b && plan.Aliases.TryGetValue(b.ValueText, out var alias)) expression = alias;
+        expression = expression.WithoutIgnore();
+        if (expression is CallExpressionSyntax c && c.Function() == "RELATED" && c.Args() is [var related])
+            expression = related;
+        return expression is QualifiedNameSyntax q ? new(q.QualifierName, q.ObjectName) : null;
+    }
+
+    private string? BaseTable(ExpressionSyntax input, Field? field = null)
+    {
+        HashSet<int> seen = [];
+        while (seen.Add(input.Span.Start))
+        {
+            if (input is QuotedNameSyntax t) return t.ValueText;
+            if (input is IdentifierNameSyntax id)
+            {
+                if (!plan.Variables.TryGetValue(id.ValueText, out var v)) return id.ValueText;
+                input = v.Expression;
+                continue;
+            }
+            if (input is not CallExpressionSyntax c) return null;
+            var args = c.Args();
+            switch (c.Function())
+            {
+                case "TOPN" when args.Length >= 2: input = args[1]; break;
+                case "ADDCOLUMNS" or "CALCULATETABLE" or "FILTER" when args.Length > 0: input = args[0]; break;
+                case "DISTINCT" or "VALUES" when args.Length == 1 && args[0] is not QualifiedNameSyntax:
+                    input = args[0]; break;
+                case "SUMMARIZECOLUMNS" or "SUMMARIZE" or "VALUES" or "DISTINCT":
+                    return field is not null && args.TakeWhile(a => !a.IsLabel()).OfType<QualifiedNameSyntax>()
+                        .Any(q => field.Matches(new(q.QualifierName, q.ObjectName))) ? field.Table : null;
+                default: return null;
+            }
+        }
+        return null;
+    }
+
+    private bool IsProjected(ExpressionSyntax input, Field field) => Names.Equal(BaseTable(input, field), field.Table);
 
     internal DaxSyntaxTree WithCursor(Cursor cursor)
     {
-        if (keyCount == 0 || cursor.Values is null || cursor.Values.Length != keyCount)
+        if (plan.Tops.Count > 0)
+            throw new Refusal("START AT cannot advance a capped TOPN window.", "DAXR2032_CAPPED_CURSOR",
+                plan.Tops[0], "Remove the cap or author the keyset predicate inside TOPN.");
+        if (keyTypes.Count == 0 || cursor.Values is null || cursor.Values.Length != keyTypes.Count)
             throw new Refusal("Cursor width must match ORDER BY.", "DAXR2031_CURSOR", plan.Evaluate);
-        Insert(cursorPosition, "\nSTART AT " + string.Join(", ", cursor.Values.Select(v => Filters.Literal(v))));
+        Insert(cursorPosition, "\nSTART AT " + string.Join(", ", cursor.Values.Select((v, i) => Filters.Literal(v, keyTypes[i]))));
         return Render();
     }
 }

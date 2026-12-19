@@ -9,6 +9,42 @@ internal sealed partial class Writer
     private readonly Dictionary<Call, HashSet<int>> removed = [];
     private readonly HashSet<int> declarations = [];
 
+    internal static bool Empty(JsonElement? value) => value is null ||
+        value.Value.ValueKind switch
+        {
+            JsonValueKind.Null or JsonValueKind.Undefined => true,
+            JsonValueKind.Array => value.Value.GetArrayLength() == 0,
+            JsonValueKind.Object => value.Value.TryGetProperty("kind", out var kind) &&
+                kind.ValueKind == JsonValueKind.String && kind.GetString() == "set" &&
+                value.Value.TryGetProperty("values", out var values) && values.ValueKind == JsonValueKind.Array &&
+                values.GetArrayLength() == 0,
+            _ => false
+        };
+
+    private static ExpressionSyntax UnwrapSlot(ExpressionSyntax node) =>
+        node.Parent is ArgumentSyntax { Parent.Parent: Call wrapper } &&
+        wrapper.Function() is "KEEPFILTERS" or "NONVISUAL" && wrapper.Args().Length == 1 ? wrapper : node;
+
+    internal static bool Compatible(PrefixUnaryExpressionSyntax node, Binding binding, Field[] fields)
+    {
+        var target = UnwrapSlot(node);
+        var parent = FilterParent(target);
+        var call = node.FirstAncestorOrSelf<Call>();
+        var args = call?.Args() ?? [];
+        bool constructor = call?.Function() == "TREATAS" && args.Length > 0 && args[0].Span == node.Span;
+        return binding.Kind switch
+        {
+            "scalar" => parent is null && !constructor && target == node &&
+                !(call?.Function() is "CALCULATETABLE" or "SELECTCOLUMNS" or "ADDCOLUMNS" && args[0].Span == node.Span),
+            "filterValues" => constructor && fields.Length > 0 && args.Length == fields.Length + 1 &&
+                args.Skip(1).Zip(fields).All(pair => pair.First is QualifiedNameSyntax q &&
+                    pair.Second.Matches(new(q.QualifierName, q.ObjectName))),
+            "filterTable" => parent is not null || node.Parent is VariableDeclarationSyntax or QueryVariableDefinitionSyntax,
+            "filterSlot" => parent is not null && target == node,
+            _ => false
+        };
+    }
+
     internal Filter[] Bind(Filter[] filters)
     {
         var remaining = filters.ToList();
@@ -39,17 +75,15 @@ internal sealed partial class Writer
             }
             var matches = remaining.Where(Matches).ToList();
             remaining.RemoveAll(Matches);
-            if (matches.Any(f => f.Predicate.Mode == "replace") && binding.Default is null)
-                throw new Refusal("Replacement requires a configured default.", node: group.First());
             JsonElement? supplied = values.TryGetValue(name, out var direct) ? direct : null;
-            if (supplied is { ValueKind: JsonValueKind.Array } array && array.GetArrayLength() == 0) supplied = null;
+            if (Empty(supplied)) supplied = null;
             if (matches.Count > 0 && supplied.HasValue) throw new Refusal($"Multiple inputs for @{name}.");
             if (matches.Count == 0 && !supplied.HasValue)
             {
                 if (binding.OnEmpty == "error")
                     throw new Refusal($"Required @{name} is empty.", "DAXR2020_UNBOUND_REQUIRED_PARAMETER", group.First());
                 if (binding.OnEmpty != "elide") supplied = binding.Default;
-                if (supplied is { ValueKind: JsonValueKind.Array } defaults && defaults.GetArrayLength() == 0) supplied = null;
+                if (Empty(supplied)) supplied = null;
                 if (!supplied.HasValue && binding.OnEmpty == "useDefault")
                     throw new Refusal($"Missing default for @{name}.", node: group.First());
             }
@@ -68,6 +102,8 @@ internal sealed partial class Writer
                 }
                 else throw new Refusal($"Expected a predicate or a list of values for @{name}.", node: group.First());
             }
+            if (matches.Any(f => f.Predicate.Mode == "replace") && Empty(binding.Default))
+                throw new Refusal("Replacement requires a configured default.", node: group.First());
             if (matches.Any(f => fields.Length > 0 && (fields.Length != f.Predicate.Fields.Length ||
                 fields.Zip(f.Predicate.Fields).Any(pair => !pair.First.Matches(pair.Second)))))
                 throw new Refusal("Parameter columns do not match predicate.", node: group.First());
@@ -77,19 +113,13 @@ internal sealed partial class Writer
                 {
                     if (matches.Count != 0 || supplied is null)
                         throw new Refusal($"Expected a scalar for @{name}.", "DAXR2020_UNBOUND_REQUIRED_PARAMETER", node);
-                    Replace(node, Filters.Literal(supplied.Value));
+                    Replace(node, Filters.Literal(supplied.Value, fields.Length == 1 ? plan.Model.Column(fields[0])?.DataType : null));
                     continue;
                 }
                 ExpressionSyntax target = node;
                 if (binding.Kind == "filterValues")
                 {
-                    var treat = node.FirstAncestorOrSelf<Call>();
-                    var args = treat?.Args() ?? [];
-                    if (treat?.Function() != "TREATAS" || fields.Length == 0 || args.Length != fields.Length + 1 ||
-                        args[0].Span != node.Span || args.Skip(1).Zip(fields).Any(pair =>
-                            pair.First is not QualifiedNameSyntax q || !pair.Second.Matches(new(q.QualifierName, q.ObjectName))))
-                        throw new Refusal("filterValues must supply TREATAS for the configured columns.", node: node);
-                    target = treat;
+                    target = node.FirstAncestorOrSelf<Call>()!;
                 }
                 if (matches.Count == 0) { Elide(target); continue; }
                 if (binding.Kind != "filterSlot" && matches.Count > 1)
@@ -102,12 +132,39 @@ internal sealed partial class Writer
                 }
                 else
                 {
-                    var parent = FilterParent(target);
+                    var slot = UnwrapSlot(target);
+                    var parent = FilterParent(slot);
+                    if (slot is Call wrapper)
+                    {
+                        if (wrapper.Function() == "KEEPFILTERS" && matches[0].Predicate.Mode != "keepFilters" ||
+                            wrapper.Function() == "NONVISUAL" && parent?.Function() != "SUMMARIZECOLUMNS")
+                            throw new Refusal("Conflicting filter wrapper.", node: node);
+                        Replace(node, matches[0].Expression);
+                        continue;
+                    }
                     if (binding.Kind == "filterSlot" && parent is null ||
                         matches.Any(f => f.Predicate.Mode == "nonVisual") && parent?.Function() != "SUMMARIZECOLUMNS")
                         throw new Refusal("Expected a compatible filter argument slot.", node: node);
                     if (parent is null && target.Parent is not (VariableDeclarationSyntax or QueryVariableDefinitionSyntax))
                         throw new Refusal("Unsafe filter table location.", node: node);
+                    if (parent is null && matches[0].Predicate.Mode == "keepFilters")
+                    {
+                        foreach (var use in Uses(target.Parent!))
+                        {
+                            var wrapped = UnwrapSlot(use);
+                            if (FilterParent(wrapped) is null || wrapped is Call w && w.Function() != "KEEPFILTERS")
+                                throw new Refusal("Filter variable has a non-filter consumer.", node: use);
+                            if (wrapped == use)
+                            {
+                                Insert(use.Span.Start, "KEEPFILTERS(");
+                                Insert(use.Span.End, ")");
+                                intersected.Add(use.Span.Start);
+                            }
+                        }
+                    }
+                    if (parent?.Function() == "SUMMARIZECOLUMNS")
+                        foreach (var f in matches.Where(f => f.Predicate.Mode == "keepFilters"))
+                            IntersectCluster(parent, f.Predicate.Fields);
                     Replace(node, string.Join(", ", matches.Select(f =>
                         parent is null ? f.Expression : f.Apply(f.Expression))));
                 }
@@ -129,7 +186,7 @@ internal sealed partial class Writer
                 else retained = true;
             }
         }
-        foreach (var v in plan.Tree.Root.DescendantNodes().OfType<VariableExpressionSyntax>())
+        foreach (var v in plan.Tree.Root.DescendantNodes().OfType<VariableExpressionSyntax>().Where(v => !Plan.InDefinition(v)))
             if (v.Declarations.All(d => declarations.Contains(d.Span.Start)))
                 edits.Add((v.Return.ReturnKeyword.Span.Start, v.Return.ReturnKeyword.Span.End, ""));
         return remaining.ToArray();
@@ -148,6 +205,15 @@ internal sealed partial class Writer
         };
     }
 
+    private IEnumerable<IdentifierNameSyntax> Uses(SyntaxNode declaration)
+    {
+        var name = plan.Variables.SingleOrDefault(pair => pair.Value.Declaration.Span.Start == declaration.Span.Start).Key;
+        if (name is null) throw new Refusal("Unsupported local filter scope.", node: declaration);
+        return plan.Tree.Root.DescendantNodes().OfType<IdentifierNameSyntax>()
+            .Where(i => Names.Equal(i.ValueText, name) && i.Parent is not (PrefixUnaryExpressionSyntax or QualifiedNameSyntax or Call)
+                && !Plan.InDefinition(i));
+    }
+
     private void Elide(ExpressionSyntax target)
     {
         while (target.Parent is ArgumentSyntax { Parent.Parent: Call wrapper } &&
@@ -162,10 +228,7 @@ internal sealed partial class Writer
         {
             var declaration = target.Parent;
             if (!declarations.Add(declaration.Span.Start)) throw new Refusal("Circular parameter binding.", node: target);
-            var name = plan.Variables.Single(pair => pair.Value.Declaration.Span.Start == declaration.Span.Start).Key;
-            foreach (var use in plan.Tree.Root.DescendantNodes().OfType<IdentifierNameSyntax>()
-                .Where(i => Names.Equal(i.ValueText, name) && i.Parent is not PrefixUnaryExpressionSyntax))
-                Elide(use);
+            foreach (var use in Uses(declaration)) Elide(use);
             Replace(declaration, "");
             return;
         }

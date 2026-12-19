@@ -35,6 +35,8 @@ internal static class Program
             var config = options.TryGetValue("--config", out file) ? Read(file, Json.QueryConfig) : null;
             if (command == "check")
             {
+                if (Directory.Exists(path) && config is not null)
+                    throw new ArgumentException("--config applies to a single query file, not a directory.");
                 string[] paths = Directory.Exists(path)
                     ? Directory.GetFiles(path, "*.dax", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToArray()
                     : [path];
@@ -70,6 +72,7 @@ internal static class Program
                 throw new ArgumentException("Expected a positive iteration count.");
             var registry = new PreparedQueryRegistry();
             var prepared = registry.PrepareQuery(dax, request.Config, schema);
+            request = request with { Config = null };
             var times = new double[iterations];
             for (int i = -50; i < iterations; i++)
             {

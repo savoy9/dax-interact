@@ -14,14 +14,14 @@ $cli = 'src\DaxInteract.Cli\bin\Release\net9.0\dax-interact.exe'
 & $cli bench "$f\04-round-2.dax" --request "$f\request.json" --schema "$f\schema.json" --iterations 1000
 ```
 
-`check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. All commands accept `--config file.json` and `--schema file.json`. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution.
+`check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. All commands accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution.
 
 The local feed contains the unmodified MIT-licensed [Semanticus.Dax 0.15.0 release](https://github.com/tenfingerseddy/dax-parser/releases/tag/v0.15.0) by Kane Snyder and its SHA256SUMS. Other packages use `azure-default`; change that source to an accessible NuGet mirror outside this environment. Core targets net8.0 with AOT and trim analyzers. Publishing the net9.0 CLI with `dotnet publish src\DaxInteract.Cli -c Release -r win-x64 -p:PublishAot=true` requires the Visual Studio C++ desktop workload.
 
 ## Integration
 
 ```csharp
-var registry = new PreparedQueryRegistry();
+var registry = new PreparedQueryRegistry(maxEntries: 256); // Default; oldest registration evicted first.
 var prepared = registry.PrepareQuery(dax, config, schema);
 var result = registry.RewritePrepared(prepared.Handle, interaction);
 // Reuse this handle for subsequent interactions; never execute a refused result.
@@ -49,8 +49,8 @@ Use `DaxInteract.Core` and `JsonSerializer.Deserialize(json, DaxJsonContext.Defa
 - A field is `{"table":"T","column":"C"}`. `set` supports `operator` `in` (default), `notIn` or `tupleSet` (`columns` and row arrays in `values`); `groupOnKeys` supplies replacement fields for key-valued input. Empty sets clear selections. `range` accepts `lower`/`upper`, `includeLower`/`includeUpper` (default true); date columns use ISO `yyyy-MM-dd` or `yyyy-MM-ddTHH:mm:ss`. `blank` uses `isBlank`/`isNotBlank`; `text` uses `equals`/`contains`/`startsWith`, `value` and optional `caseSensitive`; `datePart` takes `part` (year, quarter, month, day, weekday, hour, minute, second) and numeric `value`.
 - `topN` uses positive `count`, `direction` (`asc`/`desc`), `rankingFields`, a **trusted DAX expression** in `orderBy` (e.g. `[Net sales EUR]`) and optional scoped `incomingFilters`. Never let untrusted clients author DAX or provide arbitrary model metadata. This library is not an authorization boundary.
 - `mode` defaults to `keepFilters`. `nonVisual` targets `SUMMARIZECOLUMNS` grouping, not measure values. `replace` requires an explicit binding with a default. `-- @dax-interact: filter-target` or `-- @dax-interact: ignore-filters` immediately before a table expression or VAR overrides automatic placement. Prefer a bound slot for ambiguous unions.
-- `singleQuery` adds `__hl_` projections for direct measures; `highlightOnly` returns the subset in `dax`; `dualQuery` also returns `highlightDax` alongside the baseline. `auto` prefers paired measures for ranked or uncached queries, otherwise a cached-baseline subset; unsupported pairing falls back with a warning.
-- `orderBy` takes keys with `alias` or `column` and optional `direction`. Include a unique tie-breaker. Pass the returned `stateHash` with ordered values as `startAt: {"values":[100,42],"stateHash":"..."}`. A changed query drops the cursor. DAX `START AT` is inclusive; it does not lift an inner `TOPN` cap. Backing sort columns can add output columns.
+- `singleQuery` requires schema and adds `__hl_` projections for measure expressions, using `IGNORE` in `SUMMARIZECOLUMNS` so highlights cannot keep otherwise blank rows. `highlightOnly` returns the subset in `dax`; `dualQuery` also returns `highlightDax` alongside the baseline. `auto` prefers paired measures for ranked or uncached queries, otherwise a cached-baseline subset; unsupported pairing falls back with a warning.
+- `orderBy` takes keys with `alias` or `column` and optional `direction`. Include a unique tie-breaker. Aligned secondary keys are retained on ranked queries. For uncapped queries pass the returned `stateHash` with ordered values as `startAt: {"values":[100,42],"stateHash":"..."}`. A changed query (including either half of a dual query) drops the cursor. `START AT` is inclusive. Matching cursors on capped queries are refused (`DAXR2032_CAPPED_CURSOR`): an outer cursor cannot advance an inner `TOPN` window, so `topNPaging` is false. Backing sort columns can add output columns.
 
 For `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Account'[Account Type]))`:
 

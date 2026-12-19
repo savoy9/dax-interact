@@ -30,6 +30,7 @@
     {"table":"Budget Rate","name":"Rate"}
   ],
   "relationships": [
+    {"fromTable":"Invoices","fromColumn":"Billing Date","toTable":"Trend Date","toColumn":"Month Start","isActive":true},
     {"fromTable":"Invoices","fromColumn":"Customer Key","toTable":"Account","toColumn":"Key","fromCardinality":"many","toCardinality":"one","crossFilterBehavior":"oneDirection","isActive":true},
     {"fromTable":"Invoices","fromColumn":"Product Key","toTable":"Products","toColumn":"Key","isActive":true}
   ],

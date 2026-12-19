@@ -17,7 +17,9 @@ public sealed record Predicate(string Kind, Field? Column = null, string? Operat
     string? OrderBy = null, Field[]? RankingFields = null, Predicate[]? IncomingFilters = null,
     Field[]? GroupOnKeys = null, string Mode = "keepFilters", string? Parameter = null)
 {
-    internal Field[] Fields => GroupOnKeys ?? RankingFields ?? Columns ?? (Column is null ? [] : [Column]);
+    internal Field[] Fields => GroupOnKeys is { Length: > 0 } ? GroupOnKeys :
+        RankingFields is { Length: > 0 } ? RankingFields :
+        Columns is { Length: > 0 } ? Columns : Column is null ? [] : [Column];
 }
 
 public sealed record Binding(string Kind, Field? Column = null, JsonElement? Default = null,

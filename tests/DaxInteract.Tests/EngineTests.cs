@@ -5,7 +5,7 @@ using Semanticus.Dax.Syntax;
 
 namespace DaxInteract.Tests;
 
-public class EngineTests
+public partial class EngineTests
 {
     private static string FileText(string name) => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", name));
     private static JsonElement J(string json) => JsonSerializer.Deserialize(json, DaxJsonContext.Default.JsonElement);
@@ -79,7 +79,7 @@ public class EngineTests
         Assert.Contains(analysis.Variables, v => v.Name == "MonthFilter" && v.Classification == "filterTable");
         Assert.Contains(analysis.Variables, v => v.Name == "Grain" && v.Classification == "dimensionGrain");
         var date = new Predicate("set", new("Trend Date", "Year Month"), Values: [J("\"2026-01\"")]);
-        Assert.Contains("[Month Start], MonthFilter, KEEPFILTERS(", Success(source, new([date])).Dax);
+        Assert.Contains("[Month Start], KEEPFILTERS(MonthFilter), KEEPFILTERS(", Success(source, new([date])).Dax);
     }
 
     [Fact]
@@ -198,7 +198,7 @@ public class EngineTests
         Assert.Contains("[Invoice line sales EUR], DESC, 'Invoices'[Ingestion Row Id], ASC", first.Dax);
         Assert.Contains("ORDER BY [Sales] DESC, [RowId] ASC", first.Dax);
         var page = sort with { StartAt = new([J("50"), J("42")], first.StateHash!) };
-        Assert.Contains("START AT 50, 42", Success(dax, page).Dax);
+        Assert.Contains(DaxRewriter.Rewrite(dax, page, Schema).Diagnostics, d => d.Code == "DAXR2032_CAPPED_CURSOR");
         Assert.DoesNotContain("START AT", Success(dax, page with { Filters = Account.Filters }).Dax);
         Assert.DoesNotContain("START AT", Success(dax, page with { OrderBy = [new("Line")] }).Dax);
         Assert.DoesNotContain(QueryLinter.Check(dax, null, Schema).Diagnostics, d => d.Code == "DAXR3020_SORT_MISMATCH");

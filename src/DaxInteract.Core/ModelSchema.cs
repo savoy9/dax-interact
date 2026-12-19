@@ -38,7 +38,8 @@ public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Rel
             } : fallback;
 
         return new(
-            Rows(tables).Select(r => new ModelTable(r["Name"], Flag(r, "IsHidden"), Flag(r, "IsCalculationGroup"))).ToArray(),
+            Rows(tables).Select(r => new ModelTable(r["Name"], Flag(r, "IsHidden"),
+                Flag(r, "IsCalculationGroup", r.ContainsKey("CalculationGroupPrecedence")))).ToArray(),
             Rows(columns).Select(r => new ModelColumn(r["Table"], r["Name"], r.GetValueOrDefault("DataType"),
                 r.GetValueOrDefault("SortByColumn"), Flag(r, "IsKey"), Flag(r, "IsHidden"))).ToArray(),
             Rows(relationships).Select(r => new Relationship(r["FromTable"], r["FromColumn"], r["ToTable"],
@@ -60,27 +61,47 @@ internal sealed class ModelIndex
     internal bool Reaches(string source, string target) => Names.Equal(source, target)
         || reachable.TryGetValue(source, out var targets) && targets.Contains(target);
 
+    internal bool CanRelate(string source, string target)
+    {
+        if (Schema is null) return false;
+        HashSet<string> seen = new(Names.Comparer);
+        Queue<string> pending = new();
+        pending.Enqueue(source);
+        while (pending.TryDequeue(out var table))
+        {
+            if (!seen.Add(table)) continue;
+            foreach (var r in Schema.Relationships.Where(r => r.IsActive && Names.Equal(r.FromTable, table)
+                && (Names.Equal(r.ToCardinality, "one") || r.ToCardinality == "1")))
+            {
+                if (Names.Equal(r.ToTable, target)) return true;
+                pending.Enqueue(r.ToTable);
+            }
+        }
+        return false;
+    }
+
     internal ModelIndex(ModelSchema? schema)
     {
         Schema = schema;
         if (schema is null) return;
         if (schema.Tables is null || schema.Columns is null || schema.Measures is null || schema.Relationships is null)
-            throw new JsonException("Model schema requires tables, columns, measures and relationships arrays.");
+            throw new ArgumentException("Model schema requires tables, columns, measures and relationships arrays.", nameof(schema));
         foreach (var t in schema.Tables)
             if (t is null || string.IsNullOrWhiteSpace(t.Name) || !reachable.TryAdd(t.Name, new(Names.Comparer)))
-                throw new JsonException("Expected unique nonempty table names.");
+                throw new ArgumentException("Expected unique nonempty table names.", nameof(schema));
         if (schema.Columns.Any(c => c is null || string.IsNullOrWhiteSpace(c.Name) || c.Table is null || !reachable.ContainsKey(c.Table)) ||
             schema.Measures.Any(m => m is null || string.IsNullOrWhiteSpace(m.Name) || m.Table is null || !reachable.ContainsKey(m.Table)) ||
             schema.Relationships.Any(r => r?.FromTable is null || r.ToTable is null ||
                 !reachable.ContainsKey(r.FromTable) || !reachable.ContainsKey(r.ToTable)))
-            throw new JsonException("Model metadata references a missing table or member name.");
+            throw new ArgumentException("Model metadata references a missing table or member name.", nameof(schema));
         foreach (var r in schema.Relationships.Where(r => r.IsActive))
         {
             bool both = r.CrossFilterBehavior is not null &&
                 (Names.Equal(r.CrossFilterBehavior, "bothDirections") || Names.Equal(r.CrossFilterBehavior, "both"));
-            if (both || Names.Equal(r.ToCardinality, "one") || r.ToCardinality == "1")
+            bool fromOne = Names.Equal(r.FromCardinality, "one") || r.FromCardinality == "1";
+            if (both || !fromOne || Names.Equal(r.ToCardinality, "one") || r.ToCardinality == "1")
                 reachable[r.ToTable].Add(r.FromTable);
-            if (both || Names.Equal(r.FromCardinality, "one") || r.FromCardinality == "1")
+            if (both || fromOne)
                 reachable[r.FromTable].Add(r.ToTable);
         }
         foreach (var via in reachable.Keys)

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,34 +10,56 @@ namespace DaxInteract.Core;
 
 public sealed class PreparedQueryRegistry
 {
-    private readonly ConcurrentDictionary<int, Plan> plans = new();
+    private readonly SortedDictionary<int, Plan> plans = new();
+    private readonly int capacity;
     private int next;
+
+    public PreparedQueryRegistry(int maxEntries = 256)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxEntries);
+        capacity = maxEntries;
+    }
 
     public PreparedQuery PrepareQuery(string dax, QueryConfig? config = null, ModelSchema? schema = null)
     {
+        ArgumentNullException.ThrowIfNull(dax);
         var start = Stopwatch.GetTimestamp();
         var plan = new Plan(dax, config, schema);
-        int handle = Interlocked.Increment(ref next);
-        plans[handle] = plan;
+        int handle;
+        lock (plans)
+        {
+            if (plans.Count == capacity) plans.Remove(plans.First().Key);
+            handle = checked(++next);
+            plans.Add(handle, plan);
+        }
         double ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         return new(handle, plan.Analysis, new(ms, 0, ms));
     }
 
-    public bool Release(int handle) => plans.TryRemove(handle, out _);
+    public bool Release(int handle)
+    {
+        lock (plans) return plans.Remove(handle);
+    }
 
-    public RewriteResult RewritePrepared(int handle, InteractionRequest interaction) =>
-        plans.TryGetValue(handle, out var plan) ? DaxRewriter.Run(plan, interaction) :
+    public RewriteResult RewritePrepared(int handle, InteractionRequest interaction)
+    {
+        ArgumentNullException.ThrowIfNull(interaction);
+        Plan? plan;
+        lock (plans) plans.TryGetValue(handle, out plan);
+        return plan is not null ? DaxRewriter.Run(plan, interaction) :
             new("refused", null, null, new(null, false, [], 0),
                 [new("DAXR1003_HANDLE", "error", new(1, 1, 0), "Unknown handle.", "Prepare the query first.")], new(0, 0, 0));
+    }
 }
 
 public static class DaxRewriter
 {
     public static RewriteResult Rewrite(string dax, InteractionRequest request, ModelSchema? schema = null)
     {
+        ArgumentNullException.ThrowIfNull(request);
         var registry = new PreparedQueryRegistry();
         var prepared = registry.PrepareQuery(dax, request.Config, schema);
-        var result = registry.RewritePrepared(prepared.Handle, request);
+        var result = registry.RewritePrepared(prepared.Handle, request with { Config = null });
         double ms = prepared.Metrics.PrepareMs;
         return result with { Metrics = new(ms, result.Metrics.RewriteMs, ms + result.Metrics.RewriteMs) };
     }
@@ -63,6 +84,7 @@ public static class DaxRewriter
         if (diagnostics.Any(d => d.Severity == "error")) return Result();
         try
         {
+            if (request.Config is not null) throw new Refusal("Supply config only at preparation.", "DAXR2021_BINDING");
             var filters = compiler.CompileAll(request.Filters);
             var highlights = compiler.CompileAll(request.Highlights);
             if (highlights.Any(f => f.Predicate.Mode != "keepFilters" || f.Predicate.Parameter is not null))
@@ -88,30 +110,35 @@ public static class DaxRewriter
                 if (mode is not ("singleQuery" or "highlightOnly" or "dualQuery"))
                     throw new Refusal("Unknown highlight mode.");
             }
-            string Emit(bool subset)
+            (Writer Writer, DaxSyntaxTree Tree) Build(bool subset)
             {
                 var writer = new Writer(plan, request);
                 var remaining = writer.Bind(filters);
                 writer.Inject(remaining, subset ? highlights : []);
                 if (mode == "singleQuery") writer.Pair(highlights);
                 writer.Sort();
-                var parsed = writer.Render();
-                string state = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(parsed.Text.Text)));
-                hash ??= state;
-                if (request.StartAt is { } cursor)
-                {
-                    if (cursor.StateHash == hash) parsed = writer.WithCursor(cursor);
-                    else if (!subset || mode == "highlightOnly")
-                        diagnostics.Add(plan.Report("DAXR3030_STALE_CURSOR", "Dropped stale cursor.",
-                            "Restart from the first page.", plan.Evaluate!.Span, "info"));
-                }
+                sites += writer.Injected;
+                return (writer, writer.Render());
+            }
+            var first = Build(mode == "highlightOnly");
+            var second = mode == "dualQuery" ? Build(true) : default;
+            string state = first.Tree.Text.Text;
+            if (second.Tree is not null) state = $"{state.Length}:{state}{second.Tree.Text.Text}";
+            hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(state)));
+            if (request.StartAt is { } cursor && cursor.StateHash != hash)
+                diagnostics.Add(plan.Report("DAXR3030_STALE_CURSOR", "Dropped stale cursor.",
+                    "Restart from the first page.", plan.Evaluate!.Span, "info"));
+
+            string Emit((Writer Writer, DaxSyntaxTree Tree) query)
+            {
+                var parsed = request.StartAt is { } page && page.StateHash == hash
+                    ? query.Writer.WithCursor(page) : query.Tree;
                 if (parsed.GetDiagnostics().Count != 0 || parsed.Root is not QueryCompilationUnitSyntax { Statements.Count: 1 } ||
                     parsed.Root.DescendantNodes().OfType<PrefixUnaryExpressionSyntax>().Any(p => p.OperatorToken.Text == "@"))
                     throw new Refusal("Rewritten query failed syntax validation.", "DAXR2099_OUTPUT", plan.Evaluate);
-                sites += writer.Injected;
                 return parsed.Text.Text;
             }
-            return Result(Emit(mode == "highlightOnly"), mode == "dualQuery" ? Emit(true) : null);
+            return Result(Emit(first), second.Tree is not null ? Emit(second) : null);
         }
         catch (Refusal e)
         {
@@ -128,6 +155,8 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
     private readonly List<(int Start, int End, string Text)> edits = [];
     private readonly List<string> definitions = [];
     private readonly Dictionary<string, string> hoisted = new(StringComparer.Ordinal);
+    private readonly HashSet<int> intersected = [];
+    private readonly List<string> rankingFilters = [];
     internal int Injected { get; private set; }
     private void Insert(int position, string text) => edits.Add((position, position, text));
     private void Replace(SyntaxNode n, string text) => edits.Add((n.Span.Start, n.Span.End, text));
@@ -162,24 +191,29 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
     internal void Inject(Filter[] filters, Filter[] highlights)
     {
         var applications = new Dictionary<Site, List<string>>();
-        foreach (var filter in filters.Concat(highlights))
+        foreach (var (filter, highlight) in filters.Select(f => (f, false)).Concat(highlights.Select(f => (f, true))))
         {
             var p = filter.Predicate;
             if (p.Mode == "replace" || p.Parameter is not null)
                 throw new Refusal("Replacement or named predicate requires a matching parameter with a default.");
             bool forced = plan.Sites.Any(s => s.Forced);
             var targets = plan.Sites.Where(s => forced ? s.Forced : s.Evaluates ||
-                plan.Model.Schema is null && s.Node == plan.Output && s.Kind == "SUMMARIZECOLUMNS" ||
+                plan.Model.Schema is null && (s.Node == plan.Output && s.Kind == "SUMMARIZECOLUMNS" ||
+                    s.Kind == "CALCULATETABLE" && s.Node.Ancestors().All(n => n is not (VariableDeclarationSyntax or QueryVariableDefinitionSyntax))) ||
                 p.Fields.Any(f => s.Tables.Any(t => plan.Model.Reaches(f.Table, t)))).ToArray();
             if (p.Mode == "nonVisual") targets = targets.Where(t => t.Kind == "SUMMARIZECOLUMNS").ToArray();
+            if (highlight) targets = targets.Where(t => t.Kind != "scalar" || !plan.GrainScalars.Contains(t.Node.Span.Start)).ToArray();
             if (targets.Length == 0 || !forced && plan.Analysis.Diagnostics.Any(d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET"))
                 throw new Refusal("No unambiguous target for filter.", "DAXR2004_AMBIGUOUS_FILTER_TARGET",
                     plan.Output, "Add a filterSlot or filter-target hint.");
-            bool highlight = highlights.Contains(filter);
             string expr = targets.Length > 1 || highlight || p.Kind != "set" || p.Values?.Length > 1 || p.Fields.Length > 1
                 ? Hoist(filter, highlight) : filter.Expression;
+            if (request.OrderBy?.Length > 0 && p.Mode == "keepFilters") rankingFilters.Add(filter.Apply(expr));
             foreach (var target in targets)
             {
+                if (target.Kind == "ranking" && request.OrderBy?.Length > 0) continue;
+                if (target.Kind is "SUMMARIZECOLUMNS" or "ADDMISSINGITEMS" && p.Mode == "keepFilters")
+                    IntersectCluster((Call)target.Node, p.Fields);
                 if (!applications.TryGetValue(target, out var args)) applications[target] = args = [];
                 args.Add(filter.Apply(expr));
             }
@@ -188,7 +222,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
         {
             Injected++;
             string text = string.Join(", ", args);
-            if (site.Node is Call call && site.Kind is "SUMMARIZECOLUMNS" or "CALCULATETABLE")
+            if (site.Node is Call call && site.Kind is "SUMMARIZECOLUMNS" or "CALCULATETABLE" or "ADDMISSINGITEMS")
             {
                 var first = site.Kind == "SUMMARIZECOLUMNS" ? call.Args().FirstOrDefault(a => a.IsLabel()) : null;
                 if (first is not null) Insert(first.Span.Start, text + ", ");
@@ -196,9 +230,32 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             }
             else
             {
-                Insert(site.Node.Span.Start, site.Kind == "scalar" ? "CALCULATE(" : "CALCULATETABLE(");
+                Insert(site.Node.Span.Start, site.Kind is "scalar" or "ranking" ? "CALCULATE(" : "CALCULATETABLE(");
                 Insert(site.Node.Span.End, ", " + text + ")");
             }
+        }
+    }
+
+    private void IntersectCluster(Call call, Field[] fields)
+    {
+        var args = call.Args().TakeWhile(a => !a.IsLabel());
+        if (call.Function() == "ADDMISSINGITEMS") args = args.SkipWhile(a => a is QualifiedNameSyntax).Skip(1);
+        foreach (var arg in args)
+        {
+            if (arg is QualifiedNameSyntax || removed.TryGetValue(call, out var indexes) &&
+                indexes.Contains(Array.FindIndex(call.Args(), a => a.Span == arg.Span))) continue;
+            var target = arg is Call nonvisual && nonvisual.Function() == "NONVISUAL" && nonvisual.Args().Length == 1 ? nonvisual.Args()[0] : arg;
+            if (target is Call keep && keep.Function() == "KEEPFILTERS") continue;
+            var expression = target;
+            HashSet<string> seen = new(Names.Comparer);
+            while (expression is IdentifierNameSyntax id && seen.Add(id.ValueText) && plan.Variables.TryGetValue(id.ValueText, out var v))
+                expression = v.Expression;
+            if (!plan.Tables(expression).Any(t => fields.Any(f => Names.Equal(f.Table, t))) ||
+                !intersected.Add(target.Span.Start)) continue;
+            if (call.Ancestors().OfType<Call>().Any(c => c.Function() is "CALCULATE" or "CALCULATETABLE"))
+                throw new Refusal("Cannot safely change nested overriding filter.", node: target);
+            Insert(target.Span.Start, "KEEPFILTERS(");
+            Insert(target.Span.End, ")");
         }
     }
 
@@ -208,8 +265,8 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
         var pairs = new StringBuilder();
         foreach (var p in plan.Highlights)
         {
-            bool ignore = p.Expression is Call;
-            var expr = ignore ? ((Call)p.Expression).Args()[0] : p.Expression;
+            bool ignore = plan.HighlightSite!.Function() == "SUMMARIZECOLUMNS";
+            var expr = p.Expression.WithoutIgnore();
             string calculation = $"CALCULATE({expr}, {args})";
             pairs.Append(", ").Append(QuoteStringLiteral("__hl_" + p.Alias)).Append(", ")
                 .Append(ignore ? $"IGNORE({calculation})" : calculation);
