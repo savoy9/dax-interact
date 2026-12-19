@@ -67,6 +67,7 @@ internal sealed class Plan
     private readonly HashSet<TextSpan> countOnlyExpressions = [];
     private readonly Dictionary<int, bool> topCountVariables = [];
     private readonly HashSet<int> requiredScalars = [];
+    private readonly Dictionary<int, Variable> requiredLocals = [];
     private readonly Dictionary<int, VariableDeclarationSyntax> localCountVariables = [];
     internal bool TopAfterOutput { get; private set; }
     private readonly HashSet<string> locals = new(Names.Comparer);
@@ -166,6 +167,7 @@ internal sealed class Plan
                 }
             foreach (var variable in Variables.Values)
                 RegisterScalar(variable, required: requiredScalars.Contains(variable.Expression.Span.Start));
+            foreach (var variable in requiredLocals.Values) RegisterScalar(variable, required: true);
             if (localCountVariables.Count > 0 || OutputRanks.Count > 0 || topCountVariables.Count > 0)
                 ClassifyTopVariables();
             foreach (var site in Sites)
@@ -177,8 +179,15 @@ internal sealed class Plan
                     && !DependsOnEvaluation(site.Node)) MarkGrain(site.Node);
             }
             ClassifyGrainTables();
-            var duplicateSites = new HashSet<int>();
-            Sites.RemoveAll(s => !duplicateSites.Add(s.Node.Span.Start));
+            var uniqueSites = new Dictionary<int, Site>();
+            foreach (var site in Sites)
+            {
+                int start = site.Node.Span.Start;
+                if (!uniqueSites.TryAdd(start, site) && site.Forced)
+                    uniqueSites[start] = uniqueSites[start] with { Forced = true };
+            }
+            Sites.Clear();
+            Sites.AddRange(uniqueSites.Values);
             if (Tops.Count == 1 && !Aligned(Tops[0]))
                 diagnostics.Add(Report("DAXR3020_SORT_MISMATCH", "TOPN and ORDER BY differ.",
                     "Align keys and directions or supply orderBy.", Tops[0].Span, "warning"));
@@ -334,6 +343,8 @@ internal sealed class Plan
     }
 
     private readonly HashSet<(int, int)> grainVisited = [];
+    private readonly HashSet<TextSpan> grainExpressions = [];
+    private readonly List<Variable> directGrainTables = [];
 
     private void MarkGrain(ExpressionSyntax expression, ExpressionSyntax? consumer = null)
     {
@@ -353,6 +364,21 @@ internal sealed class Plan
         if (expression is Call call)
         {
             var args = call.Args();
+            if (call.Function() is "FILTER" or "CALENDAR" or "GENERATESERIES")
+            {
+                bool filter = call.Function() == "FILTER";
+                if (filter && args.Length > 0) MarkGrain(args[0], call);
+                foreach (var bound in args.Skip(filter ? 1 : 0))
+                {
+                    if (!grainExpressions.Add(bound.Span)) continue;
+                    foreach (var dependency in Dependencies(bound, includeLocals: true, skipIgnored: true))
+                    {
+                        if (IsTable(dependency.Expression)) directGrainTables.Add(dependency);
+                        else GrainScalars.Add(dependency.Expression.Span.Start);
+                    }
+                }
+                return;
+            }
             if (call.Function() == "SELECTCOLUMNS" && args.Length > 0)
             {
                 MarkGrain(args[0], call);
@@ -386,9 +412,10 @@ internal sealed class Plan
 
     private void ClassifyGrainTables()
     {
-        // Only follow scalar inputs: a direct output table must still receive highlights.
+        // Predicates and bounds determine grain; the output table itself still receives highlights.
         var tables = Sites.Where(s => s.Kind == "scalar" && GrainScalars.Contains(s.Node.Span.Start))
             .SelectMany(s => Dependencies(s.Node, includeLocals: true, skipIgnored: true))
+            .Concat(directGrainTables)
             .DistinctBy(v => v.Expression.Span.Start).Where(v => IsTable(v.Expression))
             .OrderByDescending(v => v.Declaration.Span.End);
         foreach (var table in tables)
@@ -396,7 +423,8 @@ internal sealed class Plan
             var span = table.Expression.Span;
             if (GrainTableSpans.Contains(span) || SharedTopCountTables.Contains(span)) continue;
             bool grainOnly = VisibleUses(table).All(id => id.Ancestors().Prepend(id).OfType<ExpressionSyntax>().Any(e =>
-                GrainScalars.Contains(e.Span.Start) || countOnlyExpressions.Contains(e.Span) || GrainTableSpans.Contains(e.Span)));
+                grainExpressions.Contains(e.Span) || GrainScalars.Contains(e.Span.Start) ||
+                countOnlyExpressions.Contains(e.Span) || GrainTableSpans.Contains(e.Span)));
             (grainOnly ? GrainTableSpans : SharedTopCountTables).Add(span);
         }
     }
@@ -586,6 +614,11 @@ internal sealed class Plan
                 bool ignore = current.Ignore || InsideIgnoredDeclaration(id, expression) ||
                     Hint(local) == "ignore" || Hint(local.Initializer) == "ignore";
                 if (!seen.Add((local.Span.Start, ignore))) continue;
+                if (!ignore)
+                {
+                    int start = local.Initializer.Span.Start;
+                    topCountVariables[start] = forced || topCountVariables.GetValueOrDefault(start);
+                }
                 localCountVariables[local.Span.Start] = local;
                 pending.Push((local.Initializer, ignore));
             }
@@ -704,10 +737,17 @@ internal sealed class Plan
                 if (hint != "target") VisitInput(args[0], trackTop && kind != "SUMMARIZE");
                 else
                 {
-                    // A forced target skips input inference, but cannot change nested row limits.
-                    foreach (var top in args[0].DescendantNodes().Prepend(args[0]).OfType<Call>())
-                        if (top.Function() == "TOPN" && top.Args() is [var count, _, ..])
-                            VisitTopCount(top, count, false);
+                    // This cap precedes the projection, so its keys need source expressions.
+                    if (trackTop && kind != "SUMMARIZE" && ResolveInput(args[0]) is Call directTop &&
+                        directTop.Function() == "TOPN" && directTop.Args().Length >= 2 && !Tops.Any(t => t.Span == directTop.Span))
+                        Tops.Add(directTop);
+                    foreach (var nested in args[0].DescendantNodes().Prepend(args[0]).OfType<Call>())
+                    {
+                        if (nested.Function() == "TOPN" && nested.Args() is [var count, _, ..])
+                            VisitTopCount(nested, count, false);
+                        else if (nested.Function() == "FILTER")
+                            foreach (var predicate in nested.Args().Skip(1)) VisitTableDependencies(predicate, rowPredicate: true);
+                    }
                 }
                 // An enclosing CALCULATETABLE may later remove this injection site.
                 MarkGrain(args[0], c);
@@ -715,15 +755,13 @@ internal sealed class Plan
             case "SUMMARIZECOLUMNS":
                 foreach (var arg in args.TakeWhile(a => !a.IsLabel())) VisitTableDependencies(arg);
                 break;
-            case "FIRSTDATE" or "LASTDATE" or "FIRSTNONBLANK" or "LASTNONBLANK":
+            case "FIRSTDATE" or "LASTDATE" or "FIRSTNONBLANK" or "LASTNONBLANK" or "CALENDAR" or "GENERATESERIES":
                 foreach (var arg in args) VisitTableDependencies(arg);
                 break;
             case "ROW":
             case "VALUES":
-            case "CALENDAR":
             case "CALENDARAUTO":
-            case "DATATABLE":
-            case "GENERATESERIES": break;
+            case "DATATABLE": break;
             default:
                 if (hint != "target") { Ambiguous(c); return; }
                 break;
@@ -750,7 +788,7 @@ internal sealed class Plan
         if (value is Call filter && filter.Function() == "FILTER" && filter.Args() is [var table, .. var predicates])
         {
             VisitInput(table, trackTop);
-            foreach (var predicate in predicates) VisitTableDependencies(predicate);
+            foreach (var predicate in predicates) VisitTableDependencies(predicate, rowPredicate: true);
             return;
         }
         if (value is VariableExpressionSyntax ||
@@ -771,15 +809,22 @@ internal sealed class Plan
         local.Span.End <= node.Span.Start;
 
     // Inline table operations inherit the enclosing context; pre-evaluated VARs do not.
-    private void VisitTableDependencies(ExpressionSyntax input, bool registerLocals = true)
+    private void VisitTableDependencies(ExpressionSyntax input, bool registerLocals = true, bool rowPredicate = false)
     {
+        var consumer = input;
+        // Inline rank and filter arguments can return a local table. Row predicates inherit context instead.
+        while (!rowPredicate && Unwrap(consumer) is VariableExpressionSyntax scope) consumer = scope.Return.Expression;
         foreach (var dep in Dependencies(input, includeLocals: true, skipIgnored: true))
         {
+            bool outerLocal = false;
+            if (dep.Declaration is VariableDeclarationSyntax local && !InQueryChain(local))
+            {
+                if (!Encloses(local, consumer)) continue;
+                outerLocal = Encloses(local, input);
+            }
             if (!IsTable(dep.Expression))
             {
-                if (registerLocals && dep.Declaration is VariableDeclarationSyntax local &&
-                    !InQueryChain(local) && Encloses(local, input))
-                    RegisterScalar(dep, required: true);
+                if (registerLocals && outerLocal) requiredLocals[dep.Expression.Span.Start] = dep;
                 continue;
             }
             var hint = Hint(dep.Declaration);
@@ -840,7 +885,7 @@ internal sealed class Plan
                 else
                 {
                     bool readsContext = ReadsFilterContext(value);
-                    if (outerLocal) RegisterScalar(dependency, required: true);
+                    if (outerLocal) requiredLocals[dependency.Expression.Span.Start] = dependency;
                     else if (readsContext) requiredScalars.Add(dependency.Expression.Span.Start);
                     if (Evaluates(value) || readsContext) complete = false;
                 }

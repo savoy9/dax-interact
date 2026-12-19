@@ -192,8 +192,10 @@ public partial class EngineTests
         Assert.Contains("VAR fd = CALCULATETABLE(FIRSTDATE('Trend Date'[Month Start]), KEEPFILTERS(", dax);
     }
 
-    [Fact]
-    public void ProjectedCountInheritsForcedTopTarget()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProjectedCountInheritsForcedTopTarget(bool local)
     {
         const string query = """
             EVALUATE VAR n = IF(HASONEVALUE('Account'[Account Type]), 1, 5)
@@ -201,19 +203,21 @@ public partial class EngineTests
             VAR top = TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)
             RETURN SELECTCOLUMNS(top, "K", 'Account'[Key], "N", n)
             """;
-        var result = Success(query, Account);
+        var result = Success(local ? query.Replace("EVALUATE ", "EVALUATE VAR result = ") + " RETURN result" : query, Account);
         Assert.Equal(2, result.AppliedStrategy.InjectedSites);
         Assert.Contains("VAR n = CALCULATE(IF(HASONEVALUE('Account'[Account Type]), 1, 5), KEEPFILTERS(__ix_f1))", result.Dax);
     }
 
-    [Fact]
-    public void ProjectedNestedCountIsRegisteredAfterTopTraversal()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProjectedNestedCountIsRegisteredAfterTopTraversal(bool local)
     {
         const string query = """
             EVALUATE VAR n = (VAR k = 1 RETURN IF(HASONEVALUE('Account'[Account Type]), k, 5))
             RETURN SELECTCOLUMNS(TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC), "K", 'Account'[Key], "N", n)
             """;
-        var result = Success(query, Account);
+        var result = Success(local ? query.Replace("EVALUATE ", "EVALUATE VAR result = ") + " RETURN result" : query, Account);
         Assert.Equal("ok", result.Status);
         Assert.Contains("VAR n = CALCULATE((VAR k = 1 RETURN IF(HASONEVALUE('Account'[Account Type]), k, 5)), KEEPFILTERS(__ix_f1))", result.Dax);
     }
@@ -230,6 +234,87 @@ public partial class EngineTests
         var dax = Success(query, Account).Dax;
         Assert.Contains("VAR total = SUM('Invoices'[Net Invoice Value]) RETURN total", dax);
         Assert.Contains("KEEPFILTERS(", dax);
+    }
+
+    [Fact]
+    public void ForcedProjectionSortRewritesTheInputCapUsingTheSourceMeasure()
+    {
+        const string query = """
+            EVALUATE
+            -- @dax-interact: filter-target
+            ADDCOLUMNS(TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC), "Sales", [Net sales EUR])
+            """;
+        var dax = Success(query, new(OrderBy: [new(Alias: "Sales", Direction: "asc")])).Dax;
+        Assert.Contains("TOPN(5, VALUES('Account'[Key]), [Net sales EUR], ASC)", dax);
+        Assert.EndsWith("ORDER BY [Sales] ASC", dax);
+    }
+
+    [Fact]
+    public void ForcedProjectionCannotHighlightItsLocalCutoff()
+    {
+        const string query = """
+            EVALUATE
+            -- @dax-interact: filter-target
+            ADDCOLUMNS(VAR cutoff = [Net sales EUR] * 0.1
+                RETURN FILTER(VALUES('Trend Date'[Month Start]), [Invoice line count] >= cutoff), "Sales", [Net sales EUR])
+            """;
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Theory]
+    [InlineData("VAR datesSeen = VALUES('Invoices'[Billing Date]) RETURN COUNTROWS(datesSeen)")]
+    [InlineData("VAR rowTbl = ROW(\"V\", SUM('Invoices'[Net Invoice Value])) RETURN COUNTROWS(rowTbl)")]
+    public void RowLocalTablesInEarlierProjectionDoNotAcquireContextTransition(string projection)
+    {
+        var query = $"""
+            EVALUATE VAR t = ADDCOLUMNS(VALUES('Account'[Key]), "X", {projection})
+            RETURN CALCULATETABLE(Invoices, FILTER(t, [X] > 100))
+            """;
+        var dax = Success(query, Account).Dax;
+        Assert.Contains(projection, dax);
+        Assert.Contains("KEEPFILTERS(", dax);
+    }
+
+    [Fact]
+    public void FilterPredicateKeepsLocalTableAndScalarInRowContext()
+    {
+        const string predicate = """
+            VAR rowTotal = SUM('Invoices'[Net Invoice Value])
+            VAR innerTbl = ADDCOLUMNS(VALUES('Invoices'[Billing Date]), "V", rowTotal)
+            RETURN COUNTROWS(innerTbl) > 0
+            """;
+        var query = $"""EVALUATE ADDCOLUMNS(FILTER(VALUES('Account'[Key]), {predicate}), "Sales", [Net sales EUR])""";
+        var dax = Success(query, Account).Dax;
+        Assert.Contains(predicate, dax);
+        Assert.Contains("KEEPFILTERS(", dax);
+    }
+
+    [Theory]
+    [InlineData("FIRSTNONBLANK('Trend Date'[Month Start], [Net sales EUR])", "FILTER(VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start] >= cutoff)")]
+    [InlineData("LASTDATE('Invoices'[Billing Date])", "CALENDAR(DATE(2020, 1, 1), cutoff)")]
+    [InlineData("LASTDATE('Invoices'[Billing Date])", "GENERATESERIES(1, COUNTROWS(cutoff))")]
+    public void TableGrainBoundsAreFilteredButNotHighlighted(string bound, string input)
+    {
+        var query = $"""EVALUATE VAR cutoff = {bound} RETURN ADDCOLUMNS({input}, "Sales", [Net sales EUR])""";
+        Assert.Contains($"VAR cutoff = CALCULATETABLE({bound}, KEEPFILTERS(", Success(query, Account).Dax);
+        var highlighted = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery")).HighlightDax;
+        Assert.Contains($"VAR cutoff = {bound} RETURN", highlighted);
+        Assert.Contains("KEEPFILTERS(__ix_hl1)", highlighted);
+    }
+
+    [Fact]
+    public void TableCutoffSharedWithProjectionRefusesHighlight()
+    {
+        const string query = """
+            EVALUATE VAR cutoff = LASTDATE('Invoices'[Billing Date])
+            RETURN ADDCOLUMNS(FILTER(VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start] >= cutoff),
+                "Sales", [Net sales EUR] + COUNTROWS(cutoff))
+            """;
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
     }
 
     [Fact]
