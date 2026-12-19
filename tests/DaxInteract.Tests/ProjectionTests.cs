@@ -86,6 +86,48 @@ public partial class EngineTests
     }
 
     [Fact]
+    public void NestedPredicateTopCannotBeMistakenForVisitedInput()
+    {
+        const string query = """
+            EVALUATE VAR pick = TREATAS(FILTER(VALUES('Account'[Key]),
+                'Account'[Key] IN TOPN(1, VALUES('Invoices'[Customer Key]), 'Invoices'[Customer Key], ASC)), 'Customers'[Key])
+            RETURN SUMMARIZECOLUMNS('Customers'[Key], pick, "Sales", [Net sales EUR])
+            """;
+        var result = DaxRewriter.Rewrite(query, Account, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Theory]
+    [InlineData("COUNTROWS(VALUES('Account'[Account Type]))", "n")]
+    [InlineData("[Invoice line count]", "n + COUNTROWS(VALUES('Account'[Account Type]))")]
+    public void BareTopHighlightPreservesCountVariables(string initializer, string count)
+    {
+        var query = $"EVALUATE VAR n = {initializer} RETURN TOPN({count}, VALUES('Account'[Key]), 'Account'[Key], ASC)";
+        var result = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"));
+        Assert.Contains($"VAR n = {initializer} RETURN TOPN({count}, CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_hl1))", result.HighlightDax);
+    }
+
+    [Theory]
+    [InlineData("dualQuery")]
+    [InlineData("highlightOnly")]
+    public void EnclosingHighlightRequiresExtractedTopCount(string mode)
+    {
+        const string count = "COUNTROWS(VALUES('Account'[Account Type]))";
+        const string query = """EVALUATE SELECTCOLUMNS(TOPN(COUNTROWS(VALUES('Account'[Account Type])), VALUES('Account'[Key]), 'Account'[Key], ASC), "K", 'Account'[Key])""";
+        var request = new InteractionRequest(Highlights: Account.Filters, HighlightMode: mode);
+        var refused = DaxRewriter.Rewrite(query, request, Schema);
+        Assert.Null(refused.Dax);
+        Assert.Contains(refused.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET" &&
+            d.FixHint == "Extract the TOPN count into a VAR.");
+        var extracted = query.Replace(count, "n").Replace("EVALUATE", $"EVALUATE VAR n = {count} RETURN");
+        var result = Success(extracted, request);
+        Assert.Contains($"VAR n = {count} RETURN", result.HighlightDax ?? result.Dax);
+        Assert.Contains("TOPN(n, CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_hl1))", result.HighlightDax ?? result.Dax);
+        Assert.Contains($"TOPN(CALCULATE({count}, KEEPFILTERS(", Success(query, Account).Dax);
+    }
+
+    [Fact]
     public void InlineTopCountIsFilteredButNotHighlighted()
     {
         const string query = "EVALUATE TOPN(COUNTROWS(VALUES('Account'[Account Type])), VALUES('Account'[Key]), 'Account'[Key], ASC)";
@@ -93,6 +135,22 @@ public partial class EngineTests
         Assert.Contains("TOPN(CALCULATE(COUNTROWS(VALUES('Account'[Account Type])), KEEPFILTERS(__ix_f1)), CALCULATETABLE(", filtered.Dax);
         var highlighted = Success(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"));
         Assert.Contains("TOPN(COUNTROWS(VALUES('Account'[Account Type])), CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_hl1))", highlighted.HighlightDax);
+    }
+
+    [Fact]
+    public void ParenthesizedFilterKeepsOriginalSpanAndNestedOverrideGuard()
+    {
+        const string prefix = "EVALUATE VAR f = (TREATAS({1, 2}, 'Account'[Key])) RETURN ";
+        const string grouped = "SUMMARIZECOLUMNS('Account'[Key], (f))";
+        var dax = Success(prefix + grouped, Account).Dax;
+        Assert.Contains("SUMMARIZECOLUMNS('Account'[Key], KEEPFILTERS((f)), KEEPFILTERS(", dax);
+        foreach (var filter in new[] { "f", "(f)" })
+        {
+            var nested = prefix + $"CALCULATETABLE(SUMMARIZECOLUMNS('Account'[Key], {filter}), TREATAS({{2}}, 'Account'[Key]))";
+            var result = DaxRewriter.Rewrite(nested, Account, Schema);
+            Assert.Null(result.Dax);
+            Assert.Contains(result.Diagnostics, d => d.Message == "Cannot safely change nested overriding filter.");
+        }
     }
 
     [Fact]

@@ -61,6 +61,7 @@ internal sealed class Plan
     internal readonly Site[] DynamicSortSites;
     internal readonly Dictionary<int, int> RankOnlyOwners = [];
     internal readonly HashSet<int> GrainScalars = [];
+    internal readonly HashSet<TextSpan> InlineTopCounts = [];
     internal bool TopAfterOutput { get; private set; }
     private readonly HashSet<string> locals = new(Names.Comparer);
     private readonly HashSet<string> localMeasures = new(Names.Comparer);
@@ -485,10 +486,12 @@ internal sealed class Plan
         {
             case "TOPN" when args.Length >= 2:
                 VisitTableDependencies(args[0]);
+                MarkGrain(args[0], c);
                 if (Evaluates(args[0]) && Hint(args[0]) != "ignore")
                 {
                     Sites.Add(new(args[0], "scalar", true, Tables(args[0]), hint == "target"));
                     GrainScalars.Add(args[0].Span.Start);
+                    InlineTopCounts.Add(args[0].Span);
                 }
                 if (trackTop)
                 {
@@ -607,7 +610,10 @@ internal sealed class Plan
                 if (tops.Length == 0) continue;
                 if (filter.Args().FirstOrDefault() is { } source &&
                     tops.All(t => source.Span.Start <= t.Span.Start && t.Span.End <= source.Span.End))
+                {
                     VisitInput(source, trackTop: false);
+                    if (!tops.All(t => visited.Contains((t.Span.Start, false, false)))) Ambiguous(filter);
+                }
                 else Ambiguous(filter);
                 continue;
             }

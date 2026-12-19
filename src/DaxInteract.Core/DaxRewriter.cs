@@ -226,7 +226,14 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
                     s.Kind == "CALCULATETABLE" && s.Node.Ancestors().All(n => n is not (VariableDeclarationSyntax or QueryVariableDefinitionSyntax))) ||
                 p.Fields.Any(f => s.Tables.Any(t => plan.Model.Reaches(f.Table, t)))).ToArray();
             if (p.Mode == "nonVisual") targets = targets.Where(t => t.Kind == "SUMMARIZECOLUMNS").ToArray();
-            if (highlight) targets = targets.Where(t => t.Kind != "scalar" || !plan.GrainScalars.Contains(t.Node.Span.Start)).ToArray();
+            if (highlight)
+            {
+                targets = targets.Where(t => t.Kind != "scalar" || !plan.GrainScalars.Contains(t.Node.Span.Start)).ToArray();
+                foreach (var target in targets)
+                    if (plan.InlineTopCounts.Any(count => target.Node.Span.Start <= count.Start && count.End <= target.Node.Span.End))
+                        throw new Refusal("Highlight would alter an inline TOPN count expression.",
+                            "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Extract the TOPN count into a VAR.");
+            }
             if (targets.Length == 0 || !forced && plan.Analysis.Diagnostics.Any(d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET"))
                 throw MissingTarget();
             string expr = targets.Length > 1 || highlight || p.Kind != "set" || p.Values?.Length > 1 || p.Fields.Length > 1
@@ -291,15 +298,16 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
         if (call.Function() == "ADDMISSINGITEMS") args = args.SkipWhile(a => a is QualifiedNameSyntax).Skip(1);
         foreach (var arg in args)
         {
-            if (arg is QualifiedNameSyntax || removed.TryGetValue(call, out var indexes) &&
+            var unwrapped = Plan.Unwrap(arg);
+            if (unwrapped is QualifiedNameSyntax || removed.TryGetValue(call, out var indexes) &&
                 indexes.Contains(Array.FindIndex(call.Args(), a => a.Span == arg.Span))) continue;
-            var target = arg is Call nonvisual && nonvisual.Function() == "NONVISUAL" && nonvisual.Args().Length == 1 ? nonvisual.Args()[0] : arg;
-            if (target is Call keep && keep.Function() is "KEEPFILTERS" or "ROLLUPADDISSUBTOTAL"
+            var target = unwrapped is Call nonvisual && nonvisual.Function() == "NONVISUAL" && nonvisual.Args().Length == 1 ? nonvisual.Args()[0] : arg;
+            var expression = Plan.Unwrap(target);
+            if (expression is Call keep && keep.Function() is "KEEPFILTERS" or "ROLLUPADDISSUBTOTAL"
                 or "ROLLUP" or "ROLLUPGROUP" or "ROLLUPISSUBTOTAL") continue;
-            var expression = target;
             HashSet<string> seen = new(Names.Comparer);
             while (expression is IdentifierNameSyntax id && seen.Add(id.ValueText) && plan.Variables.TryGetValue(id.ValueText, out var v))
-                expression = v.Expression;
+                expression = Plan.Unwrap(v.Expression);
             if (!plan.Tables(expression).Any(t => fields.Any(f => Names.Equal(f.Table, t))) ||
                 !intersected.Add(target.Span.Start)) continue;
             if (call.Ancestors().OfType<Call>().Any(c => c.Function() is "CALCULATE" or "CALCULATETABLE"))
