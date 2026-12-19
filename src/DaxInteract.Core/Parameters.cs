@@ -46,18 +46,25 @@ internal sealed partial class Writer
 
     private static bool ScalarCompatible(ExpressionSyntax node)
     {
-        if (RequiresTableOrColumn(node)) return false;
-        while (node.Parent is ParenthesizedExpressionSyntax parens) node = parens;
-        var declaration = node.Parent;
-        string? name = declaration switch
+        var pending = new Stack<ExpressionSyntax>();
+        HashSet<int> visited = [];
+        pending.Push(node);
+        while (pending.TryPop(out var use))
         {
-            QueryVariableDefinitionSyntax v => v.Identifier.ValueText,
-            VariableDeclarationSyntax v => v.Identifier.ValueText,
-            _ => null
-        };
-        return name is null || !node.SyntaxTree.Root.DescendantNodes().OfType<IdentifierNameSyntax>().Any(id =>
-            Names.Equal(id.ValueText, name) && Plan.Visible(id, declaration!) &&
-            (RequiresTableOrColumn(id) || FilterParent(id) is not null));
+            while (use.Parent is ParenthesizedExpressionSyntax parens) use = parens;
+            if (RequiresTableOrColumn(use) || FilterParent(use) is not null) return false;
+            var declaration = use.Parent;
+            string? name = declaration switch
+            {
+                QueryVariableDefinitionSyntax v => v.Identifier.ValueText,
+                VariableDeclarationSyntax v => v.Identifier.ValueText,
+                _ => null
+            };
+            if (name is null || !visited.Add(use.Span.Start)) continue;
+            foreach (var id in node.SyntaxTree.Root.DescendantNodes().OfType<IdentifierNameSyntax>())
+                if (Names.Equal(id.ValueText, name) && Plan.Visible(id, declaration!)) pending.Push(id);
+        }
+        return true;
     }
 
     private static bool RequiresTableOrColumn(ExpressionSyntax node)
@@ -70,7 +77,8 @@ internal sealed partial class Writer
         }
         if (node.Parent is EvaluateStatementSyntax) return true;
         if (node.Parent is not ArgumentSyntax { Parent.Parent: Call call }) return false;
-        int index = Array.FindIndex(call.Args(), arg => arg.Span == node.Span);
+        var args = call.Args();
+        int index = Array.FindIndex(args, arg => arg.Span == node.Span);
         return call.Function() switch
         {
             "TOPN" or "SAMPLE" => index == 1,
@@ -79,8 +87,12 @@ internal sealed partial class Writer
                 or "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" or "ADDMISSINGITEMS"
                 or "CALCULATETABLE" or "VALUES" or "DISTINCT" or "ALL" or "ALLSELECTED" or "REMOVEFILTERS"
                 or "KEEPFILTERS" or "NONVISUAL" or "TREATAS" => true,
-            "MIN" or "MAX" when call.Args().Length == 2 => false,
-            "COUNTROWS" or "FILTER" or "SELECTCOLUMNS" or "ADDCOLUMNS" or "GROUPBY" or "ISEMPTY" or "SUMMARIZE"
+            "MIN" or "MAX" when args.Length == 2 => false,
+            "SUMMARIZE" or "GROUPBY" => index < 1 || !args[index - 1].IsLabel() ||
+                (index - Array.FindIndex(args, a => a.IsLabel())) % 2 == 0,
+            "COUNTROWS" or "FILTER" or "SELECTCOLUMNS" or "ADDCOLUMNS" or "ISEMPTY"
+                or "SELECTEDVALUE" or "HASONEVALUE" or "HASONEFILTER" or "ISFILTERED" or "ISCROSSFILTERED"
+                or "FILTERS" or "RELATED" or "RELATEDTABLE"
                 or "STDEVX.P" or "STDEVX.S" or "VARX.P" or "VARX.S" or "PERCENTILEX.INC" or "PERCENTILEX.EXC"
                 or "SUM" or "AVERAGE" or "AVERAGEA" or "MIN" or "MINA" or "MAX" or "MAXA" or "COUNT"
                 or "COUNTA" or "COUNTBLANK" or "DISTINCTCOUNT" or "DISTINCTCOUNTNOBLANK" or "STDEV.S" or "STDEV.P"

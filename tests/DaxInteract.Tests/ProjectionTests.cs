@@ -4,6 +4,161 @@ namespace DaxInteract.Tests;
 
 public partial class EngineTests
 {
+    [Fact]
+    public void PairedMeasureDoesNotReferToElidedFilter()
+    {
+        const string query = """
+            EVALUATE VAR Selected = TREATAS(@Types, 'Account'[Account Type])
+            RETURN ROW("Sales", CALCULATE([Net sales EUR], Selected))
+            """;
+        var config = new QueryConfig(new() { ["Types"] = new("filterValues", Type, OnEmpty: "elide") });
+        var result = Success(query, new(Highlights: Account.Filters, HighlightMode: "singleQuery", Config: config));
+        Assert.DoesNotContain("Selected", result.Dax);
+        Assert.DoesNotContain("@Types", result.Dax);
+        Assert.Contains("\"__hl_Sales\", CALCULATE(CALCULATE([Net sales EUR] ), KEEPFILTERS(__ix_hl1))", result.Dax);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PairedMeasureUsesEditedInlineSlotAndScale(bool bindSlot)
+    {
+        const string query = """
+            EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month],
+                "Sales", IGNORE(CALCULATE([Net sales EUR], @Slot) * @Scale))
+            """;
+        var config = new QueryConfig(new()
+        {
+            ["Slot"] = new("filterSlot"),
+            ["Scale"] = new("scalar", Default: J("2"))
+        });
+        var result = Success(query, new(bindSlot ? Account.Filters : [], Highlights: [DateFilter],
+            HighlightMode: "singleQuery", Config: config));
+        var expression = bindSlot
+            ? "CALCULATE([Net sales EUR], KEEPFILTERS(TREATAS({ \"Key Account\" }, 'Account'[Account Type]))) * 2"
+            : "CALCULATE([Net sales EUR] ) * 2";
+        Assert.Contains($"\"Sales\", IGNORE({expression})", result.Dax);
+        Assert.Contains($"\"__hl_Sales\", IGNORE(CALCULATE({expression}, KEEPFILTERS(__ix_hl1)))", result.Dax);
+    }
+
+    [Fact]
+    public void ProjectionBoundaryEditsPrecedePairedInsertion()
+    {
+        const string query = """EVALUATE ROW("Sales", @Scale * [Net sales EUR] + @Offset)""";
+        var config = new QueryConfig(new()
+        {
+            ["Scale"] = new("scalar", Default: J("3")),
+            ["Offset"] = new("scalar", Default: J("7"))
+        });
+        var result = Success(query, new(Highlights: Account.Filters, HighlightMode: "singleQuery", Config: config));
+        Assert.Contains("\"Sales\", 3 * [Net sales EUR] + 7, \"__hl_Sales\", CALCULATE(3 * [Net sales EUR] + 7, KEEPFILTERS(", result.Dax);
+    }
+
+    [Fact]
+    public void PairedMeasureReplaysNestedFilterClusterEdits()
+    {
+        const string query = """
+            EVALUATE ROW("N", COUNTROWS(SUMMARIZECOLUMNS('Account'[Key], ALL('Account'), @Slot)))
+            """;
+        var config = new QueryConfig(new() { ["Slot"] = new("filterSlot") });
+        var result = Success(query, Account with { Config = config, Highlights = [DateFilter], HighlightMode = "singleQuery" });
+        const string cluster = "KEEPFILTERS(ALL('Account')), KEEPFILTERS(TREATAS(";
+        Assert.Equal(2, result.Dax!.Split(cluster).Length - 1);
+    }
+
+    [Theory]
+    [InlineData("ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR])")]
+    [InlineData("SELECTCOLUMNS(Invoices, \"A\", [Net sales EUR])")]
+    [InlineData("SUMMARIZECOLUMNS('Account'[Key], \"A\", [Net sales EUR])")]
+    [InlineData("TOPN(5, ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR]), [A], DESC)")]
+    [InlineData("NATURALLEFTOUTERJOIN(ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR]), VALUES('Account'[Key]))")]
+    [InlineData("NATURALINNERJOIN(VALUES('Account'[Key]), ADDCOLUMNS(VALUES('Account'[Key]), \"A\", [Net sales EUR]))")]
+    public void AddColumnsMustNotDropInheritedMeasurePairs(string input)
+    {
+        var query = $"EVALUATE ADDCOLUMNS({input}, \"B\", [Invoiced EUR])";
+        Assert.False(QueryLinter.Check(query, null, Schema).Capabilities.SingleQueryHighlight);
+        Assert.Equal("dualQuery", Success(query, new(Highlights: Account.Filters)).AppliedStrategy.HighlightMode);
+        Assert.Null(DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "singleQuery"), Schema).Dax);
+    }
+
+    [Fact]
+    public void JoinPreservesLeftMeasuresButSelectColumnsCanDiscardThem()
+    {
+        const string left = """ADDCOLUMNS(VALUES('Account'[Key]), "A", [Net sales EUR])""";
+        const string right = """ADDCOLUMNS(VALUES('Account'[Key]), "B", [Invoiced EUR])""";
+        var query = $"EVALUATE NATURALLEFTOUTERJOIN({left}, {right})";
+        Assert.Equal("dualQuery", Success(query, new(Highlights: Account.Filters)).AppliedStrategy.HighlightMode);
+        var selected = $"EVALUATE SELECTCOLUMNS({left}, \"B\", [Invoiced EUR])";
+        Assert.Equal("singleQuery", Success(selected, new(Highlights: Account.Filters)).AppliedStrategy.HighlightMode);
+        foreach (var file in new[] { "03-round-1.dax", "04-round-2.dax" })
+        {
+            var analysis = QueryLinter.Check(FileText(file), null, Schema);
+            Assert.Equal("Canonical", analysis.Tier);
+            Assert.True(analysis.Capabilities.SingleQueryHighlight);
+        }
+    }
+
+    [Fact]
+    public void MixedRankFiltersTheMeasureEvenWhenAnAliasIsPresent()
+    {
+        const string query = """
+            EVALUATE TOPN(5, SELECTCOLUMNS(Invoices, "X", 1), [X], ASC, [X] + [Invoiced EUR], DESC)
+            ORDER BY [X] ASC, [X] + [Invoiced EUR] DESC
+            """;
+        foreach (var request in new[] { Account, Account with { OrderBy = [new("X", Direction: "desc")] } })
+        {
+            var result = Success(query, request);
+            Assert.Contains("CALCULATE([X] + [Invoiced EUR], KEEPFILTERS(", result.Dax);
+            Assert.DoesNotContain("CALCULATE([X],", result.Dax);
+        }
+    }
+
+    [Theory]
+    [InlineData("EVALUATE (VAR v = [Net sales EUR] RETURN ROW(\"X\", v, \"Y\", [Invoiced EUR]))")]
+    [InlineData("EVALUATE VAR a = 1 RETURN (VAR v = [Net sales EUR] RETURN ROW(\"X\", v, \"Y\", [Invoiced EUR]))")]
+    public void ParenthesesDoNotHideQueryVariables(string query)
+    {
+        var analysis = QueryLinter.Check(query, null, Schema);
+        Assert.Contains(analysis.Variables, v => v.Name == "v" && v.Classification == "evaluation");
+        Assert.False(analysis.Capabilities.SingleQueryHighlight);
+        Assert.Contains("VAR v = CALCULATE([Net sales EUR], KEEPFILTERS(", Success(query, Account).Dax);
+    }
+
+    [Theory]
+    [InlineData("SUMMARIZE(Invoices, @A, \"N\", [Net sales EUR])")]
+    [InlineData("GROUPBY(Invoices, @A, \"N\", COUNTX(CURRENTGROUP(), 1))")]
+    [InlineData("SUMMARIZE(Invoices, 'Invoices'[Customer Key], \"N\", 1, @A, 2)")]
+    [InlineData("VAR v = @A VAR w = v RETURN ROW(\"N\", COUNTROWS(w))")]
+    [InlineData("VAR v = @A VAR w = (v) VAR x = w RETURN ROW(\"N\", RELATED(x))")]
+    [InlineData("ROW(\"N\", SELECTEDVALUE(@A))")]
+    [InlineData("ROW(\"N\", HASONEVALUE(@A))")]
+    [InlineData("ROW(\"N\", HASONEFILTER(@A))")]
+    [InlineData("ROW(\"N\", ISFILTERED(@A))")]
+    [InlineData("ROW(\"N\", ISCROSSFILTERED(@A))")]
+    [InlineData("ROW(\"N\", COUNTROWS(FILTERS(@A)))")]
+    [InlineData("ROW(\"N\", COUNTROWS(RELATEDTABLE(@A)))")]
+    public void InvalidScalarConsumersAreRejectedTransitively(string expression)
+    {
+        var config = new QueryConfig(new() { ["A"] = new("scalar", Default: J("42")) });
+        var result = DaxRewriter.Rewrite("EVALUATE " + expression, new(Config: config), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2021_BINDING");
+    }
+
+    [Fact]
+    public void InitializerIgnoreHintKeepsProjectionPairable()
+    {
+        const string query = """
+            EVALUATE VAR t =
+                -- @dax-interact: ignore-filters
+                CALCULATETABLE(Invoices)
+            RETURN ROW("N", COUNTROWS(t))
+            """;
+        var result = Success(query, Account with { Highlights = [DateFilter], HighlightMode = "singleQuery" });
+        Assert.Contains("CALCULATETABLE(Invoices)", result.Dax);
+        Assert.Contains("\"__hl_N\", CALCULATE(COUNTROWS(t), KEEPFILTERS(", result.Dax);
+    }
+
     [Theory]
     [InlineData("TREATAS({\"Key Account\"}, 'Account'[Account Type])")]
     [InlineData("FILTER(ALL('Account'), 'Account'[Key] > 0)")]

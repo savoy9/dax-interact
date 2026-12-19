@@ -164,18 +164,32 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
     private void Insert(int position, string text) => edits.Add((position, position, text));
     private void Replace(SyntaxNode n, string text) => edits.Add((n.Span.Start, n.Span.End, text));
 
-    internal DaxSyntaxTree Render()
+    internal DaxSyntaxTree Render() => plan.Tree.WithChanges(Changes(plan.Tree.Root.FullSpan));
+
+    private IEnumerable<TextChange> Changes(TextSpan span)
     {
-        List<TextChange> changes = [];
-        int pos = 0;
-        foreach (var group in edits.GroupBy(e => e.Start).OrderBy(g => g.Key))
+        int pos = span.Start;
+        foreach (var group in edits.Where(e => span.Start <= e.Start && e.End <= span.End)
+            .GroupBy(e => e.Start).OrderBy(g => g.Key))
         {
             if (group.Key < pos || group.Count(e => e.End > e.Start) > 1)
                 throw new Refusal("Conflicting rewrite sites.", "DAXR2004_AMBIGUOUS_FILTER_TARGET");
             pos = group.Max(e => e.End);
-            changes.Add(new(new(group.Key, pos - group.Key), string.Concat(group.OrderBy(e => e.End).Select(e => e.Text))));
+            yield return new(new(group.Key, pos - group.Key), string.Concat(group.OrderBy(e => e.End).Select(e => e.Text)));
         }
-        return plan.Tree.WithChanges(changes);
+    }
+
+    private string RenderExpression(ExpressionSyntax expression)
+    {
+        var span = expression.Span;
+        var text = new StringBuilder();
+        int pos = span.Start;
+        foreach (var change in Changes(span))
+        {
+            text.Append(plan.Dax, pos, change.Span.Start - pos).Append(change.NewText);
+            pos = change.Span.End;
+        }
+        return text.Append(plan.Dax, pos, span.End - pos).ToString();
     }
 
     private string Hoist(Filter f, bool highlight)
@@ -270,7 +284,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
         foreach (var p in plan.Highlights)
         {
             bool ignore = plan.HighlightSite!.Function() == "SUMMARIZECOLUMNS";
-            var expr = p.Expression.WithoutIgnore();
+            var expr = RenderExpression(p.Expression.WithoutIgnore());
             string calculation = $"CALCULATE({expr}, {args})";
             pairs.Append(", ").Append(QuoteStringLiteral("__hl_" + p.Alias)).Append(", ")
                 .Append(ignore ? $"IGNORE({calculation})" : calculation);

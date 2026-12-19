@@ -200,8 +200,9 @@ internal sealed class Plan
     private static bool InQueryChain(VariableDeclarationSyntax v)
     {
         SyntaxNode? scope = v.Parent;
-        while (scope is VariableExpressionSyntax && scope.Parent is ReturnClauseSyntax ret) scope = ret.Parent;
-        return scope is VariableExpressionSyntax { Parent: EvaluateStatementSyntax };
+        while (scope is VariableExpressionSyntax or ReturnClauseSyntax or ParenthesizedExpressionSyntax)
+            scope = scope.Parent;
+        return scope is EvaluateStatementSyntax;
     }
 
     internal static bool Visible(IdentifierNameSyntax id, SyntaxNode declaration)
@@ -255,7 +256,7 @@ internal sealed class Plan
         e is IdentifierNameSyntax id && Model.Schema?.Tables.Any(t => Names.Equal(t.Name, id.ValueText)) == true ||
         e is Call fn && fn.Function() is "CALCULATETABLE" or "ADDCOLUMNS" or "SELECTCOLUMNS"
             or "SUMMARIZECOLUMNS" or "SUMMARIZE" or "ROW" or "TOPN" or "FILTER" or "TREATAS"
-            or "ADDMISSINGITEMS" or "NATURALLEFTOUTERJOIN" or "UNION" or "VALUES" or "DISTINCT"
+            or "ADDMISSINGITEMS" or "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" or "UNION" or "VALUES" or "DISTINCT"
             or "GENERATESERIES" or "CALENDAR" or "CALENDARAUTO" or "DATATABLE";
     }
 
@@ -293,10 +294,11 @@ internal sealed class Plan
         }
     }
 
-    internal bool Evaluates(ExpressionSyntax e) => e.DescendantNodes().Prepend(e).Any(n => n switch
+    internal bool Evaluates(ExpressionSyntax e, Call? rankTable = null) => e.DescendantNodes().Prepend(e).Any(n => n switch
     {
-        BracketedNameSyntax b when b.Parent is not QualifiedNameSyntax => localMeasures.Contains(b.ValueText) || Model.IsMeasure(b.ValueText)
-            || Model.Schema is null && !locals.Contains(b.ValueText),
+        BracketedNameSyntax b when b.Parent is not QualifiedNameSyntax =>
+            (IsMeasure(b.ValueText) || Model.Schema is null && !locals.Contains(b.ValueText)) &&
+            (rankTable is null || !RankAlias(b.ValueText, rankTable)),
         QualifiedNameSyntax q => localMeasures.Contains(q.ObjectName) || Model.IsMeasure(q.ObjectName, q.QualifierName),
         Call c => c.Function() == "CALCULATE" || Aggregate(c.Function()),
         _ => false
@@ -367,9 +369,10 @@ internal sealed class Plan
                         Sites.Add(new(rank, "ranking", true, [], hint == "target"));
                 }
                 return;
-            case "NATURALLEFTOUTERJOIN" when args.Length == 2:
+            case "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" when args.Length == 2:
                 Visit(args[0], false, trackTop: trackTop);
                 Visit(args[1], output, trackTop: trackTop);
+                if (output && ComputedColumns(args[0]).Count > 0) HighlightSite = null;
                 return;
             case "ADDMISSINGITEMS":
                 var source = args.FirstOrDefault(a => a is IdentifierNameSyntax or Call);
@@ -422,9 +425,9 @@ internal sealed class Plan
     private void RegisterOutput(Call c, bool output)
     {
         if (output) Output = c;
-        bool complete = true;
         var computed = output && c.Function() is "SELECTCOLUMNS" or "ADDCOLUMNS"
             ? ComputedColumns(c.Args()[0]) : null;
+        bool complete = c.Function() != "ADDCOLUMNS" || computed is not { Count: > 0 };
         foreach (var p in c.Projections())
         {
             var expr = p.Expression.WithoutIgnore();
@@ -435,6 +438,7 @@ internal sealed class Plan
                 if (IsTable(value))
                 {
                     var hint = Hint(dependency.Declaration);
+                    if (hint.Length == 0) hint = Hint(dependency.Expression);
                     if (hint == "ignore") continue;
                     if (hint != "target" && value is Call filter && PureFilter(filter) &&
                         OnlyFilterUses(dependency)) continue;
@@ -496,17 +500,26 @@ internal sealed class Plan
                     yield return call;
                     input = args[0];
                     break;
+                case "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" when args.Length == 2:
                 case "SUMMARIZECOLUMNS" or "SUMMARIZE" or "ROW": yield return call; yield break;
                 default: yield break;
             }
         }
     }
 
-    private HashSet<string> ComputedColumns(ExpressionSyntax input)
+    private HashSet<string> ComputedColumns(ExpressionSyntax input, Dictionary<int, HashSet<string>>? cache = null)
     {
+        cache ??= [];
+        if (cache.TryGetValue(input.Span.Start, out var cached)) return cached;
         HashSet<string> names = new(Names.Comparer);
+        cache.Add(input.Span.Start, names);
         foreach (var call in ProjectionLineage(input).Reverse())
         {
+            if (call.Function() is "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN")
+            {
+                foreach (var side in call.Args()) names.UnionWith(ComputedColumns(side, cache));
+                continue;
+            }
             var computed = call.Projections().Where(p => DependsOnEvaluation(p.Expression) || References(p.Expression, names))
                 .Select(p => p.Alias).ToArray();
             if (call.Function() == "SELECTCOLUMNS") names.Clear();
@@ -525,9 +538,7 @@ internal sealed class Plan
         return false;
     }
 
-    internal bool RankEvaluates(ExpressionSyntax rank, Call top) => Evaluates(rank) &&
-        !rank.DescendantNodes().Prepend(rank).OfType<BracketedNameSyntax>()
-            .Any(b => b.Parent is not QualifiedNameSyntax && RankAlias(b.ValueText, top));
+    internal bool RankEvaluates(ExpressionSyntax rank, Call top) => Evaluates(rank, top);
 
     internal bool IsMeasure(string name) => localMeasures.Contains(name) || Model.IsMeasure(name);
 
