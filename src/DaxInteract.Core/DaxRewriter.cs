@@ -220,7 +220,8 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             if (p.Mode == "replace" || p.Parameter is not null)
                 throw new Refusal("Replacement or named predicate requires a matching parameter with a default.");
             bool forced = plan.Sites.Any(s => s.Forced);
-            var targets = plan.Sites.Where(s => forced ? s.Forced : s.Evaluates ||
+            IEnumerable<Site> sites = request.OrderBy?.Length > 0 ? plan.DynamicSortSites : plan.Sites;
+            var targets = sites.Where(s => forced ? s.Forced : s.Evaluates ||
                 plan.Model.Schema is null && (s.Node == plan.Output && s.Kind == "SUMMARIZECOLUMNS" ||
                     s.Kind == "CALCULATETABLE" && s.Node.Ancestors().All(n => n is not (VariableDeclarationSyntax or QueryVariableDefinitionSyntax))) ||
                 p.Fields.Any(f => s.Tables.Any(t => plan.Model.Reaches(f.Table, t)))).ToArray();
@@ -236,7 +237,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             bool applied = false;
             foreach (var target in targets)
             {
-                if (target.Kind == "ranking" && request.OrderBy?.Length > 0 && plan.OutputRanks.Contains(target.Node.Span.Start)) continue;
+                if (target.Kind == "ranking" && request.OrderBy?.Length > 0 && plan.OutputRanks.ContainsKey(target.Node.Span.Start)) continue;
                 if (target.Kind == "scalar" && request.OrderBy?.Length > 0 && plan.RankOnlyScalars.Contains(target.Node.Span.Start))
                 {
                     if (!deferredScalars.TryGetValue(target.Node.Span.Start, out var pending))

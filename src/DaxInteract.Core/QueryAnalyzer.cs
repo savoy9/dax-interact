@@ -57,7 +57,8 @@ internal sealed class Plan
     internal Call? HighlightSite { get; private set; }
     private readonly List<Diagnostic> diagnostics = [];
     private readonly HashSet<(int, bool, bool)> visited = [];
-    internal readonly HashSet<int> OutputRanks = [];
+    internal readonly Dictionary<int, TextSpan> OutputRanks = [];
+    internal readonly Site[] DynamicSortSites;
     internal readonly HashSet<int> RankOnlyScalars = [];
     internal readonly HashSet<int> GrainScalars = [];
     internal bool TopAfterOutput { get; private set; }
@@ -160,7 +161,7 @@ internal sealed class Plan
             if (Evaluate?.OrderBy is { } order)
                 foreach (var item in order.Items)
                 {
-                    OutputRanks.Add(item.Expression.Span.Start);
+                    OutputRanks[item.Expression.Span.Start] = item.Expression.Span;
                     if (OrderEvaluates(item.Expression))
                         Sites.Add(new(item.Expression, "ranking", true, [], false));
                 }
@@ -180,6 +181,7 @@ internal sealed class Plan
                 diagnostics.Add(Report("DAXR3020_SORT_MISMATCH", "TOPN and ORDER BY differ.",
                     "Align keys and directions or supply orderBy.", Tops[0].Span, "warning"));
         }
+        DynamicSortSites = Sites.Select(WithoutOutputRanks).ToArray();
         var variables = Variables.Select(pair =>
         {
             var e = pair.Value.Expression;
@@ -237,7 +239,7 @@ internal sealed class Plan
         {
             if (!uses.Contains(name) || IsTable(variable.Expression)) continue;
             if (uses[name].All(id => id.Ancestors().Prepend(id).OfType<ExpressionSyntax>()
-                .Any(e => OutputRanks.Contains(e.Span.Start) || RankOnlyScalars.Contains(e.Span.Start))))
+                .Any(e => OutputRanks.ContainsKey(e.Span.Start) || RankOnlyScalars.Contains(e.Span.Start))))
                 RankOnlyScalars.Add(variable.Expression.Span.Start);
         }
     }
@@ -390,8 +392,26 @@ internal sealed class Plan
         use.Parent is ArgumentSyntax { Parent.Parent: Call parent } && parent.Function() == "CALCULATETABLE" &&
         parent.Args().FirstOrDefault()?.Span == use.Span;
 
-    internal bool Evaluates(ExpressionSyntax e, Func<string, bool>? isAlias = null) => e.DescendantNodes().Prepend(e).Any(n => n switch
+    private Site WithoutOutputRanks(Site site)
     {
+        if (site.Kind == "ranking" || !OutputRanks.Values.Any(rank =>
+            site.Node.Span.Start <= rank.Start && rank.End <= site.Node.Span.End)) return site;
+        var input = site.Kind == "CALCULATETABLE" ? ((Call)site.Node).Args()[0] : site.Node;
+        // Qualified rank references also contribute table reachability, not just measure evaluation.
+        return site with
+        {
+            Evaluates = site.Evaluates && Evaluates(input, excludeRanks: true),
+            Tables = site.Tables.Intersect(Tables(input, excludeRanks: true), Names.Comparer).ToArray()
+        };
+    }
+
+    private bool InsideOutputRank(SyntaxNode node) =>
+        OutputRanks.Values.Any(rank => rank.Start <= node.Span.Start && node.Span.End <= rank.End);
+
+    internal bool Evaluates(ExpressionSyntax e, Func<string, bool>? isAlias = null, bool excludeRanks = false) =>
+        e.DescendantNodes().Prepend(e).Any(n => n switch
+    {
+        _ when excludeRanks && InsideOutputRank(n) => false,
         BracketedNameSyntax b when b.Parent is not QualifiedNameSyntax =>
             (IsMeasure(b.ValueText) || Model.Schema is null && !locals.Contains(b.ValueText)) &&
             isAlias?.Invoke(b.ValueText) != true,
@@ -400,9 +420,12 @@ internal sealed class Plan
         _ => false
     });
 
-    internal string[] Tables(ExpressionSyntax e) => e.DescendantNodes().Prepend(e)
+    internal string[] Tables(ExpressionSyntax e) => Tables(e, excludeRanks: false);
+
+    private string[] Tables(ExpressionSyntax e, bool excludeRanks) => e.DescendantNodes().Prepend(e)
         .Select(n => n switch
         {
+            _ when excludeRanks && InsideOutputRank(n) => null,
             QualifiedNameSyntax q => q.QualifierName,
             QuotedNameSyntax t => t.ValueText,
             IdentifierNameSyntax id when id.Parent is not (Call or QualifiedNameSyntax or PrefixUnaryExpressionSyntax { OperatorToken.Text: "@" })
@@ -452,6 +475,7 @@ internal sealed class Plan
         switch (kind)
         {
             case "TOPN" when args.Length >= 2:
+                VisitTableDependencies(args[0]);
                 if (trackTop)
                 {
                     if (!Tops.Any(t => t.Span == c.Span)) Tops.Add(c);
@@ -460,7 +484,7 @@ internal sealed class Plan
                 Visit(args[1], output, hint, trackTop);
                 foreach (var rank in args.Skip(2).Where((_, i) => i % 2 == 0))
                 {
-                    if (trackTop) OutputRanks.Add(rank.Span.Start);
+                    if (trackTop) OutputRanks[rank.Span.Start] = rank.Span;
                     if (RankEvaluates(rank, c))
                         Sites.Add(new(rank, "ranking", true, [], hint == "target"));
                 }
@@ -468,17 +492,19 @@ internal sealed class Plan
             case "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" when args.Length == 2:
                 Visit(args[0], false, trackTop: trackTop);
                 Visit(args[1], output, trackTop: trackTop);
-                if (output && (ComputedColumns(args[0]).Count > 0 ||
+                if (output && (!HasKnownLineage(args[0], []) || ComputedColumns(args[0]).Count > 0 ||
                     Highlights.Any(p => HasAlias(args[0], "__hl_" + p.Alias, [])))) HighlightSite = null;
                 return;
             case "ADDMISSINGITEMS":
                 var source = args.FirstOrDefault(IsMissingItemsSource);
                 if (source is null) Ambiguous(c);
                 else Visit(source, output, trackTop: trackTop);
+                foreach (var arg in args.Where(a => a != source)) VisitTableDependencies(arg);
                 Sites.Add(new(c, kind, false, args.Where(a => a != source).SelectMany(Tables)
                     .Distinct(Names.Comparer).ToArray(), hint == "target"));
                 return;
             case "CALCULATETABLE":
+                foreach (var filter in args.Skip(1)) VisitTableDependencies(filter);
                 Sites.Add(new(c, kind, Evaluates(args[0]), Tables(args[0]), hint == "target"));
                 if (Unwrap(args[0]) is Call || Unwrap(args[0]) is IdentifierNameSyntax variableRef && Variables.ContainsKey(variableRef.ValueText))
                 {
@@ -500,6 +526,8 @@ internal sealed class Plan
                 if (hint != "target") VisitInput(args[0], trackTop && kind != "SUMMARIZE");
                 break;
             case "SUMMARIZECOLUMNS":
+                foreach (var arg in args.TakeWhile(a => !a.IsLabel())) VisitTableDependencies(arg);
+                break;
             case "ROW":
             case "VALUES":
             case "CALENDAR":
@@ -522,6 +550,12 @@ internal sealed class Plan
     private void VisitInput(ExpressionSyntax input, bool trackTop)
     {
         var value = Unwrap(input);
+        if (value is Call treatas && treatas.Function() == "TREATAS")
+        {
+            if (Hint(input) == "target" || Hint(treatas) == "target") Visit(input, false, "target", trackTop);
+            else Ambiguous(treatas);
+            return;
+        }
         if (value is Call filter && filter.Function() == "FILTER" && filter.Args() is [var table, .. var predicates])
         {
             VisitInput(table, trackTop);
@@ -548,8 +582,10 @@ internal sealed class Plan
             if (!IsTable(dep.Expression)) continue;
             var hint = Hint(dep.Declaration);
             if (hint.Length == 0) hint = Hint(dep.Expression);
+            // A filter-only wrapper may depend on window VARs; Dependencies visits those separately.
             if (hint == "ignore" || hint != "target" && Unwrap(dep.Expression) is Call filter &&
-                PureFilter(filter) && OnlyFilterUses(dep)) continue;
+                (PureFilter(filter) || filter.Function() is "TREATAS" or "FILTER" && !Evaluates(filter)) &&
+                OnlyFilterUses(dep)) continue;
             Visit(dep.Expression, false, hint, trackTop: false);
         }
     }
@@ -560,7 +596,7 @@ internal sealed class Plan
         var computed = output && c.Function() is "SELECTCOLUMNS" or "ADDCOLUMNS" or "SUMMARIZE"
             ? ComputedColumns(c.Args()[0]) : null;
         bool complete = c.Function() != "ADDCOLUMNS" || computed is not { Count: > 0 };
-        if (output && c.Function() is "ADDCOLUMNS" or "SELECTCOLUMNS" && !HasKnownLineage(c.Args()[0], []))
+        if (computed is not null && !HasKnownLineage(c.Args()[0], []))
             complete = false;
         if (c.Function() == "SUMMARIZE" && computed is not null && computed.Overlaps(GroupKeys(c))) complete = false;
         foreach (var p in c.Projections())

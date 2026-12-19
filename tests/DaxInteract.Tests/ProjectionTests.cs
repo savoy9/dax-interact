@@ -5,6 +5,60 @@ namespace DaxInteract.Tests;
 public partial class EngineTests
 {
     [Theory]
+    [InlineData("SUMMARIZE(FILTER(CALCULATETABLE(Invoices, winners), 'Invoices'[Net Invoice Value] > 0), 'Invoices'[Customer Key])")]
+    [InlineData("SUMMARIZECOLUMNS('Account'[Key], winners, \"Sales\", [Net sales EUR])")]
+    [InlineData("ADDMISSINGITEMS('Account'[Key], SUMMARIZECOLUMNS('Account'[Key]), 'Account'[Key], winners)")]
+    [InlineData("TOPN(COUNTROWS(winners), VALUES('Account'[Key]), 'Account'[Key], ASC)")]
+    public void AuxiliaryTableArgumentsFilterPrecomputedWinners(string output)
+    {
+        var query = $"EVALUATE VAR winners = TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC) RETURN {output}";
+        var dax = Success(query, Account).Dax;
+        Assert.Contains("VAR winners = TOPN(5, CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_f1)), CALCULATE([Net sales EUR], KEEPFILTERS(__ix_f1)), DESC)", dax);
+    }
+
+    [Fact]
+    public void ReplacedRankCannotMakeAnUnrelatedDateTableFilterable()
+    {
+        const string query = """
+            EVALUATE DISTINCT(FILTER(TOPN(5, VALUES('Trend Date'[Month Start]), [Net sales EUR], DESC), NOT ISBLANK('Trend Date'[Month Start])))
+            ORDER BY [Net sales EUR] DESC
+            """;
+        var request = Account with { OrderBy = [new(Column: new("Trend Date", "Month Start"))] };
+        var result = DaxRewriter.Rewrite(query, request, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+        var qualified = DaxRewriter.Rewrite(query.Replace("[Net sales EUR]", "'Invoices'[Net sales EUR]"), request, Schema);
+        Assert.Contains(qualified.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+        Assert.Contains("CALCULATE([Net sales EUR], KEEPFILTERS(", Success(query, Account).Dax);
+        var live = Success(query.Replace("NOT ISBLANK('Trend Date'[Month Start])", "[Invoiced EUR] > 0"), request);
+        Assert.Contains("CALCULATETABLE(DISTINCT(FILTER(", live.Dax);
+        Assert.Contains("[Invoiced EUR] > 0)), KEEPFILTERS(", live.Dax);
+        Assert.DoesNotContain("[Net sales EUR]", live.Dax);
+    }
+
+    [Theory]
+    [InlineData("DISTINCT(FILTER(TREATAS({1, 2}, 'Account'[Key]), 'Account'[Key] > 0))")]
+    [InlineData("ADDCOLUMNS(TREATAS({1, 2}, 'Account'[Key]), \"A\", [Net sales EUR])")]
+    public void InlineTreatAsRowSourceRequiresAnExplicitTarget(string output)
+    {
+        var result = DaxRewriter.Rewrite("EVALUATE " + output, Account, Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Theory]
+    [InlineData("SUMMARIZE(UNION(ROW(\"A\", [Net sales EUR]), ROW(\"A\", [Invoiced EUR])), [A], \"B\", [Net quantity])")]
+    [InlineData("NATURALLEFTOUTERJOIN(DISTINCT(UNION(ROW(\"A\", [Net sales EUR]), ROW(\"A\", [Invoiced EUR]))), ROW(\"A\", 1, \"B\", [Net quantity]))")]
+    public void UnknownGroupingOrJoinInputCannotBePartiallyHighlighted(string output)
+    {
+        var query = "EVALUATE " + output;
+        var result = Success(query, new(Highlights: Account.Filters));
+        Assert.Equal("dualQuery", result.AppliedStrategy.HighlightMode);
+        Assert.Contains("KEEPFILTERS(__ix_hl1)", result.HighlightDax);
+        Assert.DoesNotContain("__hl_B", result.Dax);
+    }
+
+    [Theory]
     [InlineData("SUMMARIZE(FILTER(Invoices, 'Invoices'[Net Invoice Value] > 0), 'Invoices'[Customer Key], \"Revenue\", [Net sales EUR])")]
     [InlineData("DISTINCT(FILTER(VALUES('Account'[Key]), 'Account'[Key] > 0))")]
     [InlineData("ADDCOLUMNS(DISTINCT(ALL('Account'[Account Type])), \"S\", [Net sales EUR])")]
