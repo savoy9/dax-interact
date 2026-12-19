@@ -175,6 +175,80 @@ public partial class EngineTests
     }
 
     [Fact]
+    public void ContextReadingOuterScalarRequiresSeparateHighlightQuery()
+    {
+        const string query = """
+            EVALUATE VAR result = VAR oneType = HASONEVALUE('Account'[Account Type])
+                RETURN ROW("Sales", IF(oneType, [Net sales EUR], 0))
+            RETURN result
+            """;
+        Assert.False(QueryLinter.Check(query, null, Schema).Capabilities.SingleQueryHighlight);
+        var request = new InteractionRequest(Highlights: Account.Filters, HighlightMode: "singleQuery");
+        Assert.Equal("refused", DaxRewriter.Rewrite(query, request, Schema).Status);
+        var result = Success(query, request with { HighlightMode = "auto" });
+        Assert.Equal("dualQuery", result.AppliedStrategy.HighlightMode);
+        Assert.Contains("VAR oneType = CALCULATE(HASONEVALUE('Account'[Account Type]), KEEPFILTERS(__ix_hl1))", result.HighlightDax);
+    }
+
+    [Theory]
+    [InlineData("dualQuery")]
+    [InlineData("highlightOnly")]
+    public void EnclosingHighlightCannotReapplyFiltersToIgnoredInlineCount(string mode)
+    {
+        const string query = """
+            EVALUATE ADDCOLUMNS(TOPN(VAR n = 1 /* @dax-interact: ignore-filters */ VAR k = COUNTROWS(VALUES('Account'[Account Type])) RETURN n + k,
+                VALUES('Account'[Key]), 'Account'[Key], ASC), "Sales", [Net sales EUR])
+            """;
+        Assert.Contains("VAR k = COUNTROWS(VALUES('Account'[Account Type]))", Success(query, Account).Dax);
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: mode), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET" &&
+            d.FixHint == "Extract the TOPN count into a query-level VAR.");
+    }
+
+    [Theory]
+    [InlineData("VAR types = VALUES('Account'[Account Type]) VAR cutoff = COUNTROWS(types)", "[Net sales EUR] + COUNTROWS(types)")]
+    [InlineData("VAR types = VALUES('Account'[Account Type]) VAR cutoff = COUNTROWS(types)", "[Net sales EUR]")]
+    [InlineData("VAR cutoff = [Net sales EUR] * 0.1", "[Net sales EUR]")]
+    public void EnclosingCalculateTablePreservesInnerAddColumnsGrain(string variables, string sales)
+    {
+        var query = $"""
+            EVALUATE CALCULATETABLE({variables}
+                RETURN ADDCOLUMNS(FILTER(VALUES('Trend Date'[Month Start]), [Invoice line count] >= cutoff), "Sales", {sales}))
+            """;
+        var result = DaxRewriter.Rewrite(query, new(Highlights: Account.Filters, HighlightMode: "dualQuery"), Schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+        Assert.Contains("VAR cutoff = CALCULATE(", Success(query, Account).Dax);
+    }
+
+    [Fact]
+    public void MembershipAcceptsBoundScalarLists()
+    {
+        const string query = """
+            DEFINE VAR f = FILTER(ALL('Account'[Account Type]), 'Account'[Account Type] IN {@a, @b})
+            EVALUATE CALCULATETABLE(Invoices, f)
+            """;
+        var config = new QueryConfig(new()
+        {
+            ["a"] = new("scalar", Default: J("\"Key Account\"")),
+            ["b"] = new("scalar", Default: J("\"Other\""))
+        });
+        var dax = Success(query, Account with { Config = config }).Dax;
+        Assert.Contains("IN {\"Key Account\", \"Other\"}", dax);
+        Assert.Contains("KEEPFILTERS(", dax);
+    }
+
+    [Theory]
+    [InlineData("VAR sel = {\"Key Account\", \"Other\"}", "'Account'[Account Type]", "sel")]
+    [InlineData("", "'Invoices'[Billing Date]", "{DATE(2024, 1, 1)}")]
+    public void ContextFreeMembershipAcceptsVariablesAndDates(string declaration, string field, string list)
+    {
+        var query = $"DEFINE {declaration} VAR f = FILTER(ALL({field}), {field} IN {list}) EVALUATE CALCULATETABLE(Invoices, f)";
+        Assert.Contains("KEEPFILTERS(", Success(query, Account).Dax);
+    }
+
+    [Fact]
     public void LiteralMembershipRemainsPure()
     {
         const string query = """
@@ -209,6 +283,8 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), \"Other\" IN {SELECTEDVALUE('Account'[Account Type])}) EVALUATE CALCULATETABLE(Invoices, f)")]
+    [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), \"Other\" IN VALUES('Account'[Account Type])) EVALUATE CALCULATETABLE(Invoices, f)")]
     [InlineData("EVALUATE VAR result = VAR f = FILTER(ALL('Account'[Key]), CONTAINS('Account', 'Account'[Account Type], \"Other\")) RETURN ROW(\"Sales\", CALCULATE([Net sales EUR], f)) RETURN result")]
     [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), \"Other\" IN SELECTCOLUMNS('Account', \"T\", 'Account'[Account Type])) EVALUATE CALCULATETABLE(Invoices, f)")]
     [InlineData("DEFINE VAR f = FILTER(ALL('Account'[Key]), \"Other\" IN {'Account'[Account Type]}) EVALUATE CALCULATETABLE(Invoices, f)")]

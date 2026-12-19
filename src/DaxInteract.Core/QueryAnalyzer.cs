@@ -169,8 +169,7 @@ internal sealed class Plan
                 if (site.Kind == "SUMMARIZECOLUMNS")
                     foreach (var filter in ((Call)site.Node).Args().TakeWhile(a => !a.IsLabel()))
                         MarkGrain(filter, site.Node);
-                else if (site.Kind == "ADDCOLUMNS") MarkGrain(((Call)site.Node).Args()[0], site.Node);
-                else if (site.Kind is not ("ROW" or "scalar" or "ranking" or "ADDMISSINGITEMS")
+                else if (site.Kind is not ("ROW" or "scalar" or "ranking" or "ADDMISSINGITEMS" or "ADDCOLUMNS")
                     && !DependsOnEvaluation(site.Node)) MarkGrain(site.Node);
             }
             ClassifyGrainTables();
@@ -575,15 +574,21 @@ internal sealed class Plan
                 localCountVariables[local.Span.Start] = local;
                 pending.Push((local.Initializer, ignore));
             }
-            if (current.Ignore) continue;
+            var tables = Tables(expression);
+            bool evaluates = Evaluates(expression);
+            if (current.Ignore)
+            {
+                if (count.Span.Start <= expression.Span.Start && expression.Span.End <= count.Span.End &&
+                    (evaluates || tables.Length > 0))
+                    InlineTopCounts.Add((expression.Span, evaluates, tables));
+                continue;
+            }
             if (Unwrap(expression) is VariableExpressionSyntax scope && scope.DescendantNodes()
                 .OfType<VariableDeclarationSyntax>().Any(d => Hint(d) == "ignore" || Hint(d.Initializer) == "ignore"))
             {
                 pending.Push((scope.Return.Expression, false));
                 continue;
             }
-            var tables = Tables(expression);
-            bool evaluates = Evaluates(expression);
             if (evaluates || tables.Length > 0) InlineTopCounts.Add((expression.Span, evaluates, tables));
             if (expression != count && IsTable(expression))
             {
@@ -688,6 +693,8 @@ internal sealed class Plan
             case "SUMMARIZE":
             case "DISTINCT":
                 if (hint != "target") VisitInput(args[0], trackTop && kind != "SUMMARIZE");
+                // An enclosing CALCULATETABLE may later remove this injection site.
+                if (kind == "ADDCOLUMNS") MarkGrain(args[0], c);
                 break;
             case "SUMMARIZECOLUMNS":
                 foreach (var arg in args.TakeWhile(a => !a.IsLabel())) VisitTableDependencies(arg);
@@ -806,7 +813,7 @@ internal sealed class Plan
                 else
                 {
                     if (outerLocal) RegisterScalar(dependency, required: true);
-                    if (Evaluates(value)) complete = false;
+                    if (Evaluates(value) || ReadsFilterContext(value)) complete = false;
                 }
             }
             if (!output) continue;
@@ -845,13 +852,16 @@ internal sealed class Plan
 
     private bool ReadsFilterContext(ExpressionSyntax expression)
     {
-        static bool LiteralList(ExpressionSyntax right) => Unwrap(right) is TableConstructorExpressionSyntax list &&
-            list.DescendantNodes().OfType<ExpressionSyntax>().All(e => e is LiteralExpressionSyntax
-                or RowConstructorExpressionSyntax or ParenthesizedExpressionSyntax
-                or PrefixUnaryExpressionSyntax { OperatorToken.Text: "+" or "-" });
+        bool ContextFreeList(ExpressionSyntax right)
+        {
+            var resolved = ResolveInput(right);
+            return resolved is PrefixUnaryExpressionSyntax { OperatorToken.Text: "@" } ||
+                resolved is TableConstructorExpressionSyntax && Tables(resolved).Length == 0 &&
+                !DependsOnEvaluation(resolved) && !Reads(resolved) && !resolved.DescendantNodes().OfType<Call>().Any(IsTable);
+        }
 
-        static bool Reads(ExpressionSyntax root) => root.DescendantNodes().Prepend(root).Any(node =>
-            node is MembershipExpressionSyntax membership && !LiteralList(membership.Right) ||
+        bool Reads(ExpressionSyntax root) => root.DescendantNodes().Prepend(root).Any(node =>
+            node is MembershipExpressionSyntax membership && !ContextFreeList(membership.Right) ||
             node is Call c && (c.Function() is "SELECTEDVALUE" or "HASONEVALUE" or "HASONEFILTER" or "ISFILTERED"
                 or "ISCROSSFILTERED" or "ISINSCOPE" or "FILTERS" or "ALLSELECTED" or "ALLEXCEPT"
                 or "ISEMPTY" or "CONTAINS" or "CONTAINSROW" or "CALCULATETABLE" or "FIRSTDATE" or "LASTDATE"
