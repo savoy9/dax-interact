@@ -65,7 +65,7 @@ internal sealed class Plan
     internal readonly HashSet<TextSpan> GrainTableSpans = [];
     internal readonly HashSet<TextSpan> SharedTopCountTables = [];
     private readonly HashSet<TextSpan> countOnlyExpressions = [];
-    private readonly HashSet<int> topCountVariables = [];
+    private readonly Dictionary<int, bool> topCountVariables = [];
     private readonly Dictionary<int, VariableDeclarationSyntax> localCountVariables = [];
     internal bool TopAfterOutput { get; private set; }
     private readonly HashSet<string> locals = new(Names.Comparer);
@@ -152,23 +152,6 @@ internal sealed class Plan
                                 "Match scalar, TREATAS constructor or filter argument to the binding kind.", p.Span));
             }
             if (schema is not null) ValidateReferences(root, schema);
-            foreach (var variable in Variables.Values)
-            {
-                var expr = variable.Expression;
-                if (Hint(variable.Declaration) == "ignore" || Hint(expr) == "ignore" || IsTable(expr)) continue;
-                bool evaluates = Evaluates(expr);
-                var tables = Tables(expr);
-                if (!evaluates && tables.Length == 0) continue;
-                var value = Unwrap(expr);
-                if (value is TableConstructorExpressionSyntax or VariableExpressionSyntax ||
-                    value is Call unknown && !Aggregate(unknown.Function()) &&
-                    unknown.Function() is not ("CALCULATE" or "COALESCE" or "IF" or "EDATE" or "DATE" or "DIVIDE" or "ROUND"
-                        or "SELECTEDVALUE" or "HASONEVALUE" or "HASONEFILTER" or "ISFILTERED" or "ISCROSSFILTERED" or "ISINSCOPE" or "SWITCH"))
-                {
-                    if (evaluates) Ambiguous(expr);
-                }
-                else Sites.Add(new(expr, "scalar", evaluates, tables, false));
-            }
             if (Evaluate is not null) Visit(Evaluate.Expression, true);
             if (Evaluate?.OrderBy is { } order)
                 foreach (var item in order.Items)
@@ -178,6 +161,7 @@ internal sealed class Plan
                     if (OrderEvaluates(item.Expression))
                         Sites.Add(new(item.Expression, "ranking", true, [], false));
                 }
+            foreach (var variable in Variables.Values) RegisterScalar(variable);
             if (localCountVariables.Count > 0 || Variables.Count > 0 && (OutputRanks.Count > 0 || topCountVariables.Count > 0))
                 ClassifyTopVariables();
             foreach (var site in Sites)
@@ -243,6 +227,28 @@ internal sealed class Plan
         return declaration is QueryVariableDefinitionSyntax;
     }
 
+    private void RegisterScalar(Variable variable)
+    {
+        var expr = variable.Expression;
+        if (Hint(variable.Declaration) == "ignore" || Hint(expr) == "ignore" || IsTable(expr)) return;
+        bool evaluates = Evaluates(expr);
+        var tables = Tables(expr);
+        if (!evaluates && tables.Length == 0) return;
+        bool count = topCountVariables.TryGetValue(expr.Span.Start, out bool forced);
+        var value = Unwrap(expr);
+        if (count && value is VariableExpressionSyntax) value = ResolveInput(value);
+        if (value is TableConstructorExpressionSyntax or VariableExpressionSyntax ||
+            value is Call unknown && !Aggregate(unknown.Function()) &&
+            unknown.Function() is not ("CALCULATE" or "COALESCE" or "IF" or "EDATE" or "DATE" or "DIVIDE" or "ROUND"
+                or "SELECTEDVALUE" or "HASONEVALUE" or "HASONEFILTER" or "ISFILTERED" or "ISCROSSFILTERED" or "ISINSCOPE" or "SWITCH"))
+        {
+            if (evaluates || count) Ambiguous(expr);
+            return;
+        }
+        Sites.Add(new(expr, "scalar", evaluates, tables, forced));
+        if (count) GrainScalars.Add(expr.Span.Start);
+    }
+
     private void ClassifyCountVariable(ExpressionSyntax expression, IEnumerable<IdentifierNameSyntax> uses)
     {
         bool countOnly = uses.All(id => id.Ancestors().Prepend(id).OfType<ExpressionSyntax>()
@@ -256,10 +262,10 @@ internal sealed class Plan
     {
         Dictionary<int, TextSpan> rankOnly = [];
         var identifiers = Tree.Root.DescendantNodes().OfType<IdentifierNameSyntax>().ToLookup(id => id.ValueText, Names.Comparer);
-        // Visible uses follow declarations, so consumers are classified before their inputs.
-        foreach (var local in localCountVariables.Values.OrderByDescending(d => d.Span.Start))
+        // A consumer can contain its input declaration, so order by completion, not start.
+        foreach (var local in localCountVariables.Values.OrderByDescending(d => d.Span.End))
             ClassifyCountVariable(local.Initializer, identifiers[local.Identifier.ValueText].Where(id => Visible(id, local)));
-        foreach (var (name, variable) in Variables.OrderByDescending(pair => pair.Value.Declaration.Span.Start))
+        foreach (var (name, variable) in Variables.OrderByDescending(pair => pair.Value.Declaration.Span.End))
         {
             var uses = identifiers[name].Where(id => Visible(id, variable.Declaration)).ToArray();
             if (uses.Length == 0) continue;
@@ -267,7 +273,7 @@ internal sealed class Plan
             if (uses.All(id => id.Ancestors().Prepend(id).OfType<ExpressionSyntax>()
                 .Any(e => OutputRanks.ContainsKey(e.Span.Start) || rankOnly.ContainsKey(e.Span.Start))))
                 rankOnly.Add(span.Start, span);
-            if (topCountVariables.Contains(span.Start)) ClassifyCountVariable(variable.Expression, uses);
+            if (topCountVariables.ContainsKey(span.Start)) ClassifyCountVariable(variable.Expression, uses);
         }
         foreach (var site in Sites)
             foreach (var owner in rankOnly.Values)
@@ -481,6 +487,10 @@ internal sealed class Plan
         id.Ancestors().OfType<VariableExpressionSyntax>().SelectMany(scope => scope.Declarations)
             .FirstOrDefault(d => Names.Equal(d.Identifier.ValueText, id.ValueText) && Visible(id, d));
 
+    private bool IsVariable(IdentifierNameSyntax id) =>
+        LocalDeclaration(id) is { } local && !InQueryChain(local) ||
+        Variables.TryGetValue(id.ValueText, out var variable) && Visible(id, variable.Declaration);
+
     private void VisitTopCount(Call top, ExpressionSyntax count, bool forced)
     {
         bool ignoreCount = Hint(count) == "ignore";
@@ -493,7 +503,11 @@ internal sealed class Plan
             var expression = current.Expression;
             VisitTableDependencies(expression);
             MarkGrain(expression, top);
-            foreach (var dependency in Dependencies(expression)) topCountVariables.Add(dependency.Expression.Span.Start);
+            foreach (var dependency in Dependencies(expression))
+            {
+                int start = dependency.Expression.Span.Start;
+                topCountVariables[start] = forced || topCountVariables.GetValueOrDefault(start);
+            }
             foreach (var id in expression.DescendantNodes().Prepend(expression).OfType<IdentifierNameSyntax>())
             {
                 var local = LocalDeclaration(id);
@@ -588,13 +602,14 @@ internal sealed class Plan
                 foreach (var filter in args.Skip(1)) VisitTableDependencies(filter);
                 Sites.Add(new(c, kind, Evaluates(args[0]), Tables(args[0]), hint == "target"));
                 var inner = Unwrap(args[0]);
-                if (inner is Call or VariableExpressionSyntax || inner is IdentifierNameSyntax variableRef && Variables.ContainsKey(variableRef.ValueText))
+                if (inner is Call or VariableExpressionSyntax || inner is IdentifierNameSyntax variableRef && IsVariable(variableRef))
                 {
                     Visit(args[0], output, trackTop: trackTop);
                     // The enclosing CALCULATETABLE supplies the context for inline expressions,
                     // but a pre-evaluated VAR or SUMMARIZECOLUMNS needs its own site.
-                    while (inner is VariableExpressionSyntax scope) inner = Unwrap(scope.Return.Expression);
-                    Sites.RemoveAll(s => s.Node.Span == inner.Span && s.Kind is "ROW" or "ADDCOLUMNS" or "VALUES" or "DISTINCT" or "table");
+                    inner = ResolveInput(inner);
+                    if (inner.Span.Start >= args[0].Span.Start && inner.Span.End <= args[0].Span.End)
+                        Sites.RemoveAll(s => s.Node.Span == inner.Span && s.Kind is "ROW" or "ADDCOLUMNS" or "VALUES" or "DISTINCT" or "table");
                 }
                 else if (output) Output ??= c;
                 return;
@@ -603,6 +618,9 @@ internal sealed class Plan
                 Visit(args[0], false, trackTop: trackTop);
                 if (Evaluates(c)) Sites.Add(new(c, "table", true, Tables(c), hint == "target"));
                 return;
+            case "FILTER" when Unwrap(args[0]) is IdentifierNameSyntax input && IsVariable(input):
+                VisitInput(c, trackTop);
+                break;
             case "ADDCOLUMNS":
             case "SUMMARIZE":
             case "DISTINCT":
@@ -647,7 +665,7 @@ internal sealed class Plan
             return;
         }
         if (value is VariableExpressionSyntax ||
-            value is IdentifierNameSyntax id && Variables.ContainsKey(id.ValueText) ||
+            value is IdentifierNameSyntax id && IsVariable(id) ||
             value is Call call && call.Function() is "TOPN" or "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN"
                 or "ADDMISSINGITEMS" or "CALCULATETABLE" or "SELECTCOLUMNS" or "ADDCOLUMNS" or "SUMMARIZECOLUMNS"
                 or "ROW" or "VALUES" or "SUMMARIZE" or "DISTINCT" or "CALENDAR" or "CALENDARAUTO" or "DATATABLE" or "GENERATESERIES")
@@ -669,7 +687,7 @@ internal sealed class Plan
             // A filter-only wrapper may depend on window VARs; Dependencies visits those separately.
             if (hint == "ignore") continue;
             if (hint != "target" && Unwrap(dep.Expression) is Call filter &&
-                (filter.Function() is "TREATAS" or "FILTER" || IsFilterModifier(filter)) &&
+                (filter.Function() is "TREATAS" or "FILTER" || PureFilter(filter)) &&
                 !Evaluates(filter) && OnlyFilterUses(dep))
             {
                 var tops = filter.DescendantNodes().OfType<Call>().Where(c => c.Function() == "TOPN").ToArray();
