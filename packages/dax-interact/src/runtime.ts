@@ -97,6 +97,8 @@ function infoRows(table: InfoTable) {
 
 interface SchemaEntry {
   promise: Promise<string>;
+  controller: AbortController;
+  hasReplacement(): boolean;
   consumers: Set<() => void>;
   readers: number;
   release(): void;
@@ -118,6 +120,7 @@ export class SharedSchemaProvider {
     if (!entry) return;
     this.pending.delete(scope);
     this.snapshots.delete(scope);
+    entry.controller.abort(new Error("Schema hydration invalidated."));
     for (const discard of entry.consumers) discard();
     entry.consumers.clear();
   }
@@ -128,14 +131,15 @@ export class SharedSchemaProvider {
   }
 
   private trim() {
-    // An engine call still awaiting its bridge must get to use the snapshot it requested.
+    // Pinned entries outside the LRU window are trimmed on release, not at the expense of newer snapshots.
+    let excess = this.snapshots.size - this.maxEntries;
     for (const [scope, entry] of this.snapshots) {
-      if (this.snapshots.size <= this.maxEntries) break;
+      if (excess-- <= 0) break;
       if (!entry.readers) this.invalidate(scope);
     }
   }
 
-  [acquire](scope: string, load: () => Promise<string>): SchemaEntry {
+  [acquire](scope: string, load: (signal: AbortSignal) => Promise<string>): SchemaEntry {
     const cached = this.snapshots.get(scope);
     if (cached) {
       this.snapshots.delete(scope);
@@ -146,9 +150,10 @@ export class SharedSchemaProvider {
     if (pending) return pending;
 
     // Publish the entry before calling host code. Only this generation may settle it.
+    const controller = new AbortController();
     const promise = Promise.resolve().then(() => {
-      if (this.pending.get(scope) !== entry) throw new Error("Schema hydration invalidated.");
-      return load();
+      controller.signal.throwIfAborted();
+      return load(controller.signal);
     }).then(schema => {
       if (this.pending.get(scope) === entry) {
         this.pending.delete(scope);
@@ -161,7 +166,8 @@ export class SharedSchemaProvider {
       throw error;
     });
     const entry: SchemaEntry = {
-      promise, consumers: new Set(), readers: 0,
+      promise, controller, consumers: new Set(), readers: 0,
+      hasReplacement: () => this.pending.has(scope) || this.snapshots.has(scope),
       release: () => { if (--entry.readers === 0) this.trim(); },
     };
     this.pending.set(scope, entry);
@@ -234,7 +240,7 @@ export class DaxClient {
     if (this.hydration) return this.hydration;
     const shared = this.options.sharedSchema;
     if (shared) {
-      this.sharedEntry = shared.provider[acquire](shared.scope, () => this.hydrate());
+      this.sharedEntry = shared.provider[acquire](shared.scope, signal => this.hydrate(signal));
       this.sharedEntry.consumers.add(this.discardSchema);
     }
     if (this.schema) return Promise.resolve();
@@ -265,11 +271,14 @@ export class DaxClient {
     this.schema = schema;
   }
 
-  private async hydrate() {
+  private async hydrate(signal?: AbortSignal) {
     const { executeQuery, timeoutMs = 10000, caseSensitive = false, collation } = this.options;
     if (!executeQuery) throw new Error("Schema hydration requires executeQuery.");
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, reject) => {
+    let onAbort: () => void;
+    const interrupted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal?.reason);
+      signal?.addEventListener("abort", onAbort);
       timer = setTimeout(() => reject(new Error("INFO.VIEW timed out.")), timeoutMs);
     });
     try {
@@ -279,33 +288,42 @@ export class DaxClient {
         if (view === "TABLES" && !rows.length) throw new Error("INFO.VIEW returned no tables.");
         return JSON.stringify(rows);
       });
-      const [data] = await Promise.race([Promise.all([Promise.all(views), this.boot()]), timeout]);
+      const [data] = await Promise.race([Promise.all([Promise.all(views), this.boot()]), interrupted]);
       const schema = this.bridge!.BuildSchemaFromInfoViews(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null);
       decode<ModelSchema>(schema);
       return schema;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort!);
     }
   }
 
   private async ready<T>(timing: TimingMetrics, run: (bridge: Bridge) => T): Promise<T> {
-    this.checkOpen();
-    if (this.options.sharedSchema) void this.hydrateInBackground();
-    const entry = this.sharedEntry;
-    if (entry) entry.readers++;
-    try {
-      await this.waitForRuntime(timing);
+    for (;;) {
       this.checkOpen();
-      return run(this.bridge!);
-    } finally {
-      entry?.release();
+      if (this.options.sharedSchema) void this.hydrateInBackground();
+      const entry = this.sharedEntry;
+      if (entry) entry.readers++;
+      try {
+        await this.waitForRuntime(timing);
+        this.checkOpen();
+        if (entry?.controller.signal.aborted) {
+          // Join a replacement, but never restart a discarded scope on our own (e.g. after sign-out).
+          if (entry.hasReplacement()) continue;
+          notify(this.options.onSchemaError, entry.controller.signal.reason);
+          this.checkOpen();
+        }
+        return run(this.bridge!);
+      } finally {
+        entry?.release();
+      }
     }
   }
 
   private async waitForRuntime(timing: TimingMetrics) {
     const start = now();
     const boot = this.bridge ? undefined : this.boot().then(() => { timing.wasmBootMs = now() - start; });
-    const wait = this.hydration?.then(() => { timing.schemaWaitMs = now() - start; });
+    const wait = this.hydration?.then(() => { timing.schemaWaitMs += now() - start; });
     await Promise.all([boot, wait]);
   }
 

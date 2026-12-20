@@ -89,6 +89,74 @@ test("concurrent rewrites on distinct scopes can both use a cache with one slot"
   assert.equal([a, b].filter(c => c.exportSchemaJson()).length, 1);
 });
 
+test("explicit hydration retains the new snapshot while an older reader waits for boot", async t => {
+  const provider = new SharedSchemaProvider(1);
+  const first = connector("first"), second = connector("second");
+  await client(t, provider, "A", first).hydrateInBackground();
+  const a = client(t, provider, "A", first), b = client(t, provider, "B", second);
+  const gate = Promise.withResolvers();
+  const boot = a.boot.bind(a);
+  t.mock.method(a, "boot", () => gate.promise.then(boot));
+  const reading = a.rewrite(dax, request);
+  try {
+    await b.hydrateInBackground();
+    assert.ok(b.exportSchemaJson());
+    assert.equal(label(b), "second");
+  } finally {
+    gate.resolve();
+    assert.equal((await reading).status, "ok");
+  }
+  assert.equal(a.exportSchemaJson(), null);
+  await b.hydrateInBackground();
+  assert.equal(label(b), "second");
+  assert.equal(second.calls.length, 4);
+});
+
+test("a stalled rewrite joins a peer's replacement flight immediately after invalidation", async t => {
+  const provider = new SharedSchemaProvider();
+  const gate = Promise.withResolvers();
+  const stale = connector("stale", { wait: () => gate.promise }), fresh = connector("fresh", { type: "Date" });
+  const errors = [];
+  const chart = client(t, provider, scope, stale, { timeoutMs: 10000, onSchemaError: error => errors.push(error) });
+  const peer = client(t, provider, scope, fresh);
+  await chart.preload();
+  const rewriting = chart.rewrite(dax, request);
+  try {
+    await Promise.resolve();
+    assert.equal(stale.calls.length, 4);
+    provider.invalidate(scope);
+    await peer.hydrateInBackground();
+    const result = await Promise.race([rewriting, new Promise(resolve => setImmediate(resolve))]);
+    assert.ok(result, "rewrite still waiting for the stale flight");
+    assert.equal(result.status, "ok");
+    assert.match(result.dax, /dt"2025-01-01T00:00:00"/);
+    assert.equal(label(chart), "fresh");
+    assert.equal(fresh.calls.length, 4);
+    assert.equal(stale.calls.length, 4);
+    assert.deepEqual(errors, []);
+  } finally {
+    gate.resolve();
+    await rewriting;
+  }
+});
+
+test("clearing a stalled rewrite reports invalidation without restarting the scope", async t => {
+  const provider = new SharedSchemaProvider();
+  const source = connector("stale", { wait: () => new Promise(() => {}) });
+  const errors = [];
+  const chart = client(t, provider, scope, source, { onSchemaError: error => errors.push(error) });
+  await chart.preload();
+  const rewriting = chart.rewrite(dax, request);
+  await Promise.resolve();
+  provider.clear();
+  const result = await Promise.race([rewriting, new Promise(resolve => setImmediate(resolve))]);
+  assert.equal(result?.status, "degraded");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /invalidated/);
+  assert.equal(source.calls.length, 4);
+  assert.equal(chart.exportSchemaJson(), null);
+});
+
 test("invalidate and clear discard pending generations without disturbing their replacements", async t => {
   for (const reset of [p => p.invalidate(scope), p => p.clear()]) {
     const provider = new SharedSchemaProvider();
