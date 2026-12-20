@@ -5,6 +5,7 @@
   "files": ["dist"],
   "exports": {
     ".": "./dist/index.js",
+    "./worker": "./dist/worker.js",
     "./build": "./dist/build.js",
     "./_framework/*": "./dist/_framework/*"
   },

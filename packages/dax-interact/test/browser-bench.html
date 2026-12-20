@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>DAX multi-visual Time-to-Query</title>
+<h1>DAX multi-visual Time-to-Query (ms)</h1>
+<p>Keep this tab visible. No model queries are executed.</p>
+<pre id="output">Loading fixtures...</pre>
+<script type="module">
+import { DaxClient } from "../dist/runtime.js";
+import { DaxWorkerClient } from "../dist/worker.js";
+
+const output = document.querySelector("#output");
+const now = () => performance.now();
+const frame = () => new Promise(resolve => requestAnimationFrame(() => resolve(now())));
+const ms = n => Number(n.toFixed(2));
+function percentile(samples, p) {
+  const sorted = [...samples].sort((a, b) => a - b);
+  return ms(sorted[Math.ceil(p * samples.length) - 1]);
+}
+async function fixture(name) {
+  const response = await fetch(`../../../tests/DaxInteract.Tests/Fixtures/${name}`);
+  if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
+  return response.text();
+}
+
+async function measure(client, handles, baseline) {
+  const calls = [], last = [], delays = [];
+  let previous = await frame();
+  function tick() {
+    const current = now();
+    delays.push(Math.max(0, current - previous - baseline));
+    previous = current;
+    animation = requestAnimationFrame(tick);
+  }
+  let animation = requestAnimationFrame(tick);
+  try {
+    for (let i = 0; i < 60; i++) {
+      await frame();
+      if (i === 10) delays.length = 0;
+      const request = { filters: [{ kind: "set", column: { table: "Account", column: "Account Type" },
+        values: [i % 2 ? "Key Account" : "Retail"] }] };
+      const start = now();
+      await Promise.all(handles.map(async handle => {
+        const before = now();
+        const result = await client.rewrite(handle, request);
+        if (result.status !== "ok") throw new Error(JSON.stringify(result.diagnostics));
+        if (i >= 10) calls.push(now() - before);
+      }));
+      if (i >= 10) last.push(now() - start);
+    }
+    await frame(); // Include any frame delayed by the final selection.
+  } finally {
+    cancelAnimationFrame(animation);
+  }
+  return { targets: handles.length, callP50: percentile(calls, .5), callP95: percentile(calls, .95),
+    lastP50: percentile(last, .5), lastP95: percentile(last, .95),
+    frameDelayP95: percentile(delays, .95), frameDelayMax: ms(Math.max(...delays)) };
+}
+
+async function benchmark() {
+  const schema = JSON.parse(await fixture("schema.json"));
+  const dax = await fixture("invoice-kpis.dax");
+  const options = { schema, runtimeUrl: new URL("../dist/_framework/dotnet.js", location.href).href,
+    workerUrl: new URL("../dist/worker-entry.js", location.href) };
+  const idle = [];
+  let previous = await frame();
+  for (let i = 0; i < 30; i++) {
+    const current = await frame();
+    idle.push(current - previous);
+    previous = current;
+  }
+  const baseline = percentile(idle, .5);
+  output.textContent = `Idle frame interval: ${baseline} ms\n`;
+  const modes = [["main", DaxClient], ["worker", DaxWorkerClient]];
+  if (location.search === "?worker-first") modes.reverse();
+  for (const [mode, Client] of modes) {
+    output.textContent += `\n${mode}: starting...\n`;
+    const start = now();
+    const client = new Client(options);
+    try {
+      await client.preload();
+      output.textContent += `Cold startup: ${ms(now() - start)} ms\n`;
+      const handles = [];
+      for (let i = 0; i < 30; i++) handles.push((await client.prepare(`${dax}\n// target ${i}`)).handle);
+      for (const count of [1, 10, 30]) {
+        const row = await measure(client, handles.slice(0, count), baseline);
+        output.textContent += `${JSON.stringify(row)}\n`;
+      }
+      for (const handle of handles) await client.release(handle);
+    } finally {
+      client.dispose();
+    }
+  }
+}
+
+benchmark().catch(error => {
+  output.textContent += `\nFailed: ${error.message}`;
+  console.error(error);
+});
+</script>
+</html>
