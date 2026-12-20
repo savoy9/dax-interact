@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="DaxInteract.Tests" />
     <PackageReference Include="Semanticus.Dax" Version="0.15.0" />
   </ItemGroup>
 </Project>
