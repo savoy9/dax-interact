@@ -56,15 +56,13 @@ export class DaxWorkerClient {
           return;
         }
         const { reply } = data;
-        if (reply.kind === "error" && job.command.kind === "preload") {
-          this.stop(new Error(reply.message));
-          return;
-        }
+        if (reply.kind === "error") {
+          const error = reply.refusal ? new DaxInputError(reply.refusal) : new Error(reply.message);
+          if (job.command.kind === "preload") return this.stop(error);
+          job.reject(error);
+        } else job.resolve(reply);
         clearTimeout(this.timer);
         this.active = undefined;
-        if (reply.kind === "error")
-          job.reject(reply.refusal ? new DaxInputError(reply.refusal) : new Error(reply.message));
-        else job.resolve(reply);
         this.dispatch();
       };
       await this.send({ kind: "preload", runtimeUrl, schema });

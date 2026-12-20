@@ -63,7 +63,10 @@ const client = new DaxWorkerClient({
 try {
   await client.preload(); // can overlap other page startup work
   const { handle } = await client.prepare(query); // also preloads if needed
+  const latest = new Map<string, symbol>();
   async function update(targetId: string, request: InteractionRequest) {
+    const selection = Symbol();
+    latest.set(targetId, selection);
     let result;
     try {
       result = await client.rewrite(handle, request, targetId);
@@ -71,12 +74,18 @@ try {
       if (error instanceof DOMException && error.name === "AbortError") return;
       throw error;
     }
+    if (latest.get(targetId) !== selection) return;
     if (result.status === "refused") return showDiagnostics(targetId, result.diagnostics);
-    const [baseline, highlights] = await Promise.all([
+    const [primary, highlights] = await Promise.all([
       connector.executeQuery({ query: result.dax }),
       result.highlightDax === undefined ? undefined : connector.executeQuery({ query: result.highlightDax }),
     ]);
-    renderVisual(targetId, baseline, highlights);
+    if (latest.get(targetId) !== selection) return; // model requests can finish out of order
+    if (result.appliedStrategy.highlightMode === "highlightOnly") {
+      renderHighlights(targetId, primary); // keep the cached baseline
+    } else {
+      renderVisual(targetId, primary, highlights);
+    }
   }
   await runUntilPageClosed(update); // host supplies the selection loop
   await client.release(handle);

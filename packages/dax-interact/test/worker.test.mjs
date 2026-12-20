@@ -33,6 +33,11 @@ test("worker entry matches prepared WASM rewrites, refusals and preparation erro
   const main = new DaxClient(options);
   const worker = new DaxWorkerClient(options);
   t.after(() => { main.dispose(); worker.dispose(); });
+  const invalid = new DaxWorkerClient({ ...options, schema: { tables: [null] } });
+  t.after(() => invalid.dispose());
+  await Promise.all([invalid.preload(), invalid.prepare("EVALUATE {1}")].map(p =>
+    assert.rejects(p, error => error instanceof DaxInputError &&
+      error.result.diagnostics[0].code === "DAXR1004_INVALID_REQUEST")));
   await Promise.all([main.preload(), worker.preload()]);
   const sort = JSON.parse(fixture("sort.json"));
   const dax = fixture("invoice-lines.dax");
