@@ -25,16 +25,8 @@ internal sealed record Filter(Predicate Predicate, string Expression, string? Co
 
 internal sealed class Filters(ModelIndex model)
 {
-    internal static string? TypeOf(ModelIndex model, Field field)
-    {
-        var type = model.Column(field)?.DataType;
-        return type?.ToLowerInvariant() switch
-        {
-            "date" or "datetime" or "date/time" or "string" or "int64" or "double" or "decimal" or
-                "boolean" or "number" or "currency" or "binary" => type,
-            _ => field.DataType
-        };
-    }
+    internal static string? TypeOf(ModelIndex model, Field field) =>
+        ModelSchema.KnownDataType(model.Column(field)?.DataType) ?? field.DataType;
 
     private static IEnumerable<string> Canonical(IEnumerable<string> items) => items.Distinct().Order(StringComparer.Ordinal);
     private static bool CanUseEquality(string term) => term.Length > 0 && !char.IsWhiteSpace(term[^1]);

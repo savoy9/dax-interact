@@ -235,9 +235,84 @@ public partial class EngineTests
         Assert.Contains("CALCULATETABLE(UNION(", Success("EVALUATE\n-- @dax-interact: filter-target\n" + union, Account).Dax);
     }
 
+    private static ModelSchema SpacePartsInfoViews()
+    {
+        var views = J(FileText("spaceparts-live-infoview.json"));
+        return ModelSchema.FromInfoViews(views.GetProperty("tables"), views.GetProperty("columns"),
+            views.GetProperty("relationships"), views.GetProperty("measures"));
+    }
+
+    [Theory]
+    [InlineData("Invoices", "Customer Key", "string")]
+    [InlineData("Invoices", "Product Key", "int64")]
+    [InlineData("Invoices", "OTD Indicator", "boolean")]
+    [InlineData("Invoices", "Net Invoice Value", "Number")]
+    [InlineData("Invoices", "Billing Date", "Date")]
+    [InlineData("Forecast", "Forecast (EUR)", "Currency")]
+    public void SpacePartsInfoViewTypes(string table, string column, string expected)
+    {
+        var model = new ModelIndex(SpacePartsInfoViews());
+        var field = new Field(table, column);
+        Assert.Equal(expected, model.Column(field)?.DataType);
+        Assert.Equal(expected, Filters.TypeOf(model, field));
+    }
+
+    [Theory]
+    [InlineData("Text", "string")]
+    [InlineData("integer", "int64")]
+    [InlineData("TRUE/FALSE", "boolean")]
+    [InlineData("String", "String")]
+    [InlineData("Int64", "Int64")]
+    [InlineData("Boolean", "Boolean")]
+    [InlineData("Decimal", "Decimal")]
+    [InlineData("Double", "Double")]
+    [InlineData("Date/Time", "Date/Time")]
+    public void CachedColumnTypes(string type, string expected)
+    {
+        var model = new ModelIndex(new([new("T")], [new("T", "C", type)], [], []));
+        Assert.Equal(expected, Filters.TypeOf(model, new("T", "C")));
+        Assert.Equal(expected, Filters.TypeOf(model, new("T", "C", "date")));
+    }
+
+    [Fact]
+    public void UnknownInfoViewTypesRetainMetadataAndFallBackToFieldHints()
+    {
+        var schema = ModelSchema.FromInfoViews(J("""[{"Name":"T"}]"""),
+            J("""[{"Table":"T","Name":"C","DataType":"Unknown"}]"""), J("[]"), J("[]"));
+        Assert.Equal("Unknown", schema.Columns[0].DataType);
+        Assert.Equal("date", Filters.TypeOf(new(schema), new("T", "C", "date")));
+    }
+
+    [Fact]
+    public void SpacePartsBindingsAndCursorInheritColumnTypes()
+    {
+        var schema = SpacePartsInfoViews();
+        const string dax = """
+            EVALUATE CALCULATETABLE(ROW("AsOf", @AsOf), TREATAS(@Dates, 'Invoices'[Billing Date]))
+            """;
+        var config = new QueryConfig(new()
+        {
+            ["AsOf"] = new("scalar", Billing),
+            ["Dates"] = new("filterValues", Billing)
+        });
+        var result = Success(dax, new([new("set", Billing, Values: [J("\"2026-01-01\"")])],
+            Parameters: new() { ["AsOf"] = J("\"2026-02-01\"") }, Config: config), schema);
+        Assert.Contains("ROW(\"AsOf\", dt\"2026-02-01T00:00:00\")", result.Dax);
+        Assert.Contains("TREATAS({ dt\"2026-01-01T00:00:00\" }", result.Dax);
+
+        const string query = "EVALUATE VALUES('Invoices'[Billing Date])";
+        var sort = new InteractionRequest(OrderBy: [new(Column: Billing)]);
+        var first = Success(query, sort, schema);
+        var page = sort with { StartAt = new([J("\"2026-03-01\"")], first.StateHash!) };
+        Assert.Contains("START AT dt\"2026-03-01T00:00:00\"", Success(query, page, schema).Dax);
+    }
+
     [Fact]
     public void InfoViewsAndActiveGraph()
     {
+        var live = new ModelIndex(SpacePartsInfoViews());
+        Assert.True(live.Reaches("Customers", "Invoices"));
+        Assert.False(live.Reaches("Invoices", "Customers"));
         var schema = ModelSchema.FromInfoViews(J("""[{"[Name]":"Account"},{"[Name]":"Invoices"}]"""),
             J("""{"rows":[{"[Table]":"Account","[Name]":"Account Type","[IsKey]":true},{"[Table]":"Invoices","[Name]":"ID"}]}"""),
             J("""[{"FromTable":"Invoices","FromColumn":"ID","ToTable":"Account","ToColumn":"Account Type","CrossFilteringBehavior":"BothDirections"}]"""), J("[]"));

@@ -207,6 +207,29 @@ test("early interactions await four background views; a cache needs no connector
   client.dispose();
 });
 
+test("SpaceParts INFO.VIEW hydration exports resolved column types without field hints", async () => {
+  const views = JSON.parse(read("spaceparts-live-infoview.json"));
+  const client = new DaxClient({ executeQuery: async dax => ({
+    table: views[dax.split(".")[2].slice(0, -2).toLowerCase()],
+  }) });
+  await client.hydrateInBackground();
+  const { columns } = JSON.parse(client.exportSchemaJson());
+  const types = { Text: "string", Integer: "int64", "True/False": "boolean",
+    Number: "Number", Date: "Date", Currency: "Currency" };
+  assert.deepEqual(new Set(views.columns.map(c => c.DataType)), new Set(Object.keys(types)));
+  assert.deepEqual(columns.map(c => c.dataType), views.columns.map(c => types[c.DataType]));
+
+  const result = await client.rewrite(kpi, { filters: [
+    { kind: "set", column: { table: "Invoices", column: "Customer Key" }, values: ["ABC"] },
+    { kind: "set", column: { table: "Invoices", column: "Product Key" }, values: [42] },
+    { kind: "set", column: { table: "Invoices", column: "OTD Indicator" }, values: [true] },
+    { kind: "set", column: { table: "Invoices", column: "Billing Date" }, values: ["2026-01-01"] },
+  ] });
+  assert.equal(result.status, "ok", JSON.stringify(result.diagnostics));
+  assert.match(result.dax, /dt"2026-01-01T00:00:00"/);
+  client.dispose();
+});
+
 test("unauthorized and stalled views degrade to syntax-only rewrites", async () => {
   for (const executeQuery of [async () => { throw new Error("403"); }, () => new Promise(() => {})]) {
     const client = new DaxClient({ executeQuery, timeoutMs: 10 });
