@@ -16,7 +16,7 @@ $cli = 'src\DaxInteract.Cli\bin\Release\net9.0\dax-interact.exe'
 
 `check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. All commands accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution.
 
-The local feed contains the unmodified MIT-licensed [Semanticus.Dax 0.15.0 release](https://github.com/tenfingerseddy/dax-parser/releases/tag/v0.15.0) by Kane Snyder and its SHA256SUMS. Other packages use `azure-default`; change that source to an accessible NuGet mirror outside this environment. Core targets net8.0 with AOT and trim analyzers. Publishing the net9.0 CLI with `dotnet publish src\DaxInteract.Cli -c Release -r win-x64 -p:PublishAot=true` requires the Visual Studio C++ desktop workload.
+The local feed in `NuGet.Config` contains the unmodified MIT-licensed [Semanticus.Dax 0.15.0 release](https://github.com/tenfingerseddy/dax-parser/releases/tag/v0.15.0) by Kane Snyder and its SHA256SUMS; other packages resolve from your configured NuGet sources (`nuget.org` by default). Core targets net8.0 with AOT and trim analyzers. Publishing the net9.0 CLI with `dotnet publish src\DaxInteract.Cli -c Release -r win-x64 -p:PublishAot=true` requires the Visual Studio C++ desktop workload.
 
 ## Browser WASM and TypeScript
 
@@ -24,7 +24,7 @@ See the [ESM package guide](packages/dax-interact/README.md) for deployment, Fab
 
 ```powershell
 Set-Location packages\dax-interact
-npm ci
+npm install
 npm run typecheck
 npm run build
 npm test
