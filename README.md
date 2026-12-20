@@ -20,7 +20,7 @@ The local feed in `NuGet.Config` contains the unmodified MIT-licensed [Semanticu
 
 ## Browser WASM and TypeScript
 
-See the [ESM package guide](packages/dax-interact/README.md) for deployment, Fabric integration, schema hydration and build checks. Build the solution in Release first to include CLI parity in the Node tests. The .NET 9 WebAssembly SDK restores the browser runtime from NuGet; the managed assemblies are fully trimmed, without native relinking or AOT. No global `wasm-tools` installation is needed.
+See the [ESM package guide](packages/dax-interact/README.md) for Vite packaging, manual deployment, Fabric integration, schema hydration and build checks. Build the solution in Release first to include CLI parity in the Node tests. The Vite browser test uses locally installed Google Chrome. The .NET 9 WebAssembly SDK restores the browser runtime from NuGet; the managed assemblies are fully trimmed, without native relinking or AOT. No global `wasm-tools` installation is needed.
 
 The [SpaceParts agent-wiring benchmark](benchmarks/agent-wiring-eval/README.md) exercises marker splicing and AST rewriting in isolated Vite apps without Fabric credentials.
 
