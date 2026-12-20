@@ -49,6 +49,13 @@ const mixed = normalizeHighlightResult(useCache ? subset : dual);
 mixed.all.caption.toUpperCase();
 if ("caption" in mixed.all) mixed.all.caption.toUpperCase();
 
+const captioned = {
+  ...subset, table: { columns: table.columns, rows: [[5]] },
+  cachedBaseline: { id: "page", table },
+};
+const shared = normalizeHighlightResult(useCache ? captioned : dual);
+const sharedCaption: string = shared.all.caption;
+
 // @ts-expect-error Literal highlightOnly calls require a cache and expected ID.
 normalizeHighlightResult({ ...options, appliedStrategy: { highlightMode: "highlightOnly" }, table });
 // @ts-expect-error Measure mapping typos must not silently change replacement behavior.

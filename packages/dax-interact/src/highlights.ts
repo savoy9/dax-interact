@@ -75,8 +75,14 @@ function indexRows(table: HighlightTable, role: string, keys: number[], measures
 }
 
 type CacheInputs<B extends HighlightTable> = Required<Pick<HighlightOptions<B>, "cachedBaseline" | "expectedBaselineId">>;
+type Cached = { appliedStrategy: { highlightMode: "highlightOnly" } } & CacheInputs<HighlightTable>;
+type Direct = { appliedStrategy: { highlightMode?: "singleQuery" | "dualQuery" } };
 
 /** Align host-executed results without loading WASM, executing queries or managing a cache. */
+// Distribute a union of complete calls before selecting each strategy's baseline.
+export function normalizeHighlightResult<O extends HighlightOptions & (Cached | Direct)>(
+  options: O & ([O] extends [Cached] | [Direct] ? never : unknown),
+): HighlightResult<O extends Cached ? O["cachedBaseline"]["table"] : O["table"]>;
 export function normalizeHighlightResult<T extends HighlightTable, B extends HighlightTable>(
   options: HighlightOptions<T, B> & CacheInputs<B> & { appliedStrategy: { highlightMode: "highlightOnly" } },
 ): HighlightResult<B>;
