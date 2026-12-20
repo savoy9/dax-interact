@@ -48,10 +48,16 @@ test("worker entry matches prepared WASM rewrites, refusals and preparation erro
     const { metrics: remoteTiming, ...actual } = results[i];
     assert.deepEqual(actual, expected);
   }
+  assert.ok(results[1].highlightDax);
   assert.equal(results.at(-1).status, "refused");
   await assert.rejects(worker.prepare({ dax, parameters: { N: { kind: "scalar", default: NaN } } }),
     error => error instanceof DaxInputError && error.result.diagnostics[0].code === "DAXR1004_INVALID_REQUEST");
-  assert.equal(await worker.release(remote.handle), true);
+  const preparing = worker.prepare({ dax });
+  const releasing = worker.release(remote.handle);
+  const repeated = await preparing;
+  assert.equal(repeated.handle.id, remote.handle.id);
+  assert.equal(await releasing, true);
+  await assert.rejects(worker.rewrite(repeated.handle), /released/);
   assert.equal(await worker.release(remote.handle), false);
   await assert.rejects(worker.rewrite(remote.handle), /released/);
 });
@@ -74,6 +80,22 @@ function controlled(t) {
   });
   return workers;
 }
+
+test("prepare snapshots its query before implicit preload completes", async t => {
+  const workers = controlled(t);
+  const client = new DaxWorkerClient(options);
+  t.after(() => client.dispose());
+  const query = { dax: "EVALUATE {1}" };
+  const preparing = client.prepare(query);
+  query.dax = "EVALUATE {2}";
+  const [worker] = workers;
+  assert.deepEqual(worker.messages.map(m => m.command.kind), ["preload"]);
+  worker.reply();
+  await client.preload();
+  worker.reply({ handle: 1 });
+  assert.equal((await preparing).handle.id, 1);
+  assert.deepEqual(worker.messages[1].command, { kind: "prepare", query: { dax: "EVALUATE {1}" } });
+});
 
 test("one schema, runtime-local handles and latest-only rewrites per visual", async t => {
   const workers = controlled(t);
@@ -117,7 +139,12 @@ test("initialization failure, crash and disposal settle pending calls and close 
   const waiting = [failed.preload(), failed.prepare("query")];
   workers[0].onmessage({ data: { id: 1, reply: { kind: "error", message: "boot failed" } } });
   await Promise.all(waiting.map(p => assert.rejects(p, /boot failed/)));
+  assert.equal(workers[0].messages.length, 1);
   assert.ok(workers[0].terminated);
+  const uncloneable = new DaxWorkerClient({ ...options, schema: { invalid() {} } });
+  await assert.rejects(uncloneable.prepare("query"), { name: "DataCloneError" });
+  assert.equal(workers.at(-1).messages.length, 0);
+  assert.ok(workers.at(-1).terminated);
   const silent = new DaxWorkerClient({ ...options, responseTimeoutMs: 10 });
   await assert.rejects(silent.prepare("query"), /preload timed out/);
   assert.ok(workers.at(-1).terminated);

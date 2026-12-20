@@ -55,9 +55,13 @@ export class DaxWorkerClient {
           this.stop(new Error("Unexpected DAX worker response."));
           return;
         }
+        const { reply } = data;
+        if (reply.kind === "error" && job.command.kind === "preload") {
+          this.stop(new Error(reply.message));
+          return;
+        }
         clearTimeout(this.timer);
         this.active = undefined;
-        const { reply } = data;
         if (reply.kind === "error")
           job.reject(reply.refusal ? new DaxInputError(reply.refusal) : new Error(reply.message));
         else job.resolve(reply);
@@ -71,8 +75,7 @@ export class DaxWorkerClient {
   }
 
   async prepare(query: string | InteractiveQuery): Promise<WorkerPreparedQuery> {
-    await this.preload();
-    const reply = await this.send({ kind: "prepare", query });
+    const [, reply] = await Promise.all([this.preload(), this.send({ kind: "prepare", query })]);
     if (reply.kind !== "prepare") throw new Error("Expected a prepared query.");
     return { ...reply.value, handle: Object.freeze({ [owner]: this.identity, id: reply.value.handle }) };
   }
@@ -120,8 +123,10 @@ export class DaxWorkerClient {
         this.timer = setTimeout(() => this.stop(new Error(`DAX worker ${job.command.kind} timed out.`)),
           this.options.responseTimeoutMs ?? 60000);
       } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        if (job.command.kind === "preload") return this.stop(failure);
         this.active = undefined;
-        job.reject(error instanceof Error ? error : new Error(String(error)));
+        job.reject(failure);
       }
     }
   }

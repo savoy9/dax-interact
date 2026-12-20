@@ -64,13 +64,19 @@ try {
   await client.preload(); // can overlap other page startup work
   const { handle } = await client.prepare(query); // also preloads if needed
   async function update(targetId: string, request: InteractionRequest) {
+    let result;
     try {
-      const result = await client.rewrite(handle, request, targetId);
-      if (result.status === "refused") return showDiagnostics(targetId, result.diagnostics);
-      renderQuery(targetId, result.dax);
+      result = await client.rewrite(handle, request, targetId);
     } catch (error) {
-      if (!(error instanceof DOMException && error.name === "AbortError")) throw error;
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      throw error;
     }
+    if (result.status === "refused") return showDiagnostics(targetId, result.diagnostics);
+    const [baseline, highlights] = await Promise.all([
+      connector.executeQuery({ query: result.dax }),
+      result.highlightDax === undefined ? undefined : connector.executeQuery({ query: result.highlightDax }),
+    ]);
+    renderVisual(targetId, baseline, highlights);
   }
   await runUntilPageClosed(update); // host supplies the selection loop
   await client.release(handle);
