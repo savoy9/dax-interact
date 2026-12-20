@@ -67,6 +67,14 @@ export function fromFabric(fields: Fields, input: SemanticSelection | ResolvedTa
     return { table: field.table, column: field.column, dataType: field.dataType };
   }
 
+  function distinctColumns(ids: Iterable<string>) {
+    const columns = Array.from(ids, column);
+    const identities = columns.map(f => JSON.stringify([f.table.toLowerCase(), f.column.toLowerCase()]));
+    if (new Set(identities).size !== columns.length)
+      throw new Error("Multi-field selections must reference distinct model columns.");
+    return columns;
+  }
+
   function convert(p: Term, incoming?: Predicate[]): Predicate {
     const field = column(p.fieldId);
     switch (p.type) {
@@ -121,6 +129,7 @@ export function fromFabric(fields: Fields, input: SemanticSelection | ResolvedTa
       return convert(selections[0].predicates[0], incomingFilters?.map(c => contribution(c, "rankingScope", scope)));
     }
     if (incomingFilters?.length) throw new Error("Incoming filters are only valid on Top N.");
+    distinctColumns(new Set(selections.flatMap(s => s.predicates.map(p => p.fieldId))));
     const ids = new Set<string>();
     const rows = selections.map(({ predicates }) => {
       const grouped = new Set<string>();
@@ -148,9 +157,7 @@ export function fromFabric(fields: Fields, input: SemanticSelection | ResolvedTa
     });
     if (!rows.length) throw new Error("Omit cleared Fabric sources.");
     const order = [...ids].sort();
-    const columns = order.map(column);
-    if (new Set(columns.map(f => JSON.stringify([f.table.toLowerCase(), f.column.toLowerCase()]))).size !== ids.size)
-      throw new Error("Multi-field selections must reference distinct model columns.");
+    const columns = distinctColumns(order);
     if (ids.size === 1 && rows.every(row => row.length === 1 && row[0].type === "set" && !row[0].excluded)) {
       const values = rows.flatMap(row => row[0].type === "set" ? row[0].values.map(scalar) : []);
       if (values.length) return { kind: "set", operator: "in", column: columns[0], values };

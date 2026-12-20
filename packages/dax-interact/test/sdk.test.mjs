@@ -216,6 +216,10 @@ test("one-shot bridge agrees with prepared output and release invalidates the Co
     bridge.PrepareQuery(kpi, "{", null), bridge.AnalyzeQuery(kpi, null, "{}"),
     bridge.RewritePrepared(handle, '{"filters":"wrong"}'), bridge.Rewrite(kpi, "{", null),
     bridge.RewritePrepared(handle, JSON.stringify({ filters: [{ ...request.filters[0], values: ["\ud800"] }] })),
+    bridge.Rewrite(parameterized.dax, JSON.stringify({ config: { parameters: parameterized.parameters },
+      parameters: { Types: { kind: "\ud800" } } }), null),
+    bridge.BuildSchemaFromInfoViews('[{"\\ud800":1}]', "[]", "[]", "[]", false, null),
+    bridge.BuildSchemaFromInfoViews('[{"Name":"\\ud800"}]', "[]", "[]", "[]", false, null),
     bridge.BuildSchemaFromInfoViews("[]", "null", "[]", "[]", false, null),
   ]) {
     const result = JSON.parse(raw);
@@ -246,12 +250,47 @@ test("Fabric rejects invalid values, grouped identities, duplicate sources and r
   assert.throws(() => fromFabric(fields, { filters: [account], highlight: account }), /Duplicate/);
   assert.throws(() => adapt({ ...ranked, incomingFilters: [account, account] }), /Duplicate/);
   const grouped = { ...fields, type: { ...fields.type, groupOnKeys: ["key"] } };
+  assert.throws(() => adapt(source(set("type", "A"), set("alias", "A"), set("key", 1)), {
+    ...grouped, alias: { ...fields.type, table: "ACCOUNT", column: "account type" },
+  }), /distinct/);
   assert.throws(() => adapt(source(set("type", "A", "B")), grouped), /group-on/);
   assert.throws(() => adapt(source({ ...rank, fieldId: "type" }), grouped), /group-on/);
   assert.throws(() => adapt(source(set("key", "7"))), /number/);
   assert.throws(() => adapt(source({ type: "range", fieldId: "type" })), /range/);
   assert.throws(() => adapt(source({ type: "datePart", fieldId: "month", part: "month", values: [13] })), /date-part/);
   assert.throws(() => adapt(source(set("month", "2026-02-30T00:00:00"))), /Invalid/);
+});
+
+test("single-column binding applies a date hint to untyped selections without schema", async () => {
+  const client = new DaxClient();
+  const column = { table: "Invoices", column: "Billing Date" };
+  const query = { dax: `EVALUATE CALCULATETABLE(ROW("N", 1), @Dates)`,
+    parameters: { Dates: { kind: "filterSlot", column: { ...column, dataType: "date" } } } };
+  const run = lower => client.rewrite(query, { filters: [{ kind: "range", column, lower }] });
+  assert.match((await run("2025-01-01")).dax, /dt"2025-01-01T00:00:00"/);
+  assert.equal((await run("not-a-date")).status, "refused");
+  client.dispose();
+});
+
+test("direct SDK projection refuses non-finite numbers and unsafe ranking counts before serialization", async () => {
+  const client = new DaxClient({ schema });
+  const rank = count => ({ kind: "topN", count, rankingFields: [fields.key], orderBy: "[Net sales EUR]" });
+  const requests = [
+    { filters: [{ kind: "set", column: fields.key, values: [NaN] }] },
+    { filters: [{ kind: "range", column: fields.key, lower: -Infinity, upper: 10 }] },
+    { parameters: { Types: [[Infinity]] } },
+    { startAt: { stateHash: "old", values: [NaN] } },
+    ...[0, -1, 1.1, 2 ** 53, Infinity].map(count => ({ filters: [rank(count)] })),
+  ];
+  for (const input of requests) {
+    const result = await client.rewrite(kpi, input);
+    assert.equal(result.status, "refused");
+    assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+  }
+  await assert.rejects(client.prepare({ ...parameterized, parameters: {
+    Types: { ...parameterized.parameters.Types, default: [NaN] },
+  } }), /finite number/);
+  client.dispose();
 });
 
 test("safe-integer ranking and reversed Fabric tuples reach the configured binding", async () => {

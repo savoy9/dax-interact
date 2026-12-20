@@ -11,6 +11,32 @@ public partial class EngineTests
     private static readonly Predicate DateFilter = new("set", Month, Values: [J("\"2026-01\"")]);
 
     [Theory]
+    [InlineData("filterValues")]
+    [InlineData("filterTable")]
+    [InlineData("filterSlot")]
+    public void SingleColumnBindingTypesMatchingPredicatesWithoutSchema(string kind)
+    {
+        var slot = kind == "filterValues" ? "TREATAS(@Dates, 'Invoices'[Billing Date])" : "@Dates";
+        var dax = $"EVALUATE CALCULATETABLE(ROW(\"N\", 1), {slot})";
+        var binding = new Binding(kind, Billing with { DataType = "date" });
+        RewriteResult Run(string input) => DaxRewriter.Rewrite(dax, new([new("set", Billing, Values: [J(input)])],
+            Config: new(new() { ["Dates"] = binding })));
+        Assert.Contains("dt\"2025-01-01T00:00:00\"", Run("\"2025-01-01\"").Dax);
+        Assert.Equal("refused", Run("\"not-a-date\"").Status);
+    }
+
+    [Fact]
+    public void DeferredJsonStringsReportDecodingFailuresAsJsonErrors()
+    {
+        var empty = J("[]");
+        Assert.Throws<System.Text.Json.JsonException>(() =>
+            ModelSchema.FromInfoViews(J("""[{"\ud800":"x"}]"""), empty, empty, empty));
+        var config = new QueryConfig(new() { ["N"] = new("scalar") });
+        Assert.Throws<System.Text.Json.JsonException>(() => DaxRewriter.Rewrite("EVALUATE ROW(\"N\", @N)",
+            new(Parameters: new() { ["N"] = J("""{"kind":"\ud800"}""") }, Config: config)));
+    }
+
+    [Theory]
     [InlineData("Date/Time")]
     [InlineData("unknown")]
     [InlineData(null)]

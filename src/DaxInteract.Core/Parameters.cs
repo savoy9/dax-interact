@@ -15,7 +15,7 @@ internal sealed partial class Writer
             JsonValueKind.Null or JsonValueKind.Undefined => true,
             JsonValueKind.Array => value.Value.GetArrayLength() == 0,
             JsonValueKind.Object => value.Value.TryGetProperty("kind", out var kind) &&
-                kind.ValueKind == JsonValueKind.String && kind.GetString() == "set" &&
+                kind.ValueKind == JsonValueKind.String && Filters.ReadString(kind) == "set" &&
                 value.Value.TryGetProperty("values", out var values) && values.ValueKind == JsonValueKind.Array &&
                 values.GetArrayLength() == 0,
             _ => false
@@ -156,11 +156,10 @@ internal sealed partial class Writer
                     matches.Add(compiler.Compile(new("set", Columns: fields, Values: value.EnumerateArray().ToArray())));
                 else if (value.ValueKind == JsonValueKind.Object)
                 {
-                    try
-                    {
-                        matches.Add(compiler.Compile(value.Deserialize(DaxJsonContext.Default.Predicate)!));
-                    }
+                    Predicate predicate;
+                    try { predicate = value.Deserialize(DaxJsonContext.Default.Predicate)!; }
                     catch (JsonException) { throw new Refusal($"Invalid predicate for @{name}.", node: group.First()); }
+                    matches.Add(compiler.Compile(predicate));
                 }
                 else throw new Refusal($"Expected a predicate or a list of values for @{name}.", node: group.First());
             }
@@ -169,6 +168,11 @@ internal sealed partial class Writer
             for (int i = 0; i < matches.Count; i++)
             {
                 var p = matches[i].Predicate;
+                if (fields is [{ DataType: { } hint }] && p.Fields is [{ DataType: null } target] && target.Matches(fields[0]))
+                {
+                    matches[i] = new Filters(plan.Model).Compile(p, bindingType: hint);
+                    continue;
+                }
                 if (TupleOrder(p) is not { } order) continue;
                 var aligned = fields.Select((field, index) => field with
                 {

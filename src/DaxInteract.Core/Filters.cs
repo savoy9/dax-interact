@@ -39,7 +39,7 @@ internal sealed class Filters(ModelIndex model)
     private static IEnumerable<string> Canonical(IEnumerable<string> items) => items.Distinct().Order(StringComparer.Ordinal);
     private static bool CanUseEquality(string term) => term.Length > 0 && !char.IsWhiteSpace(term[^1]);
 
-    private static string ReadString(JsonElement value)
+    internal static string ReadString(JsonElement value)
     {
         // JsonElement defers decoding escaped UTF-16 until the string is read.
         try { return value.GetString()!; }
@@ -80,7 +80,7 @@ internal sealed class Filters(ModelIndex model)
         .Select(p => Compile(p)).OrderBy(f => f.Expression, StringComparer.Ordinal)
         .ThenBy(f => f.Predicate.Mode, StringComparer.Ordinal).ToArray();
 
-    internal Filter Compile(Predicate p, int[]? tupleOrder = null)
+    internal Filter Compile(Predicate p, int[]? tupleOrder = null, string? bindingType = null)
     {
         if (p is null || p.Mode is not ("keepFilters" or "nonVisual" or "replace"))
             throw new Refusal("Missing predicate or invalid filter mode.");
@@ -91,14 +91,14 @@ internal sealed class Filters(ModelIndex model)
         var names = fields.Select(f => f.Dax);
         string columns = string.Join(", ", p.Kind == "anyOf" ? Canonical(names) : names);
         string col = fields[0].Dax;
-        string? type = TypeOf(model, fields[0]);
+        string? type = TypeOf(model, fields[0]) ?? bindingType;
         string Scalar(JsonElement e) => Literal(e, type);
         string Row(JsonElement e)
         {
             if (fields.Length == 1 && e.ValueKind != JsonValueKind.Array) return Scalar(e);
             if (e.ValueKind != JsonValueKind.Array || e.GetArrayLength() != fields.Length)
                 throw new Refusal("Tuple width must match the number of columns.");
-            var values = fields.Select((f, i) => Literal(e[tupleOrder?[i] ?? i], TypeOf(model, f)));
+            var values = fields.Select((f, i) => Literal(e[tupleOrder?[i] ?? i], TypeOf(model, f) ?? bindingType));
             return fields.Length == 1 ? values.First() : $"({string.Join(", ", values)})";
         }
 
@@ -151,7 +151,7 @@ internal sealed class Filters(ModelIndex model)
                     if (term?.Column is not { } field || !fields.Any(f => f.Matches(field)) ||
                         term.Mode != "keepFilters" || term.Parameter is not null)
                         throw new Refusal("Invalid selection comparison.");
-                    return $"({Condition(term, field.Dax, TypeOf(model, field))})";
+                    return $"({Condition(term, field.Dax, TypeOf(model, field) ?? bindingType)})";
                 }))) + ")";
             }
             return new(p, $"FILTER(ALL({columns}), {string.Join(" || ", Canonical(alternatives.Select(Branch)))})");

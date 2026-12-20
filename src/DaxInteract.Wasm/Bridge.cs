@@ -12,8 +12,11 @@ public static partial class Bridge
 
     public static void Main() { }
 
-    private static T Read<T>(string json, JsonTypeInfo<T> type) =>
-        JsonSerializer.Deserialize(json, type) ?? throw new JsonException("Expected a non-null document.");
+    private static T Read<T>(string json, JsonTypeInfo<T> type)
+    {
+        try { return JsonSerializer.Deserialize(json, type) ?? throw new JsonException("Expected a non-null document."); }
+        catch (InvalidOperationException e) { throw new JsonException("Invalid JSON encoding.", e); }
+    }
 
     private static QueryConfig? Config(string? json) => json is null ? null : Read(json, Json.QueryConfig);
     private static ModelSchema? Schema(string? json) => json is null ? null : Read(json, Json.ModelSchema);

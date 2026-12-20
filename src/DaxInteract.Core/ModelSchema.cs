@@ -27,9 +27,15 @@ public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Rel
             foreach (var row in payload.EnumerateArray())
             {
                 if (row.ValueKind != JsonValueKind.Object) throw new JsonException("Expected an INFO.VIEW row object.");
-                yield return row.EnumerateObject().Where(p => p.Value.ValueKind != JsonValueKind.Null)
-                    .ToDictionary(p => p.Name[(p.Name.LastIndexOf('[') + 1)..].TrimEnd(']'),
-                        p => p.Value.ToString(), Names.Comparer);
+                Dictionary<string, string> values;
+                try
+                {
+                    values = row.EnumerateObject().Where(p => p.Value.ValueKind != JsonValueKind.Null)
+                        .ToDictionary(p => p.Name[(p.Name.LastIndexOf('[') + 1)..].TrimEnd(']'),
+                            p => p.Value.ToString(), Names.Comparer);
+                }
+                catch (InvalidOperationException e) { throw new JsonException("Invalid INFO.VIEW row encoding.", e); }
+                yield return values;
             }
         }
 

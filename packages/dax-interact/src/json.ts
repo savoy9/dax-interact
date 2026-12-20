@@ -1,5 +1,11 @@
 import type { Binding, Field, InteractionRequest, ModelSchema, Predicate, QueryConfig, Scalar, Values } from "./contracts.js";
 
+// JSON.stringify would otherwise silently turn non-finite numbers into DAX blanks.
+function finiteNumbers(_key: string, value: unknown) {
+  if (typeof value === "number" && !Number.isFinite(value)) throw new TypeError("Expected a finite number.");
+  return value;
+}
+
 // TS structural types allow extra properties; Core deliberately rejects unknown JSON members.
 function field({ table, column, dataType }: Field): Field {
   return { table, column, dataType };
@@ -31,8 +37,10 @@ function predicate(p: Predicate): Predicate {
       ...(p.terms !== undefined ? { terms: p.terms, match: p.match, negated: p.negated } : { value: p.value }) };
     case "datePart": return { ...common, kind, column: field(p.column), part: p.part,
       ...(p.values !== undefined ? { values: p.values } : { value: p.value }) };
-    case "topN": return { ...common, kind, count: p.count, orderBy: p.orderBy, direction: p.direction,
-      rankingFields: p.rankingFields.map(field), incomingFilters: p.incomingFilters?.map(predicate), breakTies: p.breakTies };
+    case "topN":
+      if (!Number.isSafeInteger(p.count) || p.count <= 0) throw new TypeError("Top N count must be a positive safe integer.");
+      return { ...common, kind, count: p.count, orderBy: p.orderBy, direction: p.direction,
+        rankingFields: p.rankingFields.map(field), incomingFilters: p.incomingFilters?.map(predicate), breakTies: p.breakTies };
     case "anyOf": return { ...common, kind, columns: p.columns.map(field), alternatives: p.alternatives.map(row => row.map(predicate)) };
     default: throw new TypeError("Unknown predicate kind.");
   }
@@ -50,7 +58,7 @@ function binding(b: Binding) {
 
 export function configJson({ parameters }: QueryConfig) {
   return JSON.stringify({ parameters: parameters &&
-    Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b)])) });
+    Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b)])) }, finiteNumbers);
 }
 
 export function requestJson(r: InteractionRequest) {
@@ -61,5 +69,5 @@ export function requestJson(r: InteractionRequest) {
       ...(key.alias !== undefined ? { alias: key.alias } : { column: field(key.column) }) })),
     startAt: r.startAt && { values: r.startAt.values, stateHash: r.startAt.stateHash },
     parameters: r.parameters && Object.fromEntries(Object.entries(r.parameters).map(([name, v]) => [name, value(v)])),
-  });
+  }, finiteNumbers);
 }
