@@ -122,7 +122,8 @@ users of that model are finished.
 
 With React 18 or 19, use the same `target` options **instead of** registering
 manually. Keep the manager and client stable between renders. Changing either,
-`targetId`, or the serialized query content starts a fresh load. Inline query
+`targetId`, or the query's `dax`, `defaultDax` or parameter bindings starts a
+fresh load. Extra metadata on the query and its fields is ignored. Inline query
 objects and `execute` callbacks are fine: the hook uses the latest committed
 executor without reloading just because its identity changed. Unmounting
 unsubscribes automatically.

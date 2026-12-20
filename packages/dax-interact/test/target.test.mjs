@@ -216,10 +216,70 @@ test("React keeps one registration for inline queries and calls the latest inlin
   await act(async () => root.unmount());
 });
 
+test("React reloads changed templates and binding columns even with custom toJSON", async t => {
+  const client = new DaxClient({ schema }), manager = managerFor();
+  t.after(() => client.dispose());
+  await client.preload();
+  const calls = [];
+  function Trend({ template, field }) {
+    const query = {
+      dax: template, toJSON: () => "unchanged",
+      parameters: { Filter: { kind: "filterTable", metadata: 1n, column: { ...field, toJSON: () => "unchanged" },
+        default: ["Bike"], onEmpty: "useDefault" } },
+    };
+    return useFabricTarget({ manager, targetId: "trend", client, query, execute: async dax => calls.push(dax) }).status;
+  }
+  const template = `EVALUATE SUMMARIZECOLUMNS(@Filter, "Sales", [Net sales EUR])`;
+  const changed = template.replace('"Sales"', '"Revenue"');
+  let root;
+  await act(async () => { root = create(createElement(Trend, { template, field: fields.product })); });
+  assert.match(calls[0], /'Products'\[Product Name\]/);
+  await act(async () => root.update(createElement(Trend, { template: changed, field: fields.product })));
+  assert.match(calls[1], /"Revenue"/);
+  const field = { table: "Account", column: "Account Type", dataType: "string" };
+  await act(async () => root.update(createElement(Trend, { template: changed, field })));
+  assert.match(calls[2], /'Account'\[Account Type\]/);
+  await act(async () => root.unmount());
+});
+
+test("React ignores circular and bigint query metadata without reloading", async t => {
+  const client = new DaxClient(), manager = managerFor(), calls = [];
+  t.after(() => client.dispose());
+  function Trend({ metadata }) {
+    return useFabricTarget({ manager, targetId: "trend", client, query: { dax: query, metadata },
+      execute: async dax => calls.push(dax) }).status;
+  }
+  const circular = {};
+  circular.self = circular;
+  let root;
+  await act(async () => { root = create(createElement(Trend, { metadata: circular })); });
+  await act(async () => root.update(createElement(Trend, { metadata: 1n })));
+  assert.equal(root.toJSON(), "ready");
+  assert.deepEqual(calls, [query]);
+  await act(async () => root.unmount());
+});
+
+test("React lets the client refuse invalid ranking defaults instead of throwing during render", async t => {
+  const client = new DaxClient({ schema }), manager = managerFor();
+  t.after(() => client.dispose());
+  await client.preload();
+  const rank = { kind: "topN", count: 0, rankingFields: [fields.product], orderBy: "[Net sales EUR]" };
+  const query = { dax: `EVALUATE SUMMARIZECOLUMNS(@Filter, "Sales", [Net sales EUR])`,
+    parameters: { Filter: { kind: "filterTable", default: rank, onEmpty: "useDefault" } } };
+  function Trend() {
+    return useFabricTarget({ manager, targetId: "trend", client, query, execute: async dax => dax }).status;
+  }
+  let root;
+  await act(async () => { root = create(createElement(Trend)); });
+  assert.equal(root.toJSON(), "refused");
+  await act(async () => root.unmount());
+});
+
 test("React does not reuse a blank binding when its replacement is non-finite", async t => {
   const manager = managerFor(), client = new DaxClient({ schema });
   t.after(() => client.dispose());
   await client.preload();
+  const rewrite = t.mock.method(client, "rewrite");
   const calls = [];
   function Trend({ value }) {
     const query = {
@@ -233,6 +293,11 @@ test("React does not reuse a blank binding when its replacement is non-finite", 
   assert.equal(root.toJSON(), "ready");
   await act(async () => root.update(createElement(Trend, { value: NaN })));
   assert.equal(root.toJSON(), "refused");
+  for (const value of [Infinity, -Infinity]) {
+    await act(async () => root.update(createElement(Trend, { value })));
+    assert.equal(root.toJSON(), "refused");
+  }
+  assert.equal(rewrite.mock.callCount(), 4);
   assert.equal(calls.length, 1);
   await act(async () => root.unmount());
 });
