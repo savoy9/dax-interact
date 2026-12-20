@@ -54,6 +54,7 @@ function trial(arm) {
     const env = { ...process.env };
     if (arm === "B") {
       const pkg = join(app, "node_modules/dax-interact");
+      mkdirSync(pkg, { recursive: true });
       cpSync(join(sdk, "package.json"), join(pkg, "package.json"));
       cpSync(join(sdk, "dist"), join(pkg, "dist"), { recursive: true });
       cpSync(join(sdk, "dist/_framework"), join(app, "public/dax/_framework"), { recursive: true });
