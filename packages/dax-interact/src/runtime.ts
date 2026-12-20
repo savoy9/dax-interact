@@ -95,10 +95,86 @@ function infoRows(table: InfoTable) {
   });
 }
 
+interface SchemaEntry {
+  promise: Promise<string>;
+  consumers: Set<() => void>;
+  readers: number;
+  release(): void;
+}
+
+const acquire = Symbol("acquire");
+
+/** Host-owned, in-memory Model Schema cache. Use a distinct scope per model, permission context and version. */
+export class SharedSchemaProvider {
+  private readonly pending = new Map<string, SchemaEntry>();
+  private readonly snapshots = new Map<string, SchemaEntry>();
+
+  constructor(private readonly maxEntries = 16) {
+    if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new RangeError("maxEntries must be a positive integer.");
+  }
+
+  invalidate(scope: string) {
+    const entry = this.pending.get(scope) ?? this.snapshots.get(scope);
+    if (!entry) return;
+    this.pending.delete(scope);
+    this.snapshots.delete(scope);
+    for (const discard of entry.consumers) discard();
+    entry.consumers.clear();
+  }
+
+  clear() {
+    for (const scope of this.pending.keys()) this.invalidate(scope);
+    for (const scope of this.snapshots.keys()) this.invalidate(scope);
+  }
+
+  private trim() {
+    // An engine call still awaiting its bridge must get to use the snapshot it requested.
+    for (const [scope, entry] of this.snapshots) {
+      if (this.snapshots.size <= this.maxEntries) break;
+      if (!entry.readers) this.invalidate(scope);
+    }
+  }
+
+  [acquire](scope: string, load: () => Promise<string>): SchemaEntry {
+    const cached = this.snapshots.get(scope);
+    if (cached) {
+      this.snapshots.delete(scope);
+      this.snapshots.set(scope, cached);
+      return cached;
+    }
+    const pending = this.pending.get(scope);
+    if (pending) return pending;
+
+    // Publish the entry before calling host code. Only this generation may settle it.
+    const promise = Promise.resolve().then(() => {
+      if (this.pending.get(scope) !== entry) throw new Error("Schema hydration invalidated.");
+      return load();
+    }).then(schema => {
+      if (this.pending.get(scope) === entry) {
+        this.pending.delete(scope);
+        this.snapshots.set(scope, entry);
+        this.trim();
+      }
+      return schema;
+    }, error => {
+      if (this.pending.get(scope) === entry) this.pending.delete(scope);
+      throw error;
+    });
+    const entry: SchemaEntry = {
+      promise, consumers: new Set(), readers: 0,
+      release: () => { if (--entry.readers === 0) this.trim(); },
+    };
+    this.pending.set(scope, entry);
+    return entry;
+  }
+}
+
 export interface ClientOptions {
   /** Absolute URL to dotnet.js. Overrides Vite discovery and the adjacent _framework default. */
   runtimeUrl?: string;
   schema?: ModelSchema;
+  /** Opt into lazy hydration. The opaque scope must identify model, authorization context and schema version. */
+  sharedSchema?: { provider: SharedSchemaProvider; scope: string };
   executeQuery?: (dax: string) => Promise<{ table: InfoTable }>;
   timeoutMs?: number;
   caseSensitive?: boolean;
@@ -111,12 +187,19 @@ export class DaxClient {
   private bridge?: Bridge;
   private schema: string | null;
   private hydration?: Promise<void>;
+  private sharedEntry?: SchemaEntry;
   private disposed = false;
   private readonly plans = new Map<string, Registration>();
   private readonly handles = new Map<number, Registration>();
   private readonly active = new Map<number, Registration>();
 
   constructor(private readonly options: ClientOptions = {}) {
+    if (options.sharedSchema) {
+      const { provider, scope } = options.sharedSchema;
+      if (typeof scope !== "string" || !scope.trim()) throw new TypeError("A nonempty shared schema scope is required.");
+      if (options.schema) throw new TypeError("Use either a cached schema or shared schema hydration.");
+      this.options = { ...options, sharedSchema: { provider, scope } };
+    }
     this.schema = options.schema ? project(() => schemaJson(options.schema!)) : null;
   }
 
@@ -132,6 +215,10 @@ export class DaxClient {
 
   async preload(): Promise<void> {
     this.checkOpen();
+    return this.boot();
+  }
+
+  private async boot(): Promise<void> {
     if (this.bridge) return;
     const url = this.options.runtimeUrl ?? defaultRuntimeUrl();
     let loading = runtimes.get(url);
@@ -144,11 +231,38 @@ export class DaxClient {
 
   hydrateInBackground(): Promise<void> {
     this.checkOpen();
+    if (this.hydration) return this.hydration;
+    const shared = this.options.sharedSchema;
+    if (shared) {
+      this.sharedEntry = shared.provider[acquire](shared.scope, () => this.hydrate());
+      this.sharedEntry.consumers.add(this.discardSchema);
+    }
     if (this.schema) return Promise.resolve();
-    return this.hydration ??= this.hydrate().catch(error => {
+    const hydration = (this.sharedEntry?.promise ?? this.hydrate()).then(schema => {
+      if (!this.disposed && this.hydration === hydration) this.replaceSchema(schema);
+    }, error => {
+      if (this.disposed || this.hydration !== hydration) return;
+      this.discardSchema();
       // Core emits DAXR3001_SCHEMA_UNAVAILABLE whenever the schema is absent.
       notify(this.options.onSchemaError, error);
-    }).finally(() => { this.hydration = undefined; });
+    }).finally(() => {
+      if (this.hydration === hydration) this.hydration = undefined;
+    });
+    return this.hydration = hydration;
+  }
+
+  private readonly discardSchema = () => {
+    this.sharedEntry?.consumers.delete(this.discardSchema);
+    this.sharedEntry = undefined;
+    this.hydration = undefined;
+    this.replaceSchema(null);
+  };
+
+  private replaceSchema(schema: string | null) {
+    if (schema === this.schema) return;
+    // Keep public handles valid; rebuild their plans on next use.
+    for (const entry of this.active.values()) this.evict(entry);
+    this.schema = schema;
   }
 
   private async hydrate() {
@@ -165,26 +279,34 @@ export class DaxClient {
         if (view === "TABLES" && !rows.length) throw new Error("INFO.VIEW returned no tables.");
         return JSON.stringify(rows);
       });
-      const [data] = await Promise.race([Promise.all([Promise.all(views), this.preload()]), timeout]);
-      if (this.disposed) return;
+      const [data] = await Promise.race([Promise.all([Promise.all(views), this.boot()]), timeout]);
       const schema = this.bridge!.BuildSchemaFromInfoViews(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null);
       decode<ModelSchema>(schema);
-      // Keep public handles valid; refresh their syntax-only plans on next use.
-      for (const entry of this.active.values()) this.evict(entry);
-      this.schema = schema;
+      return schema;
     } finally {
       clearTimeout(timer);
     }
   }
 
-  private async ready(timing: TimingMetrics) {
+  private async ready<T>(timing: TimingMetrics, run: (bridge: Bridge) => T): Promise<T> {
     this.checkOpen();
+    if (this.options.sharedSchema) void this.hydrateInBackground();
+    const entry = this.sharedEntry;
+    if (entry) entry.readers++;
+    try {
+      await this.waitForRuntime(timing);
+      this.checkOpen();
+      return run(this.bridge!);
+    } finally {
+      entry?.release();
+    }
+  }
+
+  private async waitForRuntime(timing: TimingMetrics) {
     const start = now();
-    const boot = this.bridge ? undefined : this.preload().then(() => { timing.wasmBootMs = now() - start; });
+    const boot = this.bridge ? undefined : this.boot().then(() => { timing.wasmBootMs = now() - start; });
     const wait = this.hydration?.then(() => { timing.schemaWaitMs = now() - start; });
     await Promise.all([boot, wait]);
-    this.checkOpen();
-    return this.bridge!;
   }
 
   private prepareCore(bridge: Bridge, dax: string, settings: string | null, timing: TimingMetrics) {
@@ -236,10 +358,10 @@ export class DaxClient {
 
   async prepare(query: Query): Promise<PreparedQuery> {
     const start = now(), timing = metrics();
-    const bridge = await this.ready(timing);
-    this.checkOpen();
-    const entry = this.plan(bridge, template(query), timing, true);
-    return this.finish({ ...entry.current!, handle: entry.handle }, timing, start);
+    return this.ready(timing, bridge => {
+      const entry = this.plan(bridge, template(query), timing, true);
+      return this.finish({ ...entry.current!, handle: entry.handle }, timing, start);
+    });
   }
 
   async rewrite(query: Query | number, request: InteractionRequest = {}): Promise<RewriteResult> {
@@ -258,8 +380,10 @@ export class DaxClient {
         ...(request.explain && { explanation: { decisions: [], summary: "No active interaction; skipped the planner." } }),
         appliedStrategy: { usedSchema: false, boundParameters: Object.keys(base.parameters ?? {}), injectedSites: 0 } }, timing, start);
     }
-    const bridge = await this.ready(timing);
-    this.checkOpen();
+    return this.ready(timing, bridge => this.rewriteCore(bridge, typeof query === "number" ? query : base!, request, timing, start));
+  }
+
+  private rewriteCore(bridge: Bridge, query: InteractiveQuery | number, request: InteractionRequest, timing: TimingMetrics, start: number) {
     const run = (handle: number): RewriteResult => {
       const before = now();
       const result = JSON.parse(bridge.RewritePrepared(handle, project(() => requestJson(request))));
@@ -267,7 +391,7 @@ export class DaxClient {
       return result;
     };
     try {
-      const entry = this.plan(bridge, typeof query === "number" ? query : base!, timing);
+      const entry = this.plan(bridge, query, timing);
       let result = run(entry.current!.handle);
       // The runtime registry is shared by clients and evicts the oldest handle.
       if (result.diagnostics.some(d => d.code === "DAXR1003_HANDLE")) {
@@ -282,10 +406,10 @@ export class DaxClient {
   }
 
   async analyzeQuery(query: Query, configDocument?: string): Promise<QueryAnalysis> {
-    const bridge = await this.ready(metrics());
-    this.checkOpen();
-    const q = template(query);
-    return decode<QueryAnalysis>(bridge.AnalyzeQuery(q.dax, configDocument ?? config(q), this.schema));
+    return this.ready(metrics(), bridge => {
+      const q = template(query);
+      return decode<QueryAnalysis>(bridge.AnalyzeQuery(q.dax, configDocument ?? config(q), this.schema));
+    });
   }
 
   release(handle: number): boolean {
@@ -300,6 +424,7 @@ export class DaxClient {
 
   dispose() {
     for (const handle of this.handles.keys()) this.release(handle);
+    if (this.options.sharedSchema) this.discardSchema();
     this.disposed = true;
   }
 }

@@ -83,6 +83,38 @@ The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}
 
 `hydrateInBackground()` maps Fabric column types `Text`, `Integer` and `True/False` to `string`, `int64` and `boolean` in the exported schema. Existing types such as `Number`, `Date` and `Currency` stay distinct. Predicates, parameter bindings and cursors also recognize the original labels in older cached schemas.
 
+### Sharing lazy Model Schema hydration
+
+Create one `SharedSchemaProvider` per host session. Bind each visual's client to an opaque, nonempty scope supplied by the host. **The scope must distinguish the model, effective authorization context and schema version.** A model ID alone is unsafe. Use a non-secret identifier, never a credential. The SDK compares scopes exactly; it does not authenticate users or authorize model access.
+
+```ts
+import { DaxClient, SharedSchemaProvider } from "dax-interact";
+
+const provider = new SharedSchemaProvider(8); // maximum retained scopes; default 16
+const scope = host.schemaScope; // issued for this model, permission context and version
+const options = {
+  sharedSchema: { provider, scope },
+  executeQuery: (dax: string) => connector.executeQuery({ query: dax }),
+  onSchemaError: console.warn,
+};
+const chart = new DaxClient(options);
+const card = new DaxClient(options);
+await Promise.all([chart.prepare(chartQuery), card.prepare(cardQuery)]); // four requests total
+
+provider.invalidate(scope); // next use refreshes both clients' plans, preserving explicit handles
+chart.dispose();
+card.dispose();
+provider.clear(); // sign-out: discard all scopes, including pending loads
+```
+
+Only `prepare`, `analyzeQuery`, engine-backed `rewrite` or explicit `hydrateInBackground()` request metadata. Construction, `preload()` and no-interaction bypasses do not. Without `sharedSchema`, hydration remains explicit and per client. Use `schema` or `fromCachedSchema` separately, not together with `sharedSchema`. Treat an exported snapshot as scoped metadata too; the host owns any copies.
+
+Within one provider and scope, the first caller supplies the connector, timeout (default 10 seconds), case sensitivity and collation for the whole flight. Use equivalent settings and a connector bound to that scope on every client. Other scopes load independently. A failed or timed-out attempt notifies each waiting client's `onSchemaError`, leaves syntax-only rewrites `degraded` with `DAXR3001_SCHEMA_UNAVAILABLE`, and retries on the next use. No failure is cached.
+
+The provider retains successful snapshots in memory only, in least-recently-used order. In-flight requests and snapshots in active engine calls are allowed to finish outside the retention limit. Eviction or invalidation drops the snapshot and dependent plans. Invalidation also detaches pending work; it cannot cancel host requests, but late results are ignored. Dispose clients on teardown to release handles and detach from the provider. Disposing one visual does not cancel shared work or clear the cache.
+
+For a model, permission or version switch, dispose the old visual clients and create new ones with the new scope and connector. Invalidate the old scope when it is no longer valid. On sign-out, dispose all clients and clear the provider before changing credentials. Do not reuse old clients or exported metadata across contexts. The provider never caches query results.
+
 ## Cross-highlight results
 
 Use `normalizeHighlightResult` in a highlight-capable Interaction Manager target loader after a successful rewrite. Pass the **applied** strategy, not the requested `auto`. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column. Use exact connector column names, including brackets when present.
