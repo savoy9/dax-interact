@@ -126,6 +126,58 @@ public partial class EngineTests
         Assert.Empty(review.Diagnostics);
     }
 
+    [Theory]
+    [InlineData("number", "double")]
+    [InlineData("number", "int64")]
+    [InlineData("number", "decimal")]
+    [InlineData("number", "currency")]
+    [InlineData("Int64", "Double")]
+    [InlineData("date", "datetime")]
+    [InlineData("datetime", "date")]
+    public void AuthoredTypeMatchesSchemaWithinLiteralFamily(string hint, string modelType)
+    {
+        const string dax = "EVALUATE FILTER('Item', 'Item'[X] > @P)";
+        var schema = Items with { Columns = [new("Item", "X", modelType)] };
+        var config = new QueryConfig(new() { ["P"] = new("scalar", new("Item", "X", hint)) });
+        var review = QueryAnalyzer.SuggestBindings(dax, config, schema);
+        Assert.Empty(review.Suggestions);
+        Assert.Empty(review.Diagnostics);
+    }
+
+    [Theory]
+    [InlineData("date", "double")]
+    [InlineData("string", "int64")]
+    [InlineData("boolean", "number")]
+    public void AuthoredTypeConflictsAcrossLiteralFamilies(string hint, string modelType)
+    {
+        const string dax = "EVALUATE TREATAS(@P, 'Item'[X])";
+        var schema = Items with { Columns = [new("Item", "X", modelType)] };
+        var config = new QueryConfig(new() { ["P"] = new("filterValues", new("Item", "X", hint)) });
+        var review = QueryAnalyzer.SuggestBindings(dax, config, schema);
+        Assert.Empty(review.Suggestions);
+        var conflict = Assert.Single(review.Diagnostics);
+        Assert.Equal("DAXR2023_BINDING_CONFLICT", conflict.Code);
+        Assert.Equal("error", conflict.Severity);
+    }
+
+    [Fact]
+    public void AuthoredTupleChecksEachColumnWithoutProposingABinding()
+    {
+        const string dax = "EVALUATE TREATAS(@Pairs, 'Item'[Cost], 'Item'[Day])";
+        Field[] columns = [new("Item", "Cost", "number"), new("Item", "Day", "datetime")];
+        var config = new QueryConfig(new() { ["Pairs"] = new("filterValues", Columns: columns) });
+        var review = QueryAnalyzer.SuggestBindings(dax, config, Items);
+        Assert.Empty(review.Suggestions);
+        Assert.Empty(review.Diagnostics);
+
+        columns[1] = new("Item", "Day", "number");
+        var conflict = QueryAnalyzer.SuggestBindings(dax, config, Items);
+        Assert.Empty(conflict.Suggestions);
+        var diagnostic = Assert.Single(conflict.Diagnostics);
+        Assert.Equal("DAXR2023_BINDING_CONFLICT", diagnostic.Code);
+        Assert.Contains("'Item'[Day]", diagnostic.Message);
+    }
+
     [Fact]
     public void AbsentSchemaOrUnrecognizedTypeLeavesOnlySyntaxEvidence()
     {

@@ -98,4 +98,6 @@ For `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Acc
 
 `QueryAnalyzer.SuggestBindings(dax, config, schema)` returns `Suggestions` and `Diagnostics` without changing the query or configuration. Each suggestion includes the parameter `Name` (without `@`), a proposed `Binding`, `Evidence`, all placeholder `Spans` and a `Reason`. Only a direct `TREATAS(@Types, 'Account'[Account Type])` or a comparison between a qualified column and a placeholder (either order) is eligible. Repeated uses must agree on kind and field. Existing bindings are checked, not replaced.
 
+For authored bindings, the type check treats `number`, `int64`, `double`, `decimal` and `currency` as one family, and `date`, `datetime` and `Date/Time` as another. Suggestions retain the model's specific type.
+
 `schemaConfirmed` requires a unique model column with a known type. With no schema or an unknown type, `syntaxOnly` omits the type. Missing or ambiguous columns and unsupported uses yield diagnostics instead of proposals. Review the evidence and explicitly copy approved bindings into `QueryConfig.Parameters` before preparation. Choose any default, empty-selection behavior and filter policy yourself. [TypeScript example](packages/dax-interact/README.md#suggest-bindings-at-authoring-time).

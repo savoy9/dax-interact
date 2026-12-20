@@ -59,11 +59,13 @@ public static partial class QueryAnalyzer
             }
             if (configured)
             {
-                if (schema is not null && authored?.Kind is "scalar" or "filterValues" &&
-                    authored.Fields is [{ DataType: { } hint } source] &&
-                    ResolveColumn(source) is { DataType: { } type } resolved &&
-                    !Names.Equal(ComparisonType(hint), ComparisonType(type)))
-                    Report($"Configured type disagrees with {resolved.Dax}.", conflict: true);
+                if (schema is not null && authored is { Kind: "filterValues" } or { Kind: "scalar", Fields.Length: 1 })
+                {
+                    foreach (var source in authored.Fields)
+                        if (source?.DataType is { } hint && ResolveColumn(source) is { DataType: { } type } resolved &&
+                            LiteralFamily(hint) != LiteralFamily(type))
+                            Report($"Configured type disagrees with {resolved.Dax}.", conflict: true);
+                }
                 continue;
             }
             if (first?.Column is not { } column)
@@ -92,8 +94,12 @@ public static partial class QueryAnalyzer
         return new(suggestions.ToArray(), diagnostics.ToArray());
     }
 
-    private static string? ComparisonType(string type) =>
-        Names.Equal(type, "date/time") ? "datetime" : ModelSchema.KnownDataType(type);
+    private static string? LiteralFamily(string type) => ModelSchema.KnownDataType(type)?.ToLowerInvariant() switch
+    {
+        "int64" or "double" or "decimal" or "currency" or "number" => "number",
+        "date" or "datetime" or "date/time" => "datetime",
+        var other => other
+    };
 
     private static Binding? Candidate(PrefixUnaryExpressionSyntax parameter)
     {
