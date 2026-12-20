@@ -6,10 +6,10 @@ export interface HighlightTable<C extends Column = Column> {
   rows: readonly (readonly unknown[])[];
 }
 
-type VisualTable<T extends HighlightTable> = Omit<T, "columns" | "rows"> & {
+type VisualTable<T> = T extends HighlightTable ? Omit<T, "columns" | "rows"> & {
   columns: T["columns"][number][];
   rows: unknown[][];
-};
+} : never;
 export interface HighlightResult<T extends HighlightTable = HighlightTable> {
   all: VisualTable<T>;
   highlighted: VisualTable<T>;
@@ -17,12 +17,16 @@ export interface HighlightResult<T extends HighlightTable = HighlightTable> {
   matched: boolean[] | null;
 }
 
-export interface HighlightOptions<T extends HighlightTable = HighlightTable, B extends HighlightTable = HighlightTable> {
-  appliedStrategy: Pick<AppliedStrategy, "highlightMode">;
+type Mode = AppliedStrategy["highlightMode"];
+export interface HighlightOptions<
+  T extends HighlightTable = HighlightTable, B extends HighlightTable = T,
+  H extends HighlightTable = HighlightTable, M extends Mode = Mode,
+> {
+  appliedStrategy: { highlightMode?: M };
   /** Result of dax (the subset, not the baseline, for highlightOnly). */
   table: T;
   /** Result of highlightDax for dualQuery. */
-  highlightTable?: HighlightTable;
+  highlightTable?: H;
   cachedBaseline?: { id: string; table: B };
   expectedBaselineId?: string;
   groupingKeys: readonly string[];
@@ -70,15 +74,17 @@ function indexRows(table: HighlightTable, role: string, keys: number[], measures
   return rows;
 }
 
-type CachedTable<O extends HighlightOptions> =
-  "cachedBaseline" extends keyof O ? NonNullable<O["cachedBaseline"]>["table"] : never;
-type Baseline<O extends HighlightOptions> =
-  O["appliedStrategy"] extends { highlightMode: "highlightOnly" } ? CachedTable<O> :
-  O["appliedStrategy"] extends { highlightMode?: "singleQuery" | "dualQuery" } ? O["table"] :
-  O["table"] | CachedTable<O>;
+type CacheInputs<B extends HighlightTable> = Required<Pick<HighlightOptions<B>, "cachedBaseline" | "expectedBaselineId">>;
 
 /** Align host-executed results without loading WASM, executing queries or managing a cache. */
-export function normalizeHighlightResult<O extends HighlightOptions>(options: O): HighlightResult<Baseline<O>>;
+export function normalizeHighlightResult<T extends HighlightTable, B extends HighlightTable>(
+  options: HighlightOptions<T, B> & CacheInputs<B> & { appliedStrategy: { highlightMode: "highlightOnly" } },
+): HighlightResult<B>;
+export function normalizeHighlightResult<
+  T extends HighlightTable, B extends HighlightTable = T,
+  H extends HighlightTable = HighlightTable, M extends Mode = undefined,
+>(options: HighlightOptions<T, B, H, M> & ([M] extends ["highlightOnly"] ? CacheInputs<B> : unknown)):
+  HighlightResult<"highlightOnly" extends M ? T | B : T>;
 export function normalizeHighlightResult(options: HighlightOptions): HighlightResult {
   const { appliedStrategy, table, highlightTable, cachedBaseline, expectedBaselineId, groupingKeys, measures, pairedPresence } = options;
   const mode = appliedStrategy?.highlightMode;
@@ -110,7 +116,10 @@ export function normalizeHighlightResult(options: HighlightOptions): HighlightRe
   const sources = measures.map(m => {
     if (m.missing !== undefined && m.missing !== null && m.missing !== 0)
       throw new Error(`Missing replacement for ${m.name} must be null or 0.`);
-    if (paired) return source(m.paired ?? `__hl_${m.name}`);
+    if (paired) {
+      const bracketed = m.name.startsWith("[") && m.name.endsWith("]");
+      return source(m.paired ?? (bracketed ? `[__hl_${m.name.slice(1)}` : `__hl_${m.name}`));
+    }
     return source(subset ? m.highlight ?? m.name : m.name);
   });
   const baselineFields = [...keys, ...targets];

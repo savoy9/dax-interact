@@ -1,4 +1,4 @@
-import { normalizeHighlightResult } from "dax-interact";
+import { normalizeHighlightResult, type HighlightOptions, type HighlightResult, type HighlightTable } from "dax-interact";
 
 const options = { groupingKeys: [], measures: [{ name: "Sales" }] };
 const result = normalizeHighlightResult({
@@ -29,3 +29,27 @@ const cleared = normalizeHighlightResult({
   cachedBaseline: { id: "other", table: { columns: [{ name: "Sales" }], rows: [] } },
 });
 const currentCaption: string = cleared.all.caption;
+
+function normalize<T extends HighlightTable>(input: HighlightOptions<T>): HighlightResult<T> {
+  return normalizeHighlightResult(input);
+}
+const table = { caption, columns: [{ name: "Sales", format }], rows: [[5]] };
+const typed: HighlightOptions<typeof table> = { ...options, appliedStrategy: {}, table };
+const typedCaption: string = normalizeHighlightResult(typed).all.caption;
+const typedFormat: string = normalize(typed).highlighted.columns[0].format;
+
+const dual = { ...options, appliedStrategy: { highlightMode: "dualQuery" }, table, highlightTable: table } as const;
+const subset = {
+  ...options, appliedStrategy: { highlightMode: "highlightOnly" }, table,
+  cachedBaseline: { id: "page", table: { columns: table.columns, rows: [[20]] } }, expectedBaselineId: "page",
+} as const;
+declare const useCache: boolean;
+const mixed = normalizeHighlightResult(useCache ? subset : dual);
+// @ts-expect-error A cached baseline need not have the subset's caption.
+mixed.all.caption.toUpperCase();
+if ("caption" in mixed.all) mixed.all.caption.toUpperCase();
+
+// @ts-expect-error Literal highlightOnly calls require a cache and expected ID.
+normalizeHighlightResult({ ...options, appliedStrategy: { highlightMode: "highlightOnly" }, table });
+// @ts-expect-error Measure mapping typos must not silently change replacement behavior.
+normalizeHighlightResult({ ...typed, measures: [{ name: "Sales", missingValue: 0 }] });

@@ -46,6 +46,15 @@ test("singleQuery keeps declared __hl_ keys and measures but removes their paire
   });
 });
 
+test("singleQuery defaults the paired prefix inside connector brackets", () => {
+  const result = normalizeHighlightResult({
+    appliedStrategy: { highlightMode: "singleQuery" },
+    table: { columns: [{ name: "[Sales]" }, { name: "[__hl_Sales]" }], rows: [[30, 5]] },
+    groupingKeys: [], measures: [{ name: "[Sales]" }],
+  });
+  assert.deepEqual(result.highlighted, { columns: [{ name: "[Sales]" }], rows: [[5]] });
+});
+
 test("all strategies preserve baseline identity, order and metadata; only absent groups use replacements", () => {
   const before = structuredClone([single, dual, cached]);
   for (const missing of [null, 0]) {
