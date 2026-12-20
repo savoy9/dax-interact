@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync,
+  rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -76,13 +80,43 @@ test("Vite serves and builds one matching runtime independent of the app route",
   }
 });
 
-test("Vite follows the installed boot manifest, invalidates old URLs and rejects incomplete runtimes", async t => {
+test("Vite replaces the fallback URL for a linked SDK with preserveSymlinks", async t => {
+  const { root } = fixture(t);
+  const installed = join(root, "node_modules/dax-interact");
+  const linked = join(root, "linked-sdk");
+  renameSync(installed, linked);
+  symlinkSync(linked, installed, "junction");
+  const { output } = await build({ root, logLevel: "error", resolve: { preserveSymlinks: true }, build: { write: false } });
+  const loader = output.find(file => file.fileName.endsWith("/dotnet.js"));
+  assert.ok(output.some(file => file.type === "chunk" && file.code.includes(loader.fileName)));
+});
+
+test("Vite rejects a substituted loader or incomplete boot manifest before serving or emitting", async t => {
   const { framework, ...config } = fixture(t);
   const loader = join(framework, "dotnet.js");
+  const original = readFileSync(loader);
+  writeFileSync(loader, "export const dotnet = {};");
+  await assert.rejects(build({ ...config, logLevel: "silent", build: { write: false } }), /Reinstall dax-interact.*dotnet\.js/s);
+  writeFileSync(loader, original);
+  const boot = join(framework, "blazor.boot.json");
+  const manifest = JSON.parse(readFileSync(boot, "utf8"));
+  assert.ok(manifest.resources.assembly["DaxInteract.Core.wasm"]);
+  delete manifest.resources.assembly["DaxInteract.Core.wasm"];
+  writeFileSync(boot, JSON.stringify(manifest));
+  await assert.rejects(build({ ...config, logLevel: "silent", build: { write: false } }), /Reinstall dax-interact.*blazor\.boot\.json/s);
+  await assert.rejects(createServer({ ...config, server: { middlewareMode: true, watch: null } }), /Reinstall dax-interact.*blazor\.boot\.json/s);
+});
+
+test("Vite follows the installed boot manifest, invalidates old URLs and rejects incomplete runtimes", async t => {
+  const { framework, ...config } = fixture(t);
   const compile = () => build({ ...config, logLevel: "silent", build: { write: false } });
   const loaderPath = result => result.output.find(file => file.fileName.endsWith("/dotnet.js")).fileName;
   const first = loaderPath(await compile());
-  appendFileSync(loader, "\n// upgraded SDK");
+  const installed = join(framework, "../..");
+  const published = join(installed, "obj/publish/wwwroot/_framework");
+  cpSync(framework, published, { recursive: true });
+  appendFileSync(join(published, "dotnet.js"), "\n// upgraded SDK");
+  execFileSync(process.execPath, [join(sdk, "copy-runtime.mjs")], { cwd: installed });
   writeFileSync(join(framework, "obsolete.wasm"), "obsolete");
   const rebuilt = await compile();
   assert.notEqual(loaderPath(rebuilt), first);

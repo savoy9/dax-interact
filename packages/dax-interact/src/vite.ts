@@ -1,16 +1,19 @@
 import { createHash } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
-import { normalizePath, type Plugin } from "vite";
+import type { Plugin } from "vite";
 import { runtimeFiles } from "./runtime-files.js";
 
 const directory = fileURLToPath(new URL("./_framework/", import.meta.url));
-const urlModule = normalizePath(fileURLToPath(new URL("./runtime-url.js", import.meta.url)));
+const integrityPath = fileURLToPath(new URL("./runtime-integrity.json", import.meta.url));
+const urlModule = realpathSync(new URL("./runtime-url.js", import.meta.url));
 
 function readRuntime() {
   try {
-    const assets = runtimeFiles(directory);
+    const { files: assets, integrity } = runtimeFiles(directory, integrityPath);
     // Boot metadata already contains integrity hashes for every referenced file.
-    const hash = createHash("sha256").update(assets.get("dotnet.js")!).update(assets.get("blazor.boot.json")!);
+    const hash = createHash("sha256").update(JSON.stringify(integrity));
     return { assets, prefix: `dax-interact-${hash.digest("hex").slice(0, 16)}/_framework/` };
   } catch (error) {
     throw new Error(`Incomplete dax-interact runtime in ${directory}. Reinstall dax-interact or run npm run build in the SDK. ${error}`, { cause: error });
@@ -53,7 +56,10 @@ export function daxRuntime(): Plugin {
       }
     },
     load(id, options) {
-      if (id.split("?")[0] === urlModule && !options?.ssr) return `export const defaultRuntimeUrl = () => ${url};`;
+      const path = id.split("?")[0];
+      if (options?.ssr || !path.endsWith("/runtime-url.js") || !isAbsolute(path)) return;
+      // Vite may preserve the SDK symlink even when Node resolved the plugin to its real path.
+      if (existsSync(path) && realpathSync(path) === urlModule) return `export const defaultRuntimeUrl = () => ${url};`;
     },
   };
 }

@@ -17,10 +17,12 @@
     "bench": "node test/bench.mjs"
   },
   "peerDependencies": {
-    "@microsoft/fabric-interaction-manager": "^1.5.0"
+    "@microsoft/fabric-interaction-manager": "^1.5.0",
+    "vite": "^8.3.4"
   },
   "peerDependenciesMeta": {
-    "@microsoft/fabric-interaction-manager": { "optional": true }
+    "@microsoft/fabric-interaction-manager": { "optional": true },
+    "vite": { "optional": true }
   },
   "devDependencies": {
     "@microsoft/fabric-interaction-manager": "1.5.0",

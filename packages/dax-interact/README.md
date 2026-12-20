@@ -6,7 +6,7 @@ ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does n
 
 ### Vite
 
-Add the runtime plugin to `vite.config.ts`. It is independent of the `daxPlugin` query checks below.
+Add the runtime plugin to `vite.config.ts` with Vite `^8.3.4`. Vite is an optional peer: Node and manual hosting do not require it. The runtime plugin is independent of the `daxPlugin` query checks below.
 
 ```ts
 import { defineConfig } from "vite";
