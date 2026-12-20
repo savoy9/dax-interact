@@ -1,5 +1,6 @@
 export * from "./contracts.js";
 export * from "./fabric.js";
+export * from "./highlights.js";
 export * from "./runtime.js";
 
 import type { CheckResult, InteractiveQuery } from "./contracts.js";

@@ -45,6 +45,36 @@ Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDa
 
 The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Four parallel `INFO.VIEW` requests share one promise; the default timeout is 10 seconds. An unavailable schema yields `DAXR3001_SCHEMA_UNAVAILABLE` on engine calls. Retry hydration or use `DaxClient.fromCachedSchema(json, options)` with a prior `client.exportSchemaJson()` result (null before success). Scope caches by model, permissions and schema version. Supply model `caseSensitive` and `collation` in client options when known.
 
+## Cross-highlight results
+
+Use `normalizeHighlightResult` in a highlight-capable Interaction Manager target loader after a successful rewrite. Pass the **applied** strategy, not the requested `auto`. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column. Use exact connector column names, including brackets when present.
+
+```ts
+import { normalizeHighlightResult } from "dax-interact";
+
+// Inside the loader, after checking result.status !== "refused":
+const { all, highlighted, matched } = normalizeHighlightResult({
+  appliedStrategy: result.appliedStrategy,
+  table: (await connector.executeQuery({ query: result.dax })).table,
+  highlightTable: result.highlightDax === undefined ? undefined
+    : (await connector.executeQuery({ query: result.highlightDax })).table,
+  groupingKeys: ["Month", "ProductID"], // include hidden IDs, not just display labels
+  measures: [
+    { name: "Sales", paired: "__hl_Sales", highlight: "Sales", missing: null },
+    { name: "Units", missing: 0 },
+  ],
+  cachedBaseline,     // { id, table } saved by the host
+  expectedBaselineId, // independent ID for the baseline this load needs
+});
+return { all, highlighted }; // Interaction Manager target data; already aligned
+```
+
+`all` is the baseline without paired projections. `highlighted` has the same columns, metadata, row order and non-measure values, with mapped measures replaced. Return the pair directly, without a second `createHighlightData` pass. The adapter does not rescale or replace the baseline. `matched` is `null` when there is no highlight (`highlighted === all`); otherwise it has one boolean per baseline row. An active empty subset yields all `false`. Only absent groups use each measure's `missing` value (`null` by default or `0`); matched BLANKs (`null`) and numeric zeroes are preserved.
+
+- `singleQuery`: map every paired alias (`paired` defaults to `__hl_` plus `name`). A paired row is present by default: all-BLANK measures alone cannot prove absence. If the host knows membership, supply `pairedPresence: boolean[]` in result order, or use a separate subset when membership matters.
+- `dualQuery`: pass the `highlightDax` result as `highlightTable`. `highlightOnly`: `table` itself is the subset; supply a cached baseline with a nonempty `id` matching `expectedBaselineId`. Scope that ID to the query, model/data version, permissions, parameters, filters, sort and page, excluding the highlight. Do not use the rewrite's cursor `stateHash` as a baseline identity.
+- Separate results use `highlight` (default `name`) for the subset measure column and match the full ordered `groupingKeys` tuple by value and type (strings, finite numbers, booleans and `null`). Use `[]` for a single-row KPI. Subset-only groups are ignored. Duplicate keys, ambiguous mappings, missing columns, malformed rows and stale identities throw errors.
+
 ## Dev and build checks
 
 Use `analyzeQuery(query, client)` or `checkQueries({name: query}, client)` for in-memory diagnostics. The Node-only `checkFiles(files, options)` helper and Vite plugin throw on incompatible files and, in strict mode, warnings. Set `cli` to an executable path instead of loading WASM. Each `configs` entry accepts a binding config object or a JSON file path.
