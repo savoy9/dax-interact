@@ -10,7 +10,7 @@ public static class QueryLinter
         QueryAnalyzer.AnalyzeQuery(dax, config, schema);
 }
 
-public static class QueryAnalyzer
+public static partial class QueryAnalyzer
 {
     public static QueryAnalysis AnalyzeQuery(string dax, QueryConfig? config = null, ModelSchema? schema = null) =>
         new Plan(dax, config, schema).Analysis;

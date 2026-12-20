@@ -40,6 +40,14 @@ export type Binding = { onEmpty?: "elide" | "useDefault" | "error" } & (
   | { kind: "scalar"; column?: Field; default?: Scalar }
 );
 export interface QueryConfig { parameters?: Record<string, Binding> }
+export interface BindingSuggestion {
+  name: string;
+  binding: { kind: "filterValues" | "scalar"; column: Field };
+  evidence: "syntaxOnly" | "schemaConfirmed";
+  spans: SourceSpan[];
+  reason: string;
+}
+export interface BindingSuggestions { suggestions: BindingSuggestion[]; diagnostics: Diagnostic[] }
 export interface InteractiveQuery extends QueryConfig { dax: string; defaultDax?: string }
 export function defineInteractiveQuery<const Q extends InteractiveQuery>(query: Q): Q { return query; }
 export type SortKey = ({ alias: string; column?: never } | { column: Field; alias?: never }) & { direction?: Direction };

@@ -10,6 +10,7 @@ const client = new DaxClient();
 export const preload = () => client.preload();
 export const fromCachedSchema = DaxClient.fromCachedSchema;
 export const analyzeQuery = (query: string | InteractiveQuery, engine = client) => engine.analyzeQuery(query);
+export const suggestBindings = (query: string | InteractiveQuery, engine = client) => engine.suggestBindings(query);
 
 export async function checkQueries(queries: Record<string, string | InteractiveQuery>, engine = client): Promise<CheckResult[]> {
   return Promise.all(Object.entries(queries).map(async ([path, query]) => ({ path, analysis: await engine.analyzeQuery(query) })));
