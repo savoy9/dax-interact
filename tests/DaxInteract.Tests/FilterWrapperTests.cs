@@ -1,0 +1,138 @@
+using System.Globalization;
+using DaxInteract.Core;
+using Semanticus.Dax.Syntax;
+using Call = Semanticus.Dax.Syntax.CallExpressionSyntax;
+
+namespace DaxInteract.Tests;
+
+public partial class EngineTests
+{
+    private const string ResultFilter = """
+        EVALUATE FILTER(CALCULATETABLE(SUMMARIZECOLUMNS('T'[D], "V", SUM('T'[X])), 'T'[K]="x"), NOT ISBLANK([V]))
+        """;
+    private const string ProjectedFilter = """
+        EVALUATE SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= TODAY()), "Day", 'T'[D])
+        """;
+    private static readonly ModelSchema DateModel = new([new("T")],
+        [new("T", "D", "Date"), new("T", "K", "String"), new("T", "X", "Double")], [], []);
+    private static readonly Predicate SinceJanuary = new("range", new("T", "D", "Date"), Lower: J("\"2024-01-01\""));
+
+    [Theory]
+    [InlineData(ResultFilter, false)]
+    [InlineData(ResultFilter, true)]
+    [InlineData(ProjectedFilter, false)]
+    [InlineData(ProjectedFilter, true)]
+    public void FilterWrapperIntersectsDatesBeforeAggregationOrProjection(string query, bool withSchema)
+    {
+        var schema = withSchema ? DateModel : null;
+        var analysis = QueryAnalyzer.AnalyzeQuery(query, null, schema);
+        Assert.Equal("Canonical", analysis.Tier);
+        Assert.True(analysis.Capabilities.CrossFilter);
+        var result = DaxRewriter.Rewrite(query, new([SinceJanuary]), schema);
+        Assert.Equal(withSchema ? "ok" : "degraded", result.Status);
+        Assert.NotNull(result.Dax);
+        var reference = query == ResultFilter
+            ? """EVALUATE FILTER(CALCULATETABLE(SUMMARIZECOLUMNS('T'[D], "V", SUM('T'[X])), 'T'[K]="x", 'T'[D] >= dt"2024-01-01"), NOT ISBLANK([V]))"""
+            : """EVALUATE SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= TODAY() && 'T'[D] >= dt"2024-01-01"), "Day", 'T'[D])""";
+        var keys = DateKeys(result.Dax);
+        Assert.Equal(DateKeys(reference), keys);
+        Assert.True(keys.Length < DateKeys(query).Length);
+        Assert.Contains(new DateOnly(2024, 1, 1), keys);
+        Assert.DoesNotContain(new DateOnly(2023, 12, 31), keys);
+    }
+
+    [Theory]
+    [InlineData(ResultFilter)]
+    [InlineData(ProjectedFilter)]
+    public void FilterWrapperKeepsAuthoredUpperBoundAndExclusiveInteraction(string query)
+    {
+        query = query.Replace("'T'[K]=\"x\"", """'T'[K]="x", 'T'[D] <= TODAY()""");
+        var result = Success(query, new([SinceJanuary with { IncludeLower = false }]), DateModel);
+        Assert.Equal(query == ProjectedFilter ? [new DateOnly(2024, 1, 2), new DateOnly(2024, 1, 3)]
+            : new[] { new DateOnly(2024, 1, 3) }, DateKeys(result.Dax!));
+    }
+
+    [Fact]
+    public void ProjectedFilterIntersectsBothBoundsAtOneSite()
+    {
+        var until = SinceJanuary with { Lower = null, Upper = J("\"2024-01-02\"") };
+        var result = Success(ProjectedFilter, new([SinceJanuary, until]), DateModel);
+        Assert.Equal(1, result.AppliedStrategy.InjectedSites);
+        Assert.Equal([new DateOnly(2024, 1, 1), new DateOnly(2024, 1, 2)], DateKeys(result.Dax!));
+    }
+
+    [Theory]
+    [InlineData("""EVALUATE SELECTCOLUMNS(FILTER(ALL('T'[D], 'T'[K]), 'T'[D] <= TODAY()), "Day", 'T'[D])""")]
+    [InlineData("""EVALUATE SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= MAX('T'[D])), "Day", 'T'[D])""")]
+    [InlineData("""EVALUATE SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= TODAY()), "Day", 'T'[K])""")]
+    [InlineData("""EVALUATE FILTER(CALCULATETABLE(SUMMARIZECOLUMNS('T'[D], "V", SUM('T'[X])), 'T'[K]="x"), NOT ISBLANK([Other]))""")]
+    public void AmbiguousFilterWrappersAreRefused(string query)
+    {
+        Assert.Equal("Incompatible", QueryLinter.Check(query).Tier);
+        var result = DaxRewriter.Rewrite(query, new([SinceJanuary]));
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    [Fact]
+    public void ProjectedFilterCannotIntersectAnotherColumnFromTheSameTable()
+    {
+        var result = DaxRewriter.Rewrite(ProjectedFilter, new([new("set", new("T", "K"), Values: [J("\"x\"")])]), DateModel);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+    }
+
+    // Evaluate just the date sets in these fixtures. One nonblank row per date, K="y" on Jan 2.
+    private static DateOnly[] DateKeys(string query)
+    {
+        var tree = DaxSyntaxTree.ParseQuery(query);
+        Assert.Empty(tree.GetDiagnostics());
+        var vars = tree.Root.DescendantNodes().OfType<QueryVariableDefinitionSyntax>()
+            .ToDictionary(v => v.Identifier.ValueText, v => v.Initializer);
+        var today = new DateOnly(2024, 1, 3);
+        var all = Enumerable.Range(-3, 5).Select(today.AddDays).ToArray();
+
+        bool Matches(ExpressionSyntax predicate, DateOnly date) => predicate switch
+        {
+            BinaryExpressionSyntax { OperatorToken.Text: "&&" } andAlso =>
+                Matches(andAlso.Left, date) && Matches(andAlso.Right, date),
+            BinaryExpressionSyntax b when b.Left.ToString() == "'T'[D]" => b.OperatorToken.Text switch
+            {
+                "<=" when b.Right.ToString() == "TODAY()" => date <= today,
+                "<=" => date <= Bound(b.Right),
+                ">=" => date >= Bound(b.Right),
+                ">" => date > Bound(b.Right),
+                _ => throw new NotSupportedException(b.ToString())
+            },
+            _ when predicate.ToString() == "'T'[K]=\"x\"" => date.Day != 2,
+            _ when predicate.ToString() is "NOT ISBLANK([V])" or "NOT(ISBLANK('T'[D]))" => true,
+            _ => throw new NotSupportedException(predicate.ToString())
+        };
+
+        static DateOnly Bound(ExpressionSyntax value) =>
+            DateOnly.ParseExact(Assert.IsType<LiteralExpressionSyntax>(value).Token.ValueText[..10], "yyyy-MM-dd", CultureInfo.InvariantCulture);
+
+        IEnumerable<DateOnly> Keys(ExpressionSyntax expression, IEnumerable<DateOnly> context)
+        {
+            if (expression is IdentifierNameSyntax id) return Keys(vars[id.ValueText], all);
+            var call = Assert.IsType<Call>(expression);
+            var args = call.ArgumentList.Arguments.Cast<ArgumentSyntax>().Select(a => a.Expression).ToArray();
+            IEnumerable<DateOnly> Apply(IEnumerable<DateOnly> dates, ExpressionSyntax filter) =>
+                filter is BinaryExpressionSyntax ? dates.Where(d => Matches(filter, d)) : dates.Intersect(Keys(filter, context));
+
+            return call.FunctionName switch
+            {
+                "ALL" when args.Single().ToString() == "'T'[D]" => all,
+                "FILTER" => Keys(args[0], context).Where(d => Matches(args[1], d)),
+                "INTERSECT" => Keys(args[0], context).Intersect(Keys(args[1], context)),
+                "KEEPFILTERS" or "SELECTCOLUMNS" => Keys(args[0], context),
+                "SUMMARIZECOLUMNS" => args.Skip(1).TakeWhile(a => a is not LiteralExpressionSyntax)
+                    .Aggregate(context, Apply),
+                "CALCULATETABLE" => Keys(args[0], args.Skip(1).Aggregate(context, Apply)),
+                _ => throw new NotSupportedException(call.ToString())
+            };
+        }
+
+        return Keys(tree.Root.DescendantNodes().OfType<EvaluateStatementSyntax>().Single().Expression, all).ToArray();
+    }
+}

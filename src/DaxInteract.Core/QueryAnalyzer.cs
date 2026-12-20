@@ -17,7 +17,8 @@ public static class QueryAnalyzer
 }
 
 internal sealed record Projection(string Alias, ExpressionSyntax Expression);
-internal sealed record Site(ExpressionSyntax Node, string Kind, bool Evaluates, string[] Tables, bool Forced);
+internal sealed record Site(ExpressionSyntax Node, string Kind, bool Evaluates, string[] Tables, bool Forced,
+    Field? EnumeratedKey = null);
 internal sealed record Variable(SyntaxNode Declaration, ExpressionSyntax Expression);
 
 internal static class Syntax
@@ -744,6 +745,10 @@ internal sealed class Plan
                 Sites.Add(new(c, kind, false, args.Where(a => a != source).SelectMany(Tables)
                     .Distinct(Names.Comparer).ToArray(), hint == "target"));
                 return;
+            case "FILTER" when output && ConsumerExpression(c).Parent is EvaluateStatementSyntax &&
+                args is [Call calculation, var predicate] && IsFilteredAggregate(calculation, predicate):
+                Visit(calculation, output, hint, trackTop);
+                return;
             case "CALCULATETABLE":
                 foreach (var filter in args.Skip(1)) VisitTableDependencies(filter);
                 Sites.Add(new(c, kind, Evaluates(args[0]), Tables(args[0]), hint == "target"));
@@ -762,6 +767,12 @@ internal sealed class Plan
             case "SELECTCOLUMNS":
                 MarkGrain(args[0], c);
                 RegisterOutput(c, output);
+                if (output && ConsumerExpression(c).Parent is EvaluateStatementSyntax &&
+                    ProjectedEnumeration(args, hint == "target") is { } enumeration)
+                {
+                    Sites.Add(enumeration);
+                    return;
+                }
                 Visit(args[0], false, trackTop: trackTop);
                 if (Evaluates(c)) Sites.Add(new(c, "table", true, Tables(c), hint == "target"));
                 return;
@@ -806,6 +817,46 @@ internal sealed class Plan
                 .Distinct(Names.Comparer).ToArray()
             : Tables(c);
         Sites.Add(new(c, kind, Evaluates(c), tables, hint == "target"));
+    }
+
+    private Site? ProjectedEnumeration(ExpressionSyntax[] args, bool forced)
+    {
+        if (args is not [Call filter, var label, QualifiedNameSyntax column] || !label.IsLabel() ||
+            filter.Function() != "FILTER" || filter.ArgumentList.Arguments.Count != 2 || filter.Args() is not [Call all, var bound] ||
+            all.Function() != "ALL" || all.ArgumentList.Arguments.Count != 1 || all.Args() is not [QualifiedNameSyntax key] ||
+            Evaluates(key) || Hint(filter) != "" || Hint(all) != "") return null;
+        var field = new Field(key.QualifierName, key.ObjectName);
+        return field.Matches(new(column.QualifierName, column.ObjectName)) && IsColumnBound(bound, field.Table, field.Column)
+            ? new(all, "ALL", false, [field.Table], forced, field) : null;
+    }
+
+    private bool IsFilteredAggregate(Call calculation, ExpressionSyntax predicate)
+    {
+        if (calculation.Function() != "CALCULATETABLE" || calculation.Args() is not [Call summary, .. var filters] ||
+            summary.Function() != "SUMMARIZECOLUMNS" ||
+            summary.Args() is not [QualifiedNameSyntax key, LiteralExpressionSyntax label, Call aggregate] ||
+            !label.IsLabel() || Names.Equal(label.Token.ValueText, key.ObjectName) ||
+            !Aggregate(aggregate.Function()) || aggregate.Args() is not [QualifiedNameSyntax value] ||
+            !Names.Equal(value.QualifierName, key.QualifierName) || Evaluates(key) || Evaluates(value) ||
+            !filters.All(f => !Evaluates(f) && IsColumnBound(f, key.QualifierName))) return false;
+
+        return Unwrap(predicate) is PrefixUnaryExpressionSyntax negation && Names.Equal(negation.OperatorToken.Text, "NOT") &&
+            Unwrap(negation.Operand) is Call blank && blank.Function() == "ISBLANK" &&
+            blank.Args() is [BracketedNameSyntax alias] && Names.Equal(label.Token.ValueText, alias.ValueText) &&
+            !IsMeasure(alias.ValueText);
+    }
+
+    private static bool IsColumnBound(ExpressionSyntax expression, string table, string? column = null)
+    {
+        if (Unwrap(expression) is not BinaryExpressionSyntax comparison) return false;
+        if (comparison.OperatorToken.Text == "&&")
+            return IsColumnBound(comparison.Left, table, column) && IsColumnBound(comparison.Right, table, column);
+        return comparison.OperatorToken.Text is "=" or "==" or "<>" or "<" or "<=" or ">" or ">=" &&
+            comparison.Left is QualifiedNameSyntax field && Names.Equal(field.QualifierName, table) &&
+            (column is null || Names.Equal(field.ObjectName, column)) &&
+            (comparison.Right is LiteralExpressionSyntax || comparison.Right is Call call &&
+                (call.Function() == "TODAY" && call.Args() is [] ||
+                 call.Function() == "DATE" && call.Args() is [LiteralExpressionSyntax, LiteralExpressionSyntax, LiteralExpressionSyntax]));
     }
 
     private void VisitInput(ExpressionSyntax input, bool trackTop)
