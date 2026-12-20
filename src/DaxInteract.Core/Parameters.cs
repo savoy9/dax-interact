@@ -190,6 +190,7 @@ internal sealed partial class Writer
                     if (matches.Count != 0 || supplied is null)
                         throw new Refusal($"Expected a scalar for @{name}.", "DAXR2020_UNBOUND_REQUIRED_PARAMETER", node);
                     Replace(node, Filters.Literal(supplied.Value, fields.Length == 1 ? Filters.TypeOf(plan.Model, fields[0]) : null));
+                    trace?.Add("binding.scalar", "scalar", node, "Fill the explicit scalar parameter.");
                     continue;
                 }
                 ExpressionSyntax target = node;
@@ -197,7 +198,12 @@ internal sealed partial class Writer
                 {
                     target = node.FirstAncestorOrSelf<Call>()!;
                 }
-                if (matches.Count == 0) { Elide(target); continue; }
+                if (matches.Count == 0)
+                {
+                    Elide(target);
+                    trace?.Add("binding.elided", binding.Kind, node, "Omit the empty filter binding.");
+                    continue;
+                }
                 if (binding.Kind != "filterSlot" && matches.Count > 1)
                     throw new Refusal("Use filterSlot for multiple predicates.", node: node);
                 if (binding.Kind == "filterValues")
@@ -220,6 +226,7 @@ internal sealed partial class Writer
                             IntersectCluster(parent, match.Predicate.Fields);
                         Replace(node, wrapper.Function() == "NONVISUAL" && match.Predicate.Mode == "keepFilters"
                             ? match.Apply(match.Expression) : match.Expression);
+                        trace?.Add("binding.filter", binding.Kind, node, "Fill the wrapped filter parameter.");
                         continue;
                     }
                     if (binding.Kind == "filterSlot" && parent is null ||
@@ -251,6 +258,7 @@ internal sealed partial class Writer
                     Replace(node, string.Join(", ", matches.Select(f =>
                         parent is null ? f.Expression : f.Apply(f.Expression))));
                 }
+                trace?.Add("binding.filter", binding.Kind, node, "Consume filters at the explicit parameter.");
             }
         }
         foreach (var (call, indexes) in removed)

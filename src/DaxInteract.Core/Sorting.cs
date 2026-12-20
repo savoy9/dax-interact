@@ -43,10 +43,11 @@ internal sealed partial class Writer
             foreach (var variable in plan.Dependencies(key, includeLocals: true)) FlushRankOwner(variable.Expression.Span.Start);
         }
 
-        string FilterRank(string expression)
+        string FilterRank(string expression, SyntaxNode target)
         {
             pendingRankingFilters.Clear();
             Injected++;
+            trace?.Add("filter.rank", "ranking", target, "Apply filter context to the dynamic ranking expression.");
             return $"CALCULATE({expression}, {string.Join(", ", rankingFilters)})";
         }
 
@@ -123,7 +124,7 @@ internal sealed partial class Writer
             }
             if (!resolvedKeys.Add(field?.Dax ?? projected)) continue;
             if (plan.TopAfterOutput) source = projected;
-            else if (filterSource) source = FilterRank(source);
+            else if (filterSource) source = FilterRank(source, plan.Tops[0]);
             keyTypes.Add(TypeOf(field));
             outer.Add($"{projected} {direction}");
             inner.Add($"{source}, {direction}");
@@ -147,9 +148,9 @@ internal sealed partial class Writer
                     string projected = RenderExpression(key.Expression);
                     string source = RenderExpression(rank);
                     if (rankingFilters.Count > 0 && plan.RankEvaluates(rank, top))
-                        source = FilterRank(source);
+                        source = FilterRank(source, rank);
                     if (rankingFilters.Count > 0 && plan.OrderEvaluates(key.Expression))
-                        projected = FilterRank(projected);
+                        projected = FilterRank(projected, key.Expression);
                     outer.Add($"{projected} {dir}");
                     inner.Add($"{source}, {dir}");
                     keyTypes.Add(TypeOf(field));

@@ -34,7 +34,11 @@ public sealed record SortKey(string? Alias = null, Field? Column = null, string 
 public sealed record Cursor(JsonElement[] Values, string StateHash);
 public sealed record InteractionRequest(Predicate[]? Filters = null, Predicate[]? Highlights = null,
     string HighlightMode = "auto", bool BaselineCached = false, SortKey[]? OrderBy = null,
-    Cursor? StartAt = null, Dictionary<string, JsonElement>? Parameters = null, QueryConfig? Config = null);
+    Cursor? StartAt = null, Dictionary<string, JsonElement>? Parameters = null, QueryConfig? Config = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Explain { get; init; }
+}
 
 public sealed record SourceSpan(int Line, int Col, int Length);
 public sealed record Diagnostic(string Code, string Severity, SourceSpan Span, string Message, string FixHint);
@@ -46,7 +50,10 @@ public sealed record TimingMetrics(double PrepareMs, double RewriteMs, double To
 public sealed record PreparedQuery(int Handle, QueryAnalysis Analysis, TimingMetrics Metrics);
 public sealed record AppliedStrategy(string? HighlightMode, bool UsedSchema, string[] BoundParameters, int InjectedSites);
 public sealed record RewriteResult(string Status, string? Dax, string? HighlightDax, AppliedStrategy AppliedStrategy,
-    Diagnostic[] Diagnostics, TimingMetrics Metrics, string? StateHash = null);
+    Diagnostic[] Diagnostics, TimingMetrics Metrics, string? StateHash = null)
+{
+    public RewriteExplanation? Explanation { get; init; }
+}
 public sealed record CheckResult(string Path, QueryAnalysis Analysis);
 public sealed record Benchmark(double PrepareMs, int Iterations, double P50Ms, double P95Ms, double MeanMs);
 

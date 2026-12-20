@@ -77,11 +77,18 @@ internal sealed class Plan
     private readonly bool hasHints;
     private bool ambiguous;
 
-    internal Diagnostic Report(string code, string message, string hint, TextSpan span, string severity = "error")
+    internal SourceSpan Location(TextSpan span)
     {
         var pos = Tree.GetLinePosition(span.Start);
-        return new(code, severity, new(pos.Line + 1, pos.Character + 1, span.Length), message, hint);
+        return new(pos.Line + 1, pos.Character + 1, span.Length);
     }
+
+    internal Diagnostic Report(string code, string message, string hint, TextSpan span, string severity = "error") =>
+        new(code, severity, Location(span), message, hint);
+
+    internal bool SyntaxTarget(Site site) => Model.Schema is null &&
+        (site.Node == Output && site.Kind == "SUMMARIZECOLUMNS" ||
+         site.Kind == "CALCULATETABLE" && site.Node.Ancestors().All(n => n is not (VariableDeclarationSyntax or QueryVariableDefinitionSyntax)));
 
     internal Plan(string dax, QueryConfig? config, ModelSchema? schema)
     {

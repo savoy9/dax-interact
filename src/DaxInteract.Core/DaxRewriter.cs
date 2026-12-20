@@ -68,6 +68,8 @@ public static class DaxRewriter
     {
         var start = Stopwatch.GetTimestamp();
         var diagnostics = plan.Analysis.Diagnostics.ToList();
+        var trace = request.Explain ? new RewriteTrace(plan) : null;
+        trace?.Analyze();
         var compiler = new Filters(plan.Model);
         string? mode = null;
         bool degraded = plan.Model.Schema is null;
@@ -79,7 +81,8 @@ public static class DaxRewriter
             return new(dax is null ? "refused" : degraded ? "degraded" : "ok", dax, highlight,
                 new(mode, plan.Model.Schema is not null, plan.Parameters.Select(p => p.Operand.ToString())
                     .Distinct(Names.Comparer).Order(StringComparer.Ordinal).ToArray(), sites),
-                diagnostics.ToArray(), new(0, ms, ms), dax is null ? null : hash);
+                diagnostics.ToArray(), new(0, ms, ms), dax is null ? null : hash)
+            { Explanation = trace?.Finish() };
         }
         if (diagnostics.Any(d => d.Severity == "error")) return Result();
         try
@@ -94,25 +97,42 @@ public static class DaxRewriter
                 mode = request.HighlightMode;
                 if (mode == "auto")
                 {
-                    if (request.BaselineCached && plan.Tops.Count == 0) mode = "highlightOnly";
-                    else if (plan.Analysis.Capabilities.SingleQueryHighlight) mode = "singleQuery";
+                    if (request.BaselineCached && plan.Tops.Count == 0)
+                    {
+                        mode = "highlightOnly";
+                        trace?.Strategy("highlight.cached", mode, "Unranked output has a cached baseline.");
+                    }
+                    else if (plan.Analysis.Capabilities.SingleQueryHighlight)
+                    {
+                        mode = "singleQuery";
+                        trace?.Strategy("highlight.paired", mode, "Direct measure projections can be paired.");
+                    }
                     else
                     {
                         mode = request.BaselineCached ? "highlightOnly" : "dualQuery";
                         degraded = true;
+                        trace?.Strategy("DAXR3012_HIGHLIGHT_FALLBACK", mode, plan.Model.Schema is null
+                            ? "Pairing requires a model schema." : "No safe paired measure projection.");
                         diagnostics.Add(plan.Report("DAXR3012_HIGHLIGHT_FALLBACK", $"Using {mode}.",
                             "Expose direct measure projections for singleQuery.", plan.Evaluate!.Expression.Span, "warning"));
                     }
                 }
                 if (mode == "singleQuery" && !plan.Analysis.Capabilities.SingleQueryHighlight)
+                {
+                    trace?.Add("DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT", "output", plan.Evaluate!.Expression,
+                        "Cannot pair measures for singleQuery. Request auto or dualQuery instead.");
                     throw new Refusal("Cannot synthesize paired measures.", "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT",
                         plan.Output, "Use auto or dualQuery.");
+                }
                 if (mode is not ("singleQuery" or "highlightOnly" or "dualQuery"))
                     throw new Refusal("Unknown highlight mode.");
+                if (request.HighlightMode != "auto")
+                    trace?.Strategy("highlight.explicit", mode, "Requested explicitly.");
             }
             (Writer Writer, DaxSyntaxTree Tree) Build(bool subset)
             {
-                var writer = new Writer(plan, request);
+                if (trace is not null) trace.Output = mode == "dualQuery" && subset ? "highlightDax" : "dax";
+                var writer = new Writer(plan, request, trace);
                 var remaining = writer.Bind(filters);
                 writer.Inject(remaining, subset ? highlights : []);
                 if (mode == "singleQuery") writer.Pair(highlights);
@@ -154,7 +174,7 @@ public static class DaxRewriter
 
 // Edits use original AST coordinates. Nested wrappers and sibling insertions share
 // a single ordered emission pass; overlapping replacements are never guessed.
-internal sealed partial class Writer(Plan plan, InteractionRequest request)
+internal sealed partial class Writer(Plan plan, InteractionRequest request, RewriteTrace? trace)
 {
     private readonly List<(int Start, int End, string Text)> edits = [];
     private readonly List<string> definitions = [];
@@ -177,7 +197,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
             .GroupBy(e => e.Start).OrderBy(g => g.Key))
         {
             if (group.Key < pos || group.Count(e => e.End > e.Start) > 1)
-                throw new Refusal("Conflicting rewrite sites.", "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+                throw AmbiguousTarget("Conflicting rewrite sites.", null, "Correct the interaction or bind an explicit parameter.");
             pos = group.Max(e => e.End);
             yield return new(new(group.Key, pos - group.Key), string.Concat(group.OrderBy(e => e.End).Select(e => e.Text)));
         }
@@ -209,7 +229,13 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
         return name;
     }
 
-    private Refusal MissingTarget() => new("No unambiguous target for filter.", "DAXR2004_AMBIGUOUS_FILTER_TARGET",
+    private Refusal AmbiguousTarget(string message, SyntaxNode? node, string hint)
+    {
+        trace?.Ambiguous(node, $"{message} {hint}");
+        return new(message, "DAXR2004_AMBIGUOUS_FILTER_TARGET", node, hint);
+    }
+
+    private Refusal MissingTarget() => AmbiguousTarget("No unambiguous target for filter.",
         plan.Output, "Add a filterSlot or filter-target hint.");
 
     internal void Inject(Filter[] filters, Filter[] highlights)
@@ -222,9 +248,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
                 throw new Refusal("Replacement or named predicate requires a matching parameter with a default.");
             bool forced = plan.Sites.Any(s => s.Forced);
             IEnumerable<Site> sites = request.OrderBy?.Length > 0 ? plan.DynamicSortSites : plan.Sites;
-            var targets = sites.Where(s => forced ? s.Forced : s.Evaluates ||
-                plan.Model.Schema is null && (s.Node == plan.Output && s.Kind == "SUMMARIZECOLUMNS" ||
-                    s.Kind == "CALCULATETABLE" && s.Node.Ancestors().All(n => n is not (VariableDeclarationSyntax or QueryVariableDefinitionSyntax))) ||
+            var targets = sites.Where(s => forced ? s.Forced : s.Evaluates || plan.SyntaxTarget(s) ||
                 p.Fields.Any(f => s.Tables.Any(t => plan.Model.Reaches(f.Table, t)))).ToArray();
             if (p.Mode == "nonVisual") targets = targets.Where(t => t.Kind == "SUMMARIZECOLUMNS").ToArray();
             if (highlight)
@@ -234,23 +258,23 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
                     (t.Evaluates || plan.Model.Schema is null || p.Fields.Any(f => t.Tables.Any(table => plan.Model.Reaches(f.Table, table)))))
                     .Select(t => t.Node.Span).ToArray();
                 if (affectedGrain.Any(span => plan.SharedBoundScalars.Contains(span.Start)))
-                    throw new Refusal("Highlight would change a bound shared with the output.",
-                        "DAXR2004_AMBIGUOUS_FILTER_TARGET", plan.Output, "Use separate VARs for the bound and the projected value.");
+                    throw AmbiguousTarget("Highlight would change a bound shared with the output.",
+                        plan.Output, "Use separate VARs for the bound and the projected value.");
                 targets = targets.Where(t => (t.Kind != "scalar" || !plan.GrainScalars.Contains(t.Node.Span.Start)) &&
                     !plan.GrainTableSpans.Any(span => span.Start <= t.Node.Span.Start && t.Node.Span.End <= span.End)).ToArray();
                 foreach (var target in targets)
                 {
                     if (plan.SharedTopCountTables.Any(span => span.Start <= target.Node.Span.Start && target.Node.Span.End <= span.End))
-                        throw new Refusal("Highlight would alter a table shared with the TOPN count.",
-                            "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Use a separate table VAR for the TOPN count.");
+                        throw AmbiguousTarget("Highlight would alter a table shared with the TOPN count.",
+                            target.Node, "Use a separate table VAR for the TOPN count.");
                     if (plan.InlineTopCounts.Any(count => target.Node.Span.Start <= count.Span.Start && count.Span.End <= target.Node.Span.End &&
                         (count.Evaluates || plan.Model.Schema is null || p.Fields.Any(f => count.Tables.Any(t => plan.Model.Reaches(f.Table, t))))))
-                        throw new Refusal("Highlight would alter an inline TOPN count expression.",
-                            "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Extract the TOPN count into a query-level VAR.");
+                        throw AmbiguousTarget("Highlight would alter an inline TOPN count expression.",
+                            target.Node, "Extract the TOPN count into a query-level VAR.");
                     bool Enclosed(TextSpan span) => target.Node.Span.Start <= span.Start && span.End <= target.Node.Span.End;
                     if (plan.SharedTopCountTables.Any(Enclosed) || affectedGrain.Any(Enclosed))
-                        throw new Refusal("Highlight would change the inputs that determine the result rows.",
-                            "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Extract the row selection inputs into query-level VARs.");
+                        throw AmbiguousTarget("Highlight would change the inputs that determine the result rows.",
+                            target.Node, "Extract the row selection inputs into query-level VARs.");
                 }
             }
             // Filtering only a scalar or sort expression cannot narrow the enumerated output.
@@ -301,6 +325,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
         foreach (var (site, args) in applications)
         {
             Injected++;
+            trace?.Place(site);
             if (site.EnumeratedKey is not null)
             {
                 // ALL clears outer context. INTERSECT keeps the lineage of its first argument.
@@ -364,6 +389,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
                 .Append(ignore ? $"IGNORE({calculation})" : calculation);
         }
         Insert(plan.HighlightSite!.ArgumentList.CloseParenToken.Span.Start, pairs.ToString());
+        trace?.Add("highlight.projection", "projection", plan.HighlightSite, "Add paired measures at this projection.");
         Injected++;
     }
 

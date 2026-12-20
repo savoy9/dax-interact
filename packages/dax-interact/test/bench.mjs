@@ -7,13 +7,14 @@ const engine = new DaxClient({ schema });
 const start = performance.now();
 await engine.preload();
 console.log("Cold preload (ms)", performance.now() - start);
-async function block(handle, count) {
+async function block(handle, count, input = request) {
   const times = [];
   for (let i = 0; i < count; i++) {
     const before = performance.now();
-    const result = await engine.rewrite(handle, request);
+    const result = await engine.rewrite(handle, input);
     if (result.status !== "ok") throw new Error(JSON.stringify(result.diagnostics));
     times.push(performance.now() - before);
+    if (Boolean(result.explanation?.decisions.length) !== Boolean(input.explain)) throw new Error("Unexpected trace state");
   }
   return times;
 }
@@ -35,6 +36,15 @@ for (let round = 0; round < fixtures.length; round++) {
 for (const { file, first, steady } of fixtures) {
   console.log(file, "first-block p95 ms", first, "steady p95 ms", p95(steady));
 }
+const { file, handle } = fixtures.find(f => f.file === "04-round-2.dax");
+const explained = { ...request, explain: true };
+const modes = [{ input: request, times: [] }, { input: explained, times: [] }];
+for (const mode of modes) await block(handle, 100, mode.input);
+for (let round = 0; round < 6; round++) {
+  for (const mode of modes) mode.times.push(...await block(handle, 100, mode.input));
+  modes.reverse();
+}
+for (const { input, times } of modes) console.log(file, "explain", !!input.explain, "prepared p95 ms", p95(times));
 engine.dispose();
 const sizes = { raw: 0, gzip: 0, brotli: 0 };
 for (const file of readdirSync("dist/_framework")) {
