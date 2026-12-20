@@ -27,9 +27,13 @@ function select(id: string, fieldId: string, value: string) {
 export async function resolveQueries({ month, account }: Controls) {
   select("months", "Month", month);
   select("accounts", "KeyAccount", account);
+  const targets = Object.keys(queries) as Target[];
+  const configuration = structuredClone(manager.configuration);
+  const states = Object.fromEntries(targets.map(id => [id, structuredClone(manager.getTargetState(id))])) as
+    Record<Target, ReturnType<typeof manager.getTargetState>>;
   const result = { ...queries };
-  for (const id of Object.keys(queries) as Target[]) {
-    result[id] = await rewrite(id, queries[id], manager.configuration, manager.getTargetState(id));
+  for (const id of targets) {
+    result[id] = await rewrite(id, queries[id], configuration, states[id]);
   }
   return result;
 }
