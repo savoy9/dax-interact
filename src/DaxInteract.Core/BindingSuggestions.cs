@@ -17,6 +17,19 @@ public static partial class QueryAnalyzer
 
         List<BindingSuggestion> suggestions = [];
         var root = (QueryCompilationUnitSyntax)plan.Tree.Root;
+
+        Field? ResolveColumn(Field field)
+        {
+            var matches = schema?.Columns.Where(c => Names.Equal(c.Table, field.Table) && Names.Equal(c.Name, field.Column))
+                .Take(2).ToArray();
+            if (matches is { Length: not 1 } || plan.Model.IsMeasure(field.Column, field.Table) ||
+                ShadowsColumn(root, field))
+                return null;
+            return matches is [var column]
+                ? new(column.Table, column.Name, ModelSchema.KnownDataType(column.DataType))
+                : field;
+        }
+
         // Include unsupported definition uses so a second, valid use cannot confirm the same name.
         var groups = root.DescendantNodes().OfType<PrefixUnaryExpressionSyntax>()
             .Where(p => p.OperatorToken.Text == "@").GroupBy(p => p.Operand.ToString(), Names.Comparer);
@@ -33,39 +46,39 @@ public static partial class QueryAnalyzer
             bool configured = plan.Bindings.TryGetValue(group.Key, out var authored);
             var uses = group.Select(Candidate).ToArray();
             var first = uses.FirstOrDefault(u => u is not null);
-            if (first?.Column is not { } field)
+            if (first?.Column is { } candidate)
             {
-                if (!configured) Report("Expected a direct single-column TREATAS constructor or a comparison with a qualified column.");
+                bool conflictingUse = uses.Any(u => u is not null && (u.Kind != first.Kind || !candidate.Matches(u.Column!)));
+                bool conflictingBinding = authored is not null && (authored.Kind != first.Kind ||
+                    authored.Fields.Length > 0 && (authored.Fields is not [Field target] || !candidate.Matches(target)));
+                if (conflictingUse || conflictingBinding)
+                {
+                    Report("Uses or configured binding disagree on kind or column.", conflict: true);
+                    continue;
+                }
+            }
+            if (configured)
+            {
+                if (schema is not null && authored?.Kind is "scalar" or "filterValues" &&
+                    authored.Fields is [{ DataType: { } hint } source] &&
+                    ResolveColumn(source) is { DataType: { } type } resolved &&
+                    !Names.Equal(ComparisonType(hint), ComparisonType(type)))
+                    Report($"Configured type disagrees with {resolved.Dax}.", conflict: true);
                 continue;
             }
-            if (uses.Any(u => u is not null && (u.Kind != first.Kind || !field.Matches(u.Column!))) ||
-                authored is not null && (authored.Kind != first.Kind ||
-                    authored.Fields.Length > 0 && (authored.Fields is not [Field target] || !field.Matches(target))))
+            if (first?.Column is not { } column)
             {
-                Report("Uses or configured binding disagree on kind or column.", conflict: true);
+                Report("Expected a direct single-column TREATAS constructor or a comparison with a qualified column.");
                 continue;
             }
             if (uses.Contains(null))
             {
-                if (!configured) Report("Another use has an unsupported position or ambiguous lineage.", conflict: true);
+                Report("Another use has an unsupported position or ambiguous lineage.", conflict: true);
                 continue;
             }
-
-            var matches = schema?.Columns.Where(c => Names.Equal(c.Table, field.Table) && Names.Equal(c.Name, field.Column))
-                .Take(2).ToArray();
-            if (matches is { Length: not 1 } || plan.Model.IsMeasure(field.Column, field.Table) ||
-                ShadowsColumn(root, field))
+            if (ResolveColumn(column) is not { } field)
             {
-                if (!configured) Report($"{field.Dax} does not resolve to a unique model column.");
-                continue;
-            }
-            if (matches is [var column])
-                field = new(column.Table, column.Name, ModelSchema.KnownDataType(column.DataType));
-            if (configured)
-            {
-                if (field.DataType is not null && authored?.Fields is [{ DataType: { } hint }] &&
-                    !Names.Equal(ModelSchema.KnownDataType(hint), field.DataType))
-                    Report($"Configured type disagrees with {field.Dax}.", conflict: true);
+                Report($"{column.Dax} does not resolve to a unique model column.");
                 continue;
             }
             string reason = first.Kind == "filterValues" ? "Direct single-column TREATAS constructor." :
@@ -78,6 +91,9 @@ public static partial class QueryAnalyzer
         }
         return new(suggestions.ToArray(), diagnostics.ToArray());
     }
+
+    private static string? ComparisonType(string type) =>
+        Names.Equal(type, "date/time") ? "datetime" : ModelSchema.KnownDataType(type);
 
     private static Binding? Candidate(PrefixUnaryExpressionSyntax parameter)
     {

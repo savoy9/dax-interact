@@ -97,6 +97,35 @@ public partial class EngineTests
         }
     }
 
+    [Theory]
+    [InlineData("'Item'[Cost] > @Min && NOT ISBLANK(@Min)")]
+    [InlineData("'Item'[Cost] > (@Min)")]
+    public void UnsupportedUseDoesNotHideAuthoredTypeConflict(string condition)
+    {
+        string dax = $"EVALUATE FILTER('Item', {condition})";
+        var config = new QueryConfig(new() { ["Min"] = new("scalar", new("Item", "Cost", "date")) });
+        var review = QueryAnalyzer.SuggestBindings(dax, config, Items);
+        Assert.Empty(review.Suggestions);
+        Assert.Contains(review.Diagnostics, d => d.Code == "DAXR2023_BINDING_CONFLICT");
+
+        config.Parameters!["Min"] = new("scalar", new("Item", "Cost", "double"));
+        var compatible = QueryAnalyzer.SuggestBindings(dax, config, Items);
+        Assert.Empty(compatible.Suggestions);
+        Assert.Empty(compatible.Diagnostics);
+    }
+
+    [Theory]
+    [InlineData("scalar", "EVALUATE FILTER('Item', 'Item'[Stamp] > @When)")]
+    [InlineData("filterValues", "EVALUATE TREATAS(@When, 'Item'[Stamp])")]
+    public void AuthoredTimestampAliasMatchesSchema(string kind, string dax)
+    {
+        var schema = Items with { Columns = [new("Item", "Stamp", "Date/Time")] };
+        var config = new QueryConfig(new() { ["When"] = new(kind, new("Item", "Stamp", "datetime")) });
+        var review = QueryAnalyzer.SuggestBindings(dax, config, schema);
+        Assert.Empty(review.Suggestions);
+        Assert.Empty(review.Diagnostics);
+    }
+
     [Fact]
     public void AbsentSchemaOrUnrecognizedTypeLeavesOnlySyntaxEvidence()
     {
