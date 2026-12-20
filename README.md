@@ -58,6 +58,8 @@ registry.Release(prepared.Handle);
 
 Use `DaxInteract.Core` and `JsonSerializer.Deserialize(json, DaxJsonContext.Default.InteractionRequest)`. Supply config at preparation, not on each handle reuse. Treat prepared metadata and configuration as immutable. `DaxRewriter.Rewrite(dax, request, schema)` accepts embedded `config` for one-shot calls. `ModelSchema.FromInfoViews` takes four JSON arrays of row objects (tables, columns, relationships, measures), optionally wrapped in `table`/`rows`. Bracketed field names are accepted. Supply the model's `caseSensitive` flag explicitly; default is false. Without schema, analysis is syntax-only and successful rewrites report `degraded`.
 
+Use `interaction with { Explain = true }` to collect placement, binding, reset and highlight decisions for one rewrite. Share only `result.Explanation` (`Decisions` or the human-readable `Summary`), not the surrounding result, which can contain DAX and identifiers. See the [SDK example and decision fields](packages/dax-interact/README.md#browser-setup). Tracing is off by default.
+
 ### Request example
 
 ```json

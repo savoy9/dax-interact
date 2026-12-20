@@ -15,6 +15,27 @@ const parameterized = defineInteractiveQuery({
   parameters: { Types: { kind: "filterValues", column: fields.type, default: ["Retail"], onEmpty: "useDefault" } },
 });
 
+test("explanation is opt-in per call, including prepared rewrites and cold bypass", async () => {
+  const client = new DaxClient({ schema });
+  try {
+    const bypass = await client.rewrite(kpi, { explain: true });
+    assert.equal(bypass.dax, kpi);
+    assert.equal(bypass.metrics.wasmBootMs, 0);
+    assert.deepEqual(bypass.explanation.decisions, []);
+    const { handle } = await client.prepare(parameterized);
+    const plain = await client.rewrite(handle, request);
+    const traced = await client.rewrite(handle, { ...request, explain: true });
+    assert.equal(traced.status, "ok");
+    assert.equal("explanation" in plain, false);
+    assert.equal(traced.dax, plain.dax);
+    assert.equal(traced.stateHash, plain.stateHash);
+    assert.deepEqual(traced.appliedStrategy, plain.appliedStrategy);
+    assert.equal(traced.explanation.decisions[0].role, "filterValues");
+    assert.doesNotMatch(JSON.stringify(traced.explanation), /Account|Types|Sales|Retail/i);
+    assert.equal((await client.rewrite(handle, { ...request, explain: false })).explanation, undefined);
+  } finally { client.dispose(); }
+});
+
 test("cold bypass cannot touch WASM, even for build-expanded defaults", async () => {
   const seen = [];
   const client = new DaxClient({ runtimeUrl: "file:///missing.js", onMetrics: m => seen.push(m) });

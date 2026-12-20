@@ -63,6 +63,7 @@ export function configJson({ parameters }: QueryConfig) {
 
 export function requestJson(r: InteractionRequest) {
   return JSON.stringify({
+    explain: r.explain || undefined,
     filters: r.filters?.map(predicate), highlights: r.highlights?.map(predicate),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
     orderBy: r.orderBy?.map(key => ({ direction: key.direction,
