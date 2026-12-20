@@ -64,12 +64,19 @@ test("SpaceParts Overview and Detail interactions", async () => {
         expect(month().value).toBe(period);
         expect(selected("System")).toEqual(systems);
         expect(selected("Product Type")).toEqual(productTypes);
-        for (const label of ["Macrohard Systems", "Orbit", "Engine", "Other"]) {
-          expect(button(label).getAttribute("aria-pressed")).toBe(String(label === account || label === type));
+        for (const [group, labels, active] of [
+          ["Key Account", ["Macrohard Systems", "Orbit"], account],
+          ["Product Type", ["Engine", "Other"], type],
+        ] as const) {
+          for (const label of labels) {
+            const bar = button(label);
+            expect(bar.getAttribute("aria-pressed")).toBe(String(label === active));
+            expect(bar.textContent?.trim()).toBe(`${label}: ${latest.get(`${group}:${label}`)}`);
+          }
         }
-        screen.getByText(`Orbit: ${latest.get("Key Account:Orbit")}`);
-        screen.getByText(`Engine: ${latest.get("Product Type:Engine")}`);
-        screen.getByText(`2022-06: ${latest.get("Trend:2022-06")}`);
+        for (const month of ["2022-06", "2022-07"]) {
+          screen.getByText(`${month}: ${latest.get(`Trend:${month}`)}`);
+        }
         output("Sales", "KPI:Sales");
         output("Budget", "KPI:Budget");
       }
@@ -87,6 +94,7 @@ test("SpaceParts Overview and Detail interactions", async () => {
   await step("combined", { ...june, account }, click(account));
   await step("toggle off", june, click(account));
   await step("reselect", { ...june, account }, click(account));
+  await step("switch account", { ...june, account: "Orbit" }, click("Orbit"));
   await step("reset", {}, click("Reset"));
 
   const systems = ["East", "West"];
@@ -98,18 +106,24 @@ test("SpaceParts Overview and Detail interactions", async () => {
   await step("multiple types", { productTypes }, choose("Product Type", ...productTypes));
   await step("clear types", {}, choose("Product Type"));
   await step("product bar", { type: "Other" }, click("Other"));
-  await step("toggle product off", {}, click("Other"));
+  await step("switch product", { type: "Engine" }, click("Engine"));
+  await step("toggle product off", {}, click("Engine"));
 
   const slicers = { ...june, systems, productTypes };
+  const combined = { ...slicers, account };
   await step("restore systems", { systems }, choose("System", ...systems));
   await step("both dimensions", { systems, productTypes }, choose("Product Type", ...productTypes));
   await step("all slicers", slicers, changeMonth(june.month));
-  await step("account with slicers", { ...slicers, account }, click(account));
-  await step("drill product", { ...slicers, account, drill: { field: "Type", value: "Engine" } }, click("Detail: Engine"));
-  await step("back to account", { ...slicers, account }, click("Back to Overview"));
-  await step("drill other account", { ...slicers, account, drill: { field: "KeyAccount", value: "Orbit" } },
+  await step("account with slicers", combined, click(account));
+  await step("clear only systems", { ...combined, systems: [] }, choose("System"));
+  await step("restore systems with account", combined, choose("System", ...systems));
+  await step("clear only types", { ...combined, productTypes: [] }, choose("Product Type"));
+  await step("restore types with account", combined, choose("Product Type", ...productTypes));
+  await step("drill product", { ...combined, drill: { field: "Type", value: "Engine" } }, click("Detail: Engine"));
+  await step("back to account", combined, click("Back to Overview"));
+  await step("drill other account", { ...combined, drill: { field: "KeyAccount", value: "Orbit" } },
     click("Detail: Orbit"));
-  await step("back from account", { ...slicers, account }, click("Back to Overview"));
+  await step("back from account", combined, click("Back to Overview"));
   const product = { ...slicers, type: "Engine" };
   await step("switch to product bar", product, click("Engine"));
   await step("clear month", { ...product, month: "" }, changeMonth(""));

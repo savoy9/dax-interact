@@ -17,9 +17,9 @@ The runner writes `scorecard.json` (including each emitted DAX string) and
 `scorecard.md` under `benchmarks/agent-wiring-eval/scorecard` or `--out DIR`.
 It exits nonzero if either arm fails. Dry-run substitutes deterministic edits
 for the coding agent, **not** for the interaction manager, CLI, WASM, app or
-grader. Expect both arms to pass with seven requests per Overview step, two
-per Detail step, six `.dax` files changed in A and zero in B. These are smoke
-results, not agent pass rates.
+grader. Expect each arm to pass 35 steps with 225 requests (31 Overview steps
+at seven requests each and four Detail steps at two each), with six `.dax`
+files changed in A and zero in B. These are smoke results, not agent pass rates.
 Dry-run also checks the reference manager's handling of overlapping batches;
 agent trials are not required to use its private modules or scheduling.
 
@@ -41,10 +41,12 @@ adjacent assets under Vitest. The runner checks the original app commands
 check src/queries` in B. Schema-unavailable warnings are expected offline.
 
 The jsdom grader drives the [shared task](task.md) through single and combined
-slicers, both bar directions, drill-through, Back and Reset. It spies on the
-Rayfin `executeQuery` boundary and varies the returned display values to catch
-stale renders. Each visible target must load once on page entry and once when
-its filter context changes. Unchanged targets may skip a request. Duplicates,
+slicers, independent clears, switches within and between charts, drill-through,
+Back and Reset. It spies on the Rayfin `executeQuery` boundary and varies the
+returned display values to catch stale renders in every row of both charts
+and Trend, the KPIs, invoice rows and totals. Each visible target must load
+once on page entry and once when its filter context changes. Unchanged
+targets may skip a request. Duplicates,
 inactive-page requests and unexpected queries fail. The grader compares the
 nine templates with target-specific predicates, allowing different filter and
 set orders, plain or `KEEPFILTERS` arguments and shared SDK variables. This is
