@@ -19,6 +19,8 @@ It exits nonzero if either arm fails. Dry-run substitutes deterministic edits
 for the coding agent, **not** for the interaction manager, CLI, WASM, app or
 grader. Expect both arms to pass with five requests per step, four `.dax`
 files changed in A and zero in B. These are smoke results, not agent pass rates.
+Dry-run also checks the reference manager's handling of overlapping batches;
+agent trials are not required to use its private modules or scheduling.
 
 ## Agent trial
 

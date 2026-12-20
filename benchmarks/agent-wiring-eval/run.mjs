@@ -81,8 +81,10 @@ function trial(arm) {
     if (arm === "B") check("check", () => run("dotnet", [join(temp, "cli/dax-interact.dll"), "check", "src/queries"]));
 
     cpSync(join(here, "holdout/scenario.tsx"), join(app, "holdout.test.tsx"));
-    cpSync(join(here, "holdout/manager.test.ts"), join(app, "manager.test.ts"));
-    check("manager concurrency", () => node("vitest/vitest.mjs", "run", "manager.test.ts"));
+    if (values["dry-run"]) {
+      cpSync(join(here, "holdout/manager.test.ts"), join(app, "manager.test.ts"));
+      check("manager concurrency", () => node("vitest/vitest.mjs", "run", "manager.test.ts"));
+    }
     check("scenario", () => node("vitest/vitest.mjs", "run", "holdout.test.tsx"));
     const capture = join(app, "capture.json");
     if (!existsSync(capture)) throw new Error("No interaction trace captured.");
