@@ -45,6 +45,8 @@ Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDa
 
 The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Four parallel `INFO.VIEW` requests share one promise; the default timeout is 10 seconds. An unavailable schema yields `DAXR3001_SCHEMA_UNAVAILABLE` on engine calls. Retry hydration or use `DaxClient.fromCachedSchema(json, options)` with a prior `client.exportSchemaJson()` result (null before success). Scope caches by model, permissions and schema version. Supply model `caseSensitive` and `collation` in client options when known.
 
+`hydrateInBackground()` maps Fabric column types `Text`, `Integer` and `True/False` to `string`, `int64` and `boolean` in the exported schema. Existing types such as `Number`, `Date` and `Currency` stay distinct. Predicates, parameter bindings and cursors also recognize the original labels in older cached schemas.
+
 ## Opt-in browser worker
 
 For pages updating many visuals, host the package's **entire `dist` directory** at `/dax/` on the same origin, preserving the JS modules and `_framework` together. Serve JS as modules and WASM as above. Use a browser with module workers and permit the worker and WASM in your content security policy. No cross-origin isolation or worker pool is required. The default `dax-interact` import and Node path do not create a worker.

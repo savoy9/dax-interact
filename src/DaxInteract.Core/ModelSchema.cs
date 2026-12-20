@@ -13,6 +13,16 @@ public sealed record Relationship(string FromTable, string FromColumn, string To
 public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Relationship[] Relationships,
     ModelMeasure[] Measures, bool CaseSensitive = false, string? Collation = null)
 {
+    internal static string? KnownDataType(string? type) => type?.ToLowerInvariant() switch
+    {
+        "text" => "string",
+        "integer" => "int64",
+        "true/false" => "boolean",
+        "date" or "datetime" or "date/time" or "string" or "int64" or "double" or "decimal" or
+            "boolean" or "number" or "currency" or "binary" => type,
+        _ => null
+    };
+
     public static ModelSchema FromInfoViews(JsonElement tables, JsonElement columns, JsonElement relationships,
         JsonElement measures, bool caseSensitive = false, string? collation = null)
     {
@@ -50,8 +60,12 @@ public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Rel
         var schema = new ModelSchema(
             Rows(tables).Select(r => new ModelTable(r["Name"], Flag(r, "IsHidden"),
                 Flag(r, "IsCalculationGroup", r.ContainsKey("CalculationGroupPrecedence")))).ToArray(),
-            Rows(columns).Select(r => new ModelColumn(r["Table"], r["Name"], r.GetValueOrDefault("DataType"),
-                r.GetValueOrDefault("SortByColumn"), Flag(r, "IsKey"), Flag(r, "IsHidden"))).ToArray(),
+            Rows(columns).Select(r =>
+            {
+                var type = r.GetValueOrDefault("DataType");
+                return new ModelColumn(r["Table"], r["Name"], KnownDataType(type) ?? type,
+                    r.GetValueOrDefault("SortByColumn"), Flag(r, "IsKey"), Flag(r, "IsHidden"));
+            }).ToArray(),
             Rows(relationships).Select(r => new Relationship(r["FromTable"], r["FromColumn"], r["ToTable"],
                 r["ToColumn"], r.GetValueOrDefault("FromCardinality", "many"), r.GetValueOrDefault("ToCardinality", "one"),
                 r.GetValueOrDefault("CrossFilteringBehavior") ?? r.GetValueOrDefault("CrossFilterBehavior", "oneDirection"),
