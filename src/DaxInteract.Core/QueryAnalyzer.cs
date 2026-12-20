@@ -750,6 +750,7 @@ internal sealed class Plan
                 Visit(calculation, output, hint, trackTop);
                 return;
             case "GROUPBY":
+                if (hint == "target") break;
                 // CURRENTGROUP consumes the materialized rows. Only the input summary can filter
                 // keys lost in this aggregation, and its projections are not the query output.
                 if (output && Unwrap(args[0]) is IdentifierNameSyntax && ResolveInput(args[0]) is Call summary &&

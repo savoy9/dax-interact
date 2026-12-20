@@ -59,6 +59,29 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExplicitGroupByTargetUsesTheSelectedExpression(bool variable)
+    {
+        const string group = """GROUPBY('T', 'T'[D], "N", SUMX(CURRENTGROUP(), 'T'[X]))""";
+        var query = variable
+            ? $"DEFINE\n-- @dax-interact: filter-target\nVAR G = {group}\nEVALUATE G"
+            : $"EVALUATE\n-- @dax-interact: filter-target\n{group}";
+        var result = Success(query, new([SinceJanuary]), DateModel);
+        Assert.Equal(1, result.AppliedStrategy.InjectedSites);
+        Assert.Contains($"CALCULATETABLE({group}, KEEPFILTERS(__ix_f1))", result.Dax);
+    }
+
+    [Fact]
+    public void ExplicitGroupByTargetDoesNotRetargetTheSummaryVariable()
+    {
+        var query = GroupedSummary.Replace("  GROUPBY(", "  -- @dax-interact: filter-target\n  GROUPBY(");
+        var result = Success(query, new([SinceJanuary]), DateModel);
+        Assert.Contains("""VAR G = SUMMARIZECOLUMNS('T'[D], 'T'[K], "V", SUM('T'[X]))""", result.Dax);
+        Assert.Contains("""CALCULATETABLE(GROUPBY(G, 'T'[D], "N", SUMX(CURRENTGROUP(), IF([V] > 0, 1, 0))), KEEPFILTERS(__ix_f1))""", result.Dax);
+    }
+
+    [Theory]
     [InlineData("VAR G =", "VAR G = UNION(SUMMARIZECOLUMNS('T'[D]), SUMMARIZECOLUMNS('T'[K])) VAR unused =")]
     [InlineData("VAR G", "VAR unused = SUM('T'[X])\n-- @dax-interact: ignore-filters\nVAR G")]
     [InlineData("GROUPBY(G,", "GROUPBY(Missing,")]
