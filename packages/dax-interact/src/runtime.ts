@@ -255,6 +255,7 @@ export class DaxClient {
           ? !needsBinding(base.defaultDax) && Object.values(base.parameters ?? {}).every(hasDefault)
           : !needsBinding(base.dax) && !Object.keys(base.parameters ?? {}).length)) {
       return this.finish<RewriteResult>({ status: "ok", dax: base.defaultDax ?? base.dax, diagnostics: [], metrics: timing,
+        ...(request.explain && { explanation: { decisions: [], summary: "No active interaction; skipped the planner." } }),
         appliedStrategy: { usedSchema: false, boundParameters: Object.keys(base.parameters ?? {}), injectedSites: 0 } }, timing, start);
     }
     const bridge = await this.ready(timing);
