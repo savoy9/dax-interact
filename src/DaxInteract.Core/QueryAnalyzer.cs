@@ -988,7 +988,8 @@ internal sealed class Plan
         if (output) Output = c;
         var computed = output && c.Function() is "SELECTCOLUMNS" or "ADDCOLUMNS" or "SUMMARIZE"
             ? ComputedColumns(c.Args()[0]) : null;
-        bool complete = c.Function() != "ADDCOLUMNS" || computed is not { Count: > 0 };
+        bool complete = c.Function() != "GROUPBY" &&
+            (c.Function() != "ADDCOLUMNS" || computed is not { Count: > 0 });
         if (computed is not null && !HasKnownLineage(c.Args()[0], []))
             complete = false;
         if (c.Function() == "SUMMARIZE" && computed is not null && computed.Overlaps(GroupKeys(c))) complete = false;

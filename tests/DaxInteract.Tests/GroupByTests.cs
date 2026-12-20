@@ -82,6 +82,35 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ExplicitGroupByTargetFallsBackFromPairedHighlights(bool variable)
+    {
+        const string group = """GROUPBY('T', 'T'[D], "N", SUMX(CURRENTGROUP(), 'T'[X]))""";
+        var query = variable
+            ? $"DEFINE\n-- @dax-interact: filter-target\nVAR G = {group}\nEVALUATE G"
+            : $"EVALUATE\n-- @dax-interact: filter-target\n{group}";
+        Assert.False(QueryAnalyzer.AnalyzeQuery(query, null, DateModel).Capabilities.SingleQueryHighlight);
+
+        var request = new InteractionRequest(Highlights: [SinceJanuary]);
+        var automatic = Success(query, request, DateModel);
+        Assert.Equal("dualQuery", automatic.AppliedStrategy.HighlightMode);
+        Assert.Contains(automatic.Diagnostics, d => d.Code == "DAXR3012_HIGHLIGHT_FALLBACK");
+        Assert.Equal(query, automatic.Dax);
+        Assert.Contains($"CALCULATETABLE({group}, KEEPFILTERS(__ix_hl1))", automatic.HighlightDax);
+        Assert.DoesNotContain("__hl_N", automatic.HighlightDax);
+
+        var cached = Success(query, request with { BaselineCached = true }, DateModel);
+        Assert.Equal("highlightOnly", cached.AppliedStrategy.HighlightMode);
+        Assert.Contains($"CALCULATETABLE({group}, KEEPFILTERS(__ix_hl1))", cached.Dax);
+
+        var paired = DaxRewriter.Rewrite(query, request with { HighlightMode = "singleQuery" }, DateModel);
+        Assert.Equal("refused", paired.Status);
+        Assert.Null(paired.Dax);
+        Assert.Contains(paired.Diagnostics, d => d.Code == "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT");
+    }
+
+    [Theory]
     [InlineData("VAR G =", "VAR G = UNION(SUMMARIZECOLUMNS('T'[D]), SUMMARIZECOLUMNS('T'[K])) VAR unused =")]
     [InlineData("VAR G", "VAR unused = SUM('T'[X])\n-- @dax-interact: ignore-filters\nVAR G")]
     [InlineData("GROUPBY(G,", "GROUPBY(Missing,")]
