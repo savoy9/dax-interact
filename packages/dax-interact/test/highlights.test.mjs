@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { normalizeHighlightResult } from "dax-interact";
 
 const month = { name: "Month", type: "date" }, id = { name: "ID", hidden: true };
@@ -25,6 +27,24 @@ const dual = { appliedStrategy: { highlightMode: "dualQuery" }, table: baseline,
 const cached = { appliedStrategy: { highlightMode: "highlightOnly" }, table: subset,
   cachedBaseline: { id: "page-1", table: baseline }, expectedBaselineId: "page-1" };
 const normalize = input => normalizeHighlightResult({ ...options, ...input });
+
+test("TypeScript consumers retain baseline metadata on both visual tables", () => {
+  execFileSync(process.execPath, [fileURLToPath(import.meta.resolve("typescript/bin/tsc")),
+    "--noEmit", "--strict", "--skipLibCheck", "--module", "NodeNext",
+    fileURLToPath(new URL("./highlights.types.ts", import.meta.url))], { stdio: "inherit" });
+});
+
+test("singleQuery keeps declared __hl_ keys and measures but removes their paired projections", () => {
+  const columns = [{ name: "__hl_ID" }, { name: "__hl_Sales" }];
+  const input = {
+    appliedStrategy: { highlightMode: "singleQuery" },
+    table: { columns: [...columns, { name: "__hl___hl_Sales" }], rows: [[1, 30, 5]] },
+    groupingKeys: ["__hl_ID"], measures: [{ name: "__hl_Sales" }],
+  };
+  assert.deepEqual(normalizeHighlightResult(input), {
+    all: { columns, rows: [[1, 30]] }, highlighted: { columns, rows: [[1, 5]] }, matched: [true],
+  });
+});
 
 test("all strategies preserve baseline identity, order and metadata; only absent groups use replacements", () => {
   const before = structuredClone([single, dual, cached]);

@@ -6,21 +6,24 @@ export interface HighlightTable<C extends Column = Column> {
   rows: readonly (readonly unknown[])[];
 }
 
-type VisualTable<C extends Column> = { columns: C[]; rows: unknown[][] };
-export interface HighlightResult<C extends Column = Column> {
-  all: VisualTable<C>;
-  highlighted: VisualTable<C>;
+type VisualTable<T extends HighlightTable> = Omit<T, "columns" | "rows"> & {
+  columns: T["columns"][number][];
+  rows: unknown[][];
+};
+export interface HighlightResult<T extends HighlightTable = HighlightTable> {
+  all: VisualTable<T>;
+  highlighted: VisualTable<T>;
   /** Baseline-ordered membership, or null if no highlight is active. */
   matched: boolean[] | null;
 }
 
-export interface HighlightOptions<C extends Column = Column> {
+export interface HighlightOptions<T extends HighlightTable = HighlightTable, B extends HighlightTable = HighlightTable> {
   appliedStrategy: Pick<AppliedStrategy, "highlightMode">;
   /** Result of dax (the subset, not the baseline, for highlightOnly). */
-  table: HighlightTable<C>;
+  table: T;
   /** Result of highlightDax for dualQuery. */
   highlightTable?: HighlightTable;
-  cachedBaseline?: { id: string; table: HighlightTable<C> };
+  cachedBaseline?: { id: string; table: B };
   expectedBaselineId?: string;
   groupingKeys: readonly string[];
   measures: readonly { name: string; paired?: string; highlight?: string; missing?: 0 | null }[];
@@ -67,8 +70,16 @@ function indexRows(table: HighlightTable, role: string, keys: number[], measures
   return rows;
 }
 
+type CachedTable<O extends HighlightOptions> =
+  "cachedBaseline" extends keyof O ? NonNullable<O["cachedBaseline"]>["table"] : never;
+type Baseline<O extends HighlightOptions> =
+  O["appliedStrategy"] extends { highlightMode: "highlightOnly" } ? CachedTable<O> :
+  O["appliedStrategy"] extends { highlightMode?: "singleQuery" | "dualQuery" } ? O["table"] :
+  O["table"] | CachedTable<O>;
+
 /** Align host-executed results without loading WASM, executing queries or managing a cache. */
-export function normalizeHighlightResult<C extends Column>(options: HighlightOptions<C>): HighlightResult<C> {
+export function normalizeHighlightResult<O extends HighlightOptions>(options: O): HighlightResult<Baseline<O>>;
+export function normalizeHighlightResult(options: HighlightOptions): HighlightResult {
   const { appliedStrategy, table, highlightTable, cachedBaseline, expectedBaselineId, groupingKeys, measures, pairedPresence } = options;
   const mode = appliedStrategy?.highlightMode;
   if (!appliedStrategy || (mode != null && mode !== "singleQuery" && mode !== "dualQuery" && mode !== "highlightOnly"))
@@ -104,7 +115,8 @@ export function normalizeHighlightResult<C extends Column>(options: HighlightOpt
   });
   const baselineFields = [...keys, ...targets];
   const highlightFields = [...(paired ? baselineFields : sourceKeys), ...sources];
-  if (new Set(baselineFields).size !== baselineFields.length || new Set(highlightFields).size !== highlightFields.length)
+  const declared = new Set(baselineFields);
+  if (declared.size !== baselineFields.length || new Set(highlightFields).size !== highlightFields.length)
     throw new Error("Ambiguous mapping: grouping keys and measure columns must be distinct in each table.");
   if (pairedPresence !== undefined && (!paired || !Array.isArray(pairedPresence) || pairedPresence.length !== baseline.rows.length))
     throw new Error("pairedPresence requires one boolean per singleQuery row.");
@@ -114,11 +126,11 @@ export function normalizeHighlightResult<C extends Column>(options: HighlightOpt
   const aliases = new Set(paired ? sources : []);
   const keep = baseline.columns.map((_, i) => i).filter(i => !aliases.has(i));
   if (paired) {
-    const unmapped = keep.find(i => /^\[?__hl_/i.test(baseline.columns[i].name));
+    const unmapped = keep.find(i => !declared.has(i) && /^\[?__hl_/i.test(baseline.columns[i].name));
     if (unmapped !== undefined) throw new Error(`Unmapped paired column: ${baseline.columns[unmapped].name}.`);
   }
-  const all: VisualTable<C> = { ...baseline, columns: keep.map(i => baseline.columns[i]), rows: [] };
-  const highlighted: VisualTable<C> = { ...all, rows: [] };
+  const all: VisualTable<HighlightTable> = { ...baseline, columns: keep.map(i => baseline.columns[i]), rows: [] };
+  const highlighted: VisualTable<HighlightTable> = { ...all, rows: [] };
   const matched: boolean[] = [];
   const output = targets.map(i => keep.indexOf(i));
   for (const [key, row] of rows) {
