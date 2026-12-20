@@ -98,7 +98,7 @@ test("degraded results retain diagnostics; required bindings and highlights neve
   stopHighlight();
 });
 
-test("throwing state observers cannot interrupt a target refresh", async t => {
+test("throwing and rejecting state observers cannot interrupt a target refresh", async t => {
   const log = t.mock.method(console, "error", () => {});
   const client = new DaxClient();
   t.after(() => client.dispose());
@@ -106,6 +106,7 @@ test("throwing state observers cannot interrupt a target refresh", async t => {
   const target = { manager: managerFor(), targetId: "trend", query, client, execute: async dax => calls.push(dax) };
   t.after(registerFabricTarget(target, state => {
     states.push(state.status);
+    if (state.status === "ready") return Promise.reject(new Error("async observer"));
     throw new Error("observer");
   }));
   await settle();
@@ -212,6 +213,27 @@ test("React keeps one registration for inline queries and calls the latest inlin
   assert.equal(root.toJSON(), "ready");
   assert.equal(subscribe.mock.callCount(), 1);
   assert.deepEqual(calls, ["first", "second"]);
+  await act(async () => root.unmount());
+});
+
+test("React does not reuse a blank binding when its replacement is non-finite", async t => {
+  const manager = managerFor(), client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  await client.preload();
+  const calls = [];
+  function Trend({ value }) {
+    const query = {
+      dax: `EVALUATE SUMMARIZECOLUMNS(TREATAS(@Values, 'Products'[Product Name]), "Sales", [Net sales EUR])`,
+      parameters: { Values: { kind: "filterValues", column: fields.product, default: [value], onEmpty: "useDefault" } },
+    };
+    return useFabricTarget({ manager, targetId: "trend", client, query, execute: async dax => calls.push(dax) }).status;
+  }
+  let root;
+  await act(async () => { root = create(createElement(Trend, { value: null })); });
+  assert.equal(root.toJSON(), "ready");
+  await act(async () => root.update(createElement(Trend, { value: NaN })));
+  assert.equal(root.toJSON(), "refused");
+  assert.equal(calls.length, 1);
   await act(async () => root.unmount());
 });
 

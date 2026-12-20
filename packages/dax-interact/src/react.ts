@@ -8,7 +8,9 @@ export function useFabricTarget<T>(
 ): FabricTargetState<T> {
   const executor = useRef(execute);
   useCommitEffect(() => { executor.current = execute; }, [execute]);
-  const queryKey = JSON.stringify(query);
+  // JSON normally collapses invalid numeric bindings into valid DAX blanks.
+  const queryKey = JSON.stringify(query, (_, value) =>
+    typeof value === "number" && !Number.isFinite(value) ? { nonFinite: String(value) } : value);
   const options = useMemo(() => ({
     manager, targetId, client, query, execute: (dax: string) => executor.current(dax),
   }), [manager, targetId, client, queryKey]);
