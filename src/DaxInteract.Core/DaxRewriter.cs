@@ -134,6 +134,7 @@ public static class DaxRewriter
                 var parsed = request.StartAt is { } page && page.StateHash == hash
                     ? query.Writer.WithCursor(page) : query.Tree;
                 if (parsed.GetDiagnostics().Count != 0 || parsed.Root is not QueryCompilationUnitSyntax { Statements.Count: 1 } ||
+                    parsed.Text.Text.Contains('@') &&
                     parsed.Root.DescendantNodes().OfType<PrefixUnaryExpressionSyntax>().Any(p => p.OperatorToken.Text == "@"))
                     throw new Refusal("Rewritten query failed syntax validation.", "DAXR2099_OUTPUT", plan.Evaluate);
                 if (plan.Evaluate!.StartAt is not null && request.StartAt is null &&

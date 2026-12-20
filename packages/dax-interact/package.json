@@ -1,0 +1,26 @@
+{
+  "name": "dax-interact",
+  "version": "0.1.0",
+  "type": "module",
+  "files": ["dist"],
+  "exports": {
+    ".": "./dist/index.js",
+    "./build": "./dist/build.js",
+    "./_framework/*": "./dist/_framework/*"
+  },
+  "scripts": {
+    "wasm": "dotnet publish ../../src/DaxInteract.Wasm -c Release -o ./obj/publish && node copy-runtime.mjs",
+    "build": "npm run wasm && tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "bench": "node test/bench.mjs"
+  },
+  "peerDependencies": {
+    "@microsoft/fabric-interaction-manager": "1.5.0"
+  },
+  "devDependencies": {
+    "@microsoft/fabric-interaction-manager": "1.5.0",
+    "@types/node": "^22.0.0",
+    "typescript": "~5.9.3"
+  }
+}

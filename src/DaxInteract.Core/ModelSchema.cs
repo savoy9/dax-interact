@@ -37,7 +37,7 @@ public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Rel
                 _ => bool.Parse(value)
             } : fallback;
 
-        return new(
+        var schema = new ModelSchema(
             Rows(tables).Select(r => new ModelTable(r["Name"], Flag(r, "IsHidden"),
                 Flag(r, "IsCalculationGroup", r.ContainsKey("CalculationGroupPrecedence")))).ToArray(),
             Rows(columns).Select(r => new ModelColumn(r["Table"], r["Name"], r.GetValueOrDefault("DataType"),
@@ -47,6 +47,9 @@ public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Rel
                 r.GetValueOrDefault("CrossFilteringBehavior") ?? r.GetValueOrDefault("CrossFilterBehavior", "oneDirection"),
                 Flag(r, "IsActive", true))).ToArray(),
             Rows(measures).Select(r => new ModelMeasure(r["Table"], r["Name"])).ToArray(), caseSensitive, collation);
+        // Reject inconsistent view snapshots before a client caches them.
+        _ = new ModelIndex(schema);
+        return schema;
     }
 }
 

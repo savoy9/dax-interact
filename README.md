@@ -18,6 +18,32 @@ $cli = 'src\DaxInteract.Cli\bin\Release\net9.0\dax-interact.exe'
 
 The local feed contains the unmodified MIT-licensed [Semanticus.Dax 0.15.0 release](https://github.com/tenfingerseddy/dax-parser/releases/tag/v0.15.0) by Kane Snyder and its SHA256SUMS. Other packages use `azure-default`; change that source to an accessible NuGet mirror outside this environment. Core targets net8.0 with AOT and trim analyzers. Publishing the net9.0 CLI with `dotnet publish src\DaxInteract.Cli -c Release -r win-x64 -p:PublishAot=true` requires the Visual Studio C++ desktop workload.
 
+## Browser WASM and TypeScript
+
+See the [ESM package guide](packages/dax-interact/README.md) for deployment, Fabric integration, schema hydration and build checks. Build the solution in Release first to include CLI parity in the Node tests. The .NET 9 WebAssembly SDK restores the browser runtime from NuGet; the managed assemblies are fully trimmed, without native relinking or AOT. No global `wasm-tools` installation is needed.
+
+```powershell
+Set-Location packages\dax-interact
+npm ci
+npm run typecheck
+npm run build
+npm test
+npm run bench
+```
+
+On Windows with Node 22.24.0 and SDK 9.0.321, a local-file cold `preload()` took 123.5 ms, excluding network transfer and first query preparation. The runtime and managed assets totaled 5,327,364 bytes raw, 2,075,203 gzip and 1,702,160 Brotli (compressed per file). A sample of 200 prepared cross-filter calls per fixture after 50 warm-ups each, including JS/JSON interop and output validation, yielded these wall-clock p95s:
+
+| SpaceParts fixture | p95 (ms) |
+| --- | ---: |
+| 02-pbi-style | 3.731 |
+| 03-round-1 | 1.877 |
+| 04-round-2 | 1.887 |
+| invoice-kpis | 1.253 |
+| invoice-lines | 1.952 |
+| nonvisual-grain | 1.753 |
+
+The 2 ms target was missed on `02-pbi-style`. These are measurements, not guarantees; run the benchmark on your target hardware.
+
 ## Integration
 
 ```csharp

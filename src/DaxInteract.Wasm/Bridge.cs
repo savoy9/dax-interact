@@ -1,0 +1,48 @@
+using System.Runtime.InteropServices.JavaScript;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using DaxInteract.Core;
+
+namespace DaxInteract.Wasm;
+
+public static partial class Bridge
+{
+    private static readonly PreparedQueryRegistry Registry = new();
+    private static readonly DaxJsonContext Json = DaxJsonContext.Default;
+
+    public static void Main() { }
+
+    private static T Read<T>(string json, JsonTypeInfo<T> type) =>
+        JsonSerializer.Deserialize(json, type) ?? throw new JsonException("Expected a non-null document.");
+
+    private static QueryConfig? Config(string? json) => json is null ? null : Read(json, Json.QueryConfig);
+    private static ModelSchema? Schema(string? json) => json is null ? null : Read(json, Json.ModelSchema);
+
+    [JSExport]
+    public static string PrepareQuery(string dax, string? configJson, string? schemaJson) =>
+        JsonSerializer.Serialize(Registry.PrepareQuery(dax, Config(configJson), Schema(schemaJson)), Json.PreparedQuery);
+
+    [JSExport]
+    public static string RewritePrepared(int handle, string requestJson) =>
+        JsonSerializer.Serialize(Registry.RewritePrepared(handle, Read(requestJson, Json.InteractionRequest)), Json.RewriteResult);
+
+    [JSExport]
+    public static bool ReleaseQuery(int handle) => Registry.Release(handle);
+
+    [JSExport]
+    public static string Rewrite(string dax, string requestJson, string? schemaJson) =>
+        JsonSerializer.Serialize(DaxRewriter.Rewrite(dax, Read(requestJson, Json.InteractionRequest), Schema(schemaJson)), Json.RewriteResult);
+
+    [JSExport]
+    public static string AnalyzeQuery(string dax, string? configJson, string? schemaJson) =>
+        JsonSerializer.Serialize(QueryLinter.Check(dax, Config(configJson), Schema(schemaJson)), Json.QueryAnalysis);
+
+    [JSExport]
+    public static string BuildSchemaFromInfoViews(string tablesJson, string columnsJson, string relationshipsJson,
+        string measuresJson, bool caseSensitive, string? collation)
+    {
+        var schema = ModelSchema.FromInfoViews(Read(tablesJson, Json.JsonElement), Read(columnsJson, Json.JsonElement),
+            Read(relationshipsJson, Json.JsonElement), Read(measuresJson, Json.JsonElement), caseSensitive, collation);
+        return JsonSerializer.Serialize(schema, Json.ModelSchema);
+    }
+}

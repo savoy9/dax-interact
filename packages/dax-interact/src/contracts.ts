@@ -1,0 +1,78 @@
+export interface ModelTable { name: string; isHidden?: boolean; isCalculationGroup?: boolean }
+export interface ModelColumn {
+  table: string; name: string; dataType?: string; sortByColumn?: string; isKey?: boolean; isHidden?: boolean;
+}
+export interface ModelMeasure { table: string; name: string }
+export interface Relationship {
+  fromTable: string; fromColumn: string; toTable: string; toColumn: string;
+  fromCardinality?: string; toCardinality?: string; crossFilterBehavior?: string; isActive?: boolean;
+}
+export interface ModelSchema {
+  tables: ModelTable[]; columns: ModelColumn[]; relationships: Relationship[]; measures: ModelMeasure[];
+  caseSensitive?: boolean; collation?: string;
+}
+
+export interface Field { table: string; column: string; dataType?: string }
+export type Scalar = string | number | boolean | null;
+export type Values = readonly (Scalar | readonly Scalar[])[];
+type Direction = "asc" | "desc";
+type Target = { column: Field } | { columns: readonly Field[] };
+type DatePart = "year" | "semester" | "quarter" | "month" | "day" | "weekday" | "hour" | "minute" | "second";
+export type Predicate = {
+  mode?: "keepFilters" | "replace" | "nonVisual";
+  parameter?: string;
+  groupOnKeys?: readonly Field[];
+} & (
+  | ({ kind: "set"; operator?: "in" | "notIn" | "tupleSet"; values: Values } & Target)
+  | { kind: "range"; column: Field; lower?: Scalar; upper?: Scalar; includeLower?: boolean; includeUpper?: boolean }
+  | { kind: "blank"; column: Field; operator: "isBlank" | "isNotBlank" }
+  | ({ kind: "text"; column: Field; operator: "equals" | "contains" | "startsWith"; caseSensitive?: boolean }
+      & ({ value: string } | { terms: readonly string[]; match: "any" | "all"; negated?: boolean }))
+  | ({ kind: "datePart"; column: Field; part: DatePart } & ({ value: number } | { values: readonly number[] }))
+  | { kind: "topN"; rankingFields: readonly Field[]; count: number; direction?: Direction; orderBy: string;
+      incomingFilters?: readonly Predicate[]; breakTies?: boolean }
+  | { kind: "anyOf"; columns: readonly Field[]; alternatives: readonly (readonly Predicate[])[] }
+);
+
+export type Binding = { onEmpty?: "elide" | "useDefault" | "error" } & (
+  | ({ kind: "filterValues"; default?: Values } & Target)
+  | { kind: "filterTable" | "filterSlot"; column?: Field; columns?: readonly Field[]; default?: Predicate | Values }
+  | { kind: "scalar"; column?: Field; default?: Scalar }
+);
+export interface QueryConfig { parameters?: Record<string, Binding> }
+export interface InteractiveQuery extends QueryConfig { dax: string; defaultDax?: string }
+export function defineInteractiveQuery<const Q extends InteractiveQuery>(query: Q): Q { return query; }
+export type SortKey = ({ alias: string } | { column: Field }) & { direction?: Direction };
+export interface Cursor { values: readonly Scalar[]; stateHash: string }
+export interface InteractionRequest {
+  filters?: readonly Predicate[]; highlights?: readonly Predicate[];
+  highlightMode?: "auto" | "singleQuery" | "dualQuery" | "highlightOnly"; baselineCached?: boolean;
+  orderBy?: readonly SortKey[]; startAt?: Cursor;
+  parameters?: Record<string, Scalar | Values | Predicate>; config?: QueryConfig;
+}
+export interface SourceSpan { line: number; col: number; length: number }
+export interface Diagnostic {
+  code: string; severity: "error" | "warning" | "info"; span: SourceSpan; message: string; fixHint: string;
+}
+export interface Capabilities {
+  crossFilter: boolean; singleQueryHighlight: boolean; dynamicSort: boolean; topNPaging: boolean;
+}
+export interface VariableAnalysis { name: string; classification: string; tables: string[] }
+export interface QueryAnalysis {
+  tier: "Canonical" | "Hybrid" | "Parameterized" | "Incompatible";
+  capabilities: Capabilities; variables: VariableAnalysis[]; diagnostics: Diagnostic[];
+}
+export interface TimingMetrics {
+  wasmBootMs: number; schemaWaitMs: number; prepareMs: number; rewriteMs: number; totalMs: number;
+}
+export interface PreparedQuery { handle: number; analysis: QueryAnalysis; metrics: TimingMetrics }
+export interface AppliedStrategy {
+  highlightMode?: InteractionRequest["highlightMode"]; usedSchema: boolean; boundParameters: string[]; injectedSites: number;
+}
+export type RewriteResult = {
+  appliedStrategy: AppliedStrategy; diagnostics: Diagnostic[]; metrics: TimingMetrics;
+} & (
+  | { status: "refused"; dax?: never; highlightDax?: never; stateHash?: never }
+  | { status: "ok" | "degraded"; dax: string; highlightDax?: string; stateHash?: string }
+);
+export interface CheckResult { path: string; analysis: QueryAnalysis }

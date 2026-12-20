@@ -4,7 +4,7 @@ using static Semanticus.Dax.Syntax.DaxSyntaxFacts;
 
 namespace DaxInteract.Core;
 
-public sealed record Field(string Table, string Column)
+public sealed record Field(string Table, string Column, string? DataType = null)
 {
     internal string Dax => QuoteTableName(Table) + QuoteBracketedName(Column);
     internal bool Matches(Field other) => Names.Equal(Table, other.Table) && Names.Equal(Column, other.Column);
@@ -15,7 +15,9 @@ public sealed record Predicate(string Kind, Field? Column = null, string? Operat
     JsonElement? Lower = null, JsonElement? Upper = null, bool IncludeLower = true, bool IncludeUpper = true,
     bool CaseSensitive = false, string? Part = null, int Count = 0, string Direction = "desc",
     string? OrderBy = null, Field[]? RankingFields = null, Predicate[]? IncomingFilters = null,
-    Field[]? GroupOnKeys = null, string Mode = "keepFilters", string? Parameter = null)
+    Field[]? GroupOnKeys = null, string Mode = "keepFilters", string? Parameter = null,
+    Predicate[][]? Alternatives = null, string[]? Terms = null, string Match = "any",
+    bool Negated = false, bool BreakTies = false)
 {
     internal Field[] Fields => GroupOnKeys is { Length: > 0 } ? GroupOnKeys :
         RankingFields is { Length: > 0 } ? RankingFields :
