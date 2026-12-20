@@ -6,7 +6,7 @@ ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does n
 
 ### Vite
 
-Add the runtime plugin to `vite.config.ts` with Vite `^8.3.4`. Vite is an optional peer: Node and manual hosting do not require it. The runtime plugin is independent of the `daxPlugin` query checks below.
+Add the runtime plugin to `vite.config.ts` with Vite 6, 7 or 8. Vite is an optional peer: Node and manual hosting do not require it. The runtime plugin is independent of the `daxPlugin` query checks below.
 
 ```ts
 import { defineConfig } from "vite";
@@ -18,7 +18,7 @@ export default defineConfig({
 });
 ```
 
-Use `new DaxClient()` or the exported `preload()` without a `runtimeUrl` or a `public` directory. In development the plugin serves the installed SDK's runtime. `vite build` emits one content-versioned `_framework` tree with the original loader, boot metadata and referenced assets. Deploy the entire output under the configured `base`, not under each client-side route. Rebuild after upgrading the SDK. If the plugin reports missing or mismatched files, reinstall `dax-interact` or rebuild the local SDK with `npm run build`.
+Use `new DaxClient()` or the exported `preload()` without a `runtimeUrl` or a `public` directory. In development the plugin serves the installed SDK's runtime. `vite build` emits one content-versioned `_framework` tree with the original loader, boot metadata and referenced assets. Deploy the entire output under the configured `base`, not under each client-side route. After upgrading the SDK, restart the dev server and rebuild for production. If the plugin reports missing or mismatched files, reinstall `dax-interact` or rebuild the local SDK with `npm run build`.
 
 See the [minimal Vite app](test/vite) for a parameterized rewrite. The browser test uses an installed Google Chrome via `playwright-core` and runs the app in development and static preview at `/` and `/demo/`.
 

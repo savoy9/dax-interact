@@ -7,7 +7,7 @@ import { runtimeFiles } from "./runtime-files.js";
 
 const directory = fileURLToPath(new URL("./_framework/", import.meta.url));
 const integrityPath = fileURLToPath(new URL("./runtime-integrity.json", import.meta.url));
-const urlModule = realpathSync(new URL("./runtime-url.js", import.meta.url));
+const urlModule = realpathSync.native(new URL("./runtime-url.js", import.meta.url));
 
 function readRuntime() {
   try {
@@ -58,8 +58,8 @@ export function daxRuntime(): Plugin {
     load(id, options) {
       const path = id.split("?")[0];
       if (options?.ssr || !path.endsWith("/runtime-url.js") || !isAbsolute(path)) return;
-      // Vite may preserve the SDK symlink even when Node resolved the plugin to its real path.
-      if (existsSync(path) && realpathSync(path) === urlModule) return `export const defaultRuntimeUrl = () => ${url};`;
+      // Match Node's SDK even when Vite preserves a symlink or uses different Windows drive casing.
+      if (existsSync(path) && realpathSync.native(path) === urlModule) return `export const defaultRuntimeUrl = () => ${url};`;
     },
   };
 }

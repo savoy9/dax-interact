@@ -25,7 +25,8 @@ function fixture(t) {
   const installed = join(root, "node_modules/dax-interact");
   mkdirSync(installed, { recursive: true });
   for (const path of ["package.json", "dist"]) cpSync(join(sdk, path), join(installed, path), { recursive: true });
-  return { root, framework: join(installed, "dist/_framework"), logLevel: "error" };
+  // Avoid background PostCSS config discovery racing fixture teardown after a failed build on Vite 6.
+  return { root, framework: join(installed, "dist/_framework"), logLevel: "error", css: { postcss: {} } };
 }
 
 function assertRewrite(result) {
@@ -86,9 +87,11 @@ test("Vite replaces the fallback URL for a linked SDK with preserveSymlinks", as
   const linked = join(root, "linked-sdk");
   renameSync(installed, linked);
   symlinkSync(linked, installed, "junction");
-  const { output } = await build({ root, logLevel: "error", resolve: { preserveSymlinks: true }, build: { write: false } });
-  const loader = output.find(file => file.fileName.endsWith("/dotnet.js"));
-  assert.ok(output.some(file => file.type === "chunk" && file.code.includes(loader.fileName)));
+  for (const appRoot of new Set([root, root.replace(/^[A-Z]:/, drive => drive.toLowerCase())])) {
+    const { output } = await build({ root: appRoot, logLevel: "error", resolve: { preserveSymlinks: true }, build: { write: false } });
+    const loader = output.find(file => file.fileName.endsWith("/dotnet.js"));
+    assert.ok(output.some(file => file.type === "chunk" && file.code.includes(loader.fileName)), appRoot);
+  }
 });
 
 test("Vite rejects a substituted loader or incomplete boot manifest before serving or emitting", async t => {
