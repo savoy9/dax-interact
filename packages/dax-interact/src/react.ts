@@ -1,19 +1,30 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { InteractiveQuery } from "./contracts.js";
 import { projectConfig } from "./json.js";
 import { registerFabricTarget, type FabricTargetOptions, type FabricTargetState } from "./target.js";
 
 const useCommitEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
+
+function registrationKey(query: string | InteractiveQuery) {
+  if (typeof query === "string") return JSON.stringify(query);
+  const { dax, defaultDax } = query;
+  try {
+    // JSON normally collapses invalid numeric bindings into valid DAX blanks.
+    return JSON.stringify({ dax, defaultDax, ...projectConfig(query, false) }, (_, value) =>
+      typeof value === "number" && !Number.isFinite(value) ? { nonFinite: String(value) } : value);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    // Keep malformed inline bindings stable and let DaxClient report the refusal.
+    return JSON.stringify({ dax, defaultDax, invalid: error.message });
+  }
+}
 
 export function useFabricTarget<T>(
   { manager, targetId, client, query, execute }: FabricTargetOptions<T>,
 ): FabricTargetState<T> {
   const executor = useRef(execute);
   useCommitEffect(() => { executor.current = execute; }, [execute]);
-  // JSON normally collapses invalid numeric bindings into valid DAX blanks.
-  const queryKey = JSON.stringify(typeof query === "string" ? query : {
-    dax: query.dax, defaultDax: query.defaultDax, ...projectConfig(query),
-  }, (_, value) =>
-    typeof value === "number" && !Number.isFinite(value) ? { nonFinite: String(value) } : value);
+  const queryKey = registrationKey(query);
   const options = useMemo(() => ({
     manager, targetId, client, query, execute: (dax: string) => executor.current(dax),
   }), [manager, targetId, client, queryKey]);

@@ -259,19 +259,45 @@ test("React ignores circular and bigint query metadata without reloading", async
   await act(async () => root.unmount());
 });
 
+test("React sees empty defaults even when array toJSON hides the change", async t => {
+  const client = new DaxClient({ schema }), manager = managerFor(), calls = [];
+  t.after(() => client.dispose());
+  await client.preload();
+  function Trend({ values }) {
+    const template = {
+      dax: `EVALUATE SUMMARIZECOLUMNS(TREATAS(@Values, 'Products'[Product Name]), "Sales", [Net sales EUR])`,
+      defaultDax: query,
+      parameters: { Values: { kind: "filterValues", column: fields.product, onEmpty: "useDefault",
+        default: Object.assign(values, { toJSON: () => [] }) } },
+    };
+    return useFabricTarget({ manager, targetId: "trend", client, query: template, execute: async dax => calls.push(dax) }).status;
+  }
+  let root;
+  await act(async () => { root = create(createElement(Trend, { values: ["Bike"] })); });
+  assert.equal(root.toJSON(), "ready");
+  await act(async () => root.update(createElement(Trend, { values: [] })));
+  assert.equal(root.toJSON(), "refused");
+  assert.deepEqual(calls, [query]);
+  await act(async () => root.unmount());
+});
+
 test("React lets the client refuse invalid ranking defaults instead of throwing during render", async t => {
   const client = new DaxClient({ schema }), manager = managerFor();
   t.after(() => client.dispose());
   await client.preload();
   const rank = { kind: "topN", count: 0, rankingFields: [fields.product], orderBy: "[Net sales EUR]" };
-  const query = { dax: `EVALUATE SUMMARIZECOLUMNS(@Filter, "Sales", [Net sales EUR])`,
-    parameters: { Filter: { kind: "filterTable", default: rank, onEmpty: "useDefault" } } };
-  function Trend() {
+  function Trend({ value }) {
+    const query = { dax: `EVALUATE SUMMARIZECOLUMNS(@Filter, "Sales", [Net sales EUR])`,
+      parameters: { Filter: { kind: "filterTable", column: fields.product, default: value, onEmpty: "useDefault" } } };
     return useFabricTarget({ manager, targetId: "trend", client, query, execute: async dax => dax }).status;
   }
   let root;
-  await act(async () => { root = create(createElement(Trend)); });
+  await act(async () => { root = create(createElement(Trend, { value: rank })); });
   assert.equal(root.toJSON(), "refused");
+  await act(async () => root.update(createElement(Trend, { value: { ...rank, count: 1, rankingFields: undefined } })));
+  assert.equal(root.toJSON(), "refused");
+  await act(async () => root.update(createElement(Trend, { value: ["Bike"] })));
+  assert.equal(root.toJSON(), "ready");
   await act(async () => root.unmount());
 });
 
