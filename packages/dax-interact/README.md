@@ -20,6 +20,8 @@ export default defineConfig({
 
 Use `new DaxClient()` or the exported `preload()` without a `runtimeUrl` or a `public` directory. In development the plugin serves the installed SDK's runtime. `vite build` emits one content-versioned `_framework` tree with the original loader, boot metadata and referenced assets. Deploy the entire output under the configured `base`, not under each client-side route. After upgrading the SDK, restart the dev server and rebuild for production. If the plugin reports missing or mismatched files, reinstall `dax-interact` or rebuild the local SDK with `npm run build`.
 
+If a backend serves your page from another origin, configure Vite with `server: { cors: { origin: ["https://app.example"], credentials: true } }`, replacing the example with your trusted page origin. The .NET loader requests `blazor.boot.json` with credentials, so a wildcard origin or `cors: true` alone won't work. The plugin uses Vite's policy without widening it.
+
 See the [minimal Vite app](test/vite) for a parameterized rewrite. The browser test uses an installed Google Chrome via `playwright-core` and runs the app in development and static preview at `/` and `/demo/`.
 
 ### Manual hosting and other environments

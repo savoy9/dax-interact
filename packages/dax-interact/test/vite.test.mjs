@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import {
   appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync,
   rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -77,6 +79,47 @@ test("Vite serves and builds one matching runtime independent of the app route",
       } finally {
         await server.close();
       }
+    }
+  }
+});
+
+test("Vite applies server.cors to development runtime assets", async t => {
+  const { framework, ...config } = fixture(t);
+  const { output } = await build({ ...config, build: { write: false } });
+  const loader = output.find(file => file.fileName.endsWith("/dotnet.js")).fileName;
+  const backend = createHttpServer((_, res) => {
+    res.setHeader("Content-Type", "text/html");
+    res.end("<title>Backend</title>");
+  }).listen(0, "127.0.0.1");
+  t.after(() => backend.close());
+  await once(backend, "listening");
+  const allowed = `http://127.0.0.1:${backend.address().port}`;
+  for (const cors of [{ origin: [allowed], credentials: true }, false]) {
+    const server = await (await createServer({ ...config, base: "/demo/", server: { host: "127.0.0.1", port: 0, cors } })).listen();
+    try {
+      const url = new URL(loader, server.resolvedUrls.local[0]);
+      for (const name of ["dotnet.js", "blazor.boot.json", "DaxInteract.Wasm.wasm"]) {
+        const response = await fetch(new URL(name, url), { headers: { Origin: allowed } });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("access-control-allow-origin"), cors ? allowed : null);
+        assert.equal(response.headers.get("access-control-allow-credentials"), cors ? "true" : null);
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), readFileSync(join(framework, name)));
+      }
+      const denied = await fetch(url, { headers: { Origin: "https://other.example" } });
+      assert.equal(denied.headers.get("access-control-allow-origin"), null);
+      await denied.arrayBuffer();
+      if (cors) {
+        const browser = await chromium.launch({ channel: "chrome" });
+        t.after(() => browser.close());
+        const page = await browser.newPage();
+        await page.goto(allowed);
+        assertRewrite(await page.evaluate(async base => {
+          const { rewrite } = await import(base + "rewrite.js");
+          return rewrite();
+        }, server.resolvedUrls.local[0]));
+      }
+    } finally {
+      await server.close();
     }
   }
 });
