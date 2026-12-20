@@ -91,7 +91,13 @@ The host executes only `ok` or `degraded` rewrites. Inspect `state.rewrite`
 for diagnostics, including on `refused` (no execution). Active highlights,
 invalid selections and host failures produce `error`, never a fallback query.
 New selections and teardown suppress stale results and errors; they don't
-cancel a host request already in flight.
+cancel a host request already in flight. Only the latest selection enters
+the engine after WASM startup or schema hydration. An eligible clear still
+bypasses both waits. Observer exceptions are logged without stopping the load.
+
+`client.rewrite(query, request, signal)` accepts an optional `AbortSignal`.
+It checks for cancellation before starting and again before preparing or
+rewriting after a wait. Cancellation does not stop shared startup or hydration.
 
 Initial load and clear use the normal bypass when eligible. Otherwise
 `client.rewrite` reuses the client's prepared plan keyed by DAX and bindings;
@@ -103,9 +109,11 @@ users of that model are finished.
 ### React
 
 With React 18 or 19, use the same `target` options **instead of** registering
-manually. Keep the manager, client, query definition and executor stable
-between renders. Replacing any of them or `targetId` starts a fresh load;
-unmounting unsubscribes automatically.
+manually. Keep the manager and client stable between renders. Changing either,
+`targetId`, or the serialized query content starts a fresh load. Inline query
+objects and `execute` callbacks are fine: the hook uses the latest committed
+executor without reloading just because its identity changed. Unmounting
+unsubscribes automatically.
 
 ```tsx
 import { useFabricTarget } from "dax-interact/react";

@@ -98,6 +98,60 @@ test("degraded results retain diagnostics; required bindings and highlights neve
   stopHighlight();
 });
 
+test("throwing state observers cannot interrupt a target refresh", async t => {
+  const log = t.mock.method(console, "error", () => {});
+  const client = new DaxClient();
+  t.after(() => client.dispose());
+  const calls = [], states = [];
+  const target = { manager: managerFor(), targetId: "trend", query, client, execute: async dax => calls.push(dax) };
+  t.after(registerFabricTarget(target, state => {
+    states.push(state.status);
+    throw new Error("observer");
+  }));
+  await settle();
+  assert.deepEqual(calls, [query]);
+  assert.deepEqual(states, ["loading", "ready"]);
+  assert.equal(log.mock.callCount(), 2);
+});
+
+for (const wait of ["startup", "hydration"]) {
+  test(`only the latest selection rewrites after ${wait}; clear and host execution never block it`, async t => {
+    const gate = Promise.withResolvers(), host = Promise.withResolvers();
+    const metrics = [], calls = [];
+    const client = new DaxClient({
+      onMetrics: m => metrics.push(m),
+      executeQuery: async () => { await gate.promise; throw new Error("schema unavailable"); },
+    });
+    t.after(() => client.dispose());
+    if (wait === "hydration") await client.preload();
+    else {
+      const preload = client.preload.bind(client);
+      t.mock.method(client, "preload", async () => { await gate.promise; await preload(); });
+    }
+    const pending = wait === "hydration" ? client.hydrateInBackground() : client.preload();
+    const manager = managerFor();
+    select(manager, "Bike");
+    t.after(registerFabricTarget({ manager, targetId: "trend", query, client, execute(dax) {
+      calls.push(dax);
+      return host.promise;
+    } }, () => {}));
+    await settle();
+    manager.clearSource("products");
+    await settle();
+    assert.deepEqual(calls, [query]);
+    select(manager, "Helmet");
+    await settle();
+    select(manager, "Shoes");
+    gate.resolve();
+    await pending;
+    await settle();
+    assert.equal(calls.length, 2);
+    assert.match(calls[1], /"Shoes"/);
+    assert.equal(metrics.length, 2, "one bypass and one prepared rewrite");
+    host.resolve();
+  });
+}
+
 test("rapid changes skip stale rewrites and suppress late host results and errors, including after remount", async t => {
   const client = new DaxClient({ schema });
   t.after(() => client.dispose());
@@ -137,6 +191,28 @@ test("rapid changes skip stale rewrites and suppress late host results and error
   assert.equal(results[1].status, "error");
   assert.equal(results[1].error, failure);
   remounted();
+});
+
+test("React keeps one registration for inline queries and calls the latest inline executor", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  await client.preload();
+  const manager = managerFor(), calls = [];
+  const subscribe = t.mock.method(manager, "subscribeTarget");
+  function Trend({ label }) {
+    assert.ok(subscribe.mock.callCount() < 5, "repeated registration loop");
+    const state = useFabricTarget({ manager, targetId: "trend", client, query: { dax: query },
+      execute: async dax => { calls.push(label); return dax; } });
+    return state.status;
+  }
+  let root;
+  await act(async () => { root = create(createElement(Trend, { label: "first" })); });
+  await act(async () => root.update(createElement(Trend, { label: "second" })));
+  await act(async () => select(manager, "Bike"));
+  assert.equal(root.toJSON(), "ready");
+  assert.equal(subscribe.mock.callCount(), 1);
+  assert.deepEqual(calls, ["first", "second"]);
+  await act(async () => root.unmount());
 });
 
 test("React replaces the registration on template and model changes and unsubscribes on unmount", async t => {

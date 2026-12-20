@@ -1,5 +1,6 @@
 import type { Binding, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
 import { configJson, requestJson, schemaJson } from "./json.js";
+import { notify } from "./notify.js";
 
 interface Bridge {
   PrepareQuery(dax: string, config: string | null, schema: string | null): string;
@@ -67,11 +68,6 @@ function decode<T>(json: string): T {
   const result = JSON.parse(json);
   if (result.status === "refused") throw new DaxInputError(result);
   return result;
-}
-
-function notify<T>(observer: ((value: T) => void) | undefined, value: T) {
-  try { observer?.(value); }
-  catch (error) { console.error("dax-interact observer failed", error); }
 }
 
 // Skip quoted text, bracketed identifiers and DAX comments (including @dax-interact hints).
@@ -241,7 +237,8 @@ export class DaxClient {
     return this.finish({ ...entry.current!, handle: entry.handle }, timing, start);
   }
 
-  async rewrite(query: Query | number, request: InteractionRequest = {}): Promise<RewriteResult> {
+  async rewrite(query: Query | number, request: InteractionRequest = {}, signal?: AbortSignal): Promise<RewriteResult> {
+    signal?.throwIfAborted();
     this.checkOpen();
     const start = now(), timing = metrics();
     const settings = request.config;
@@ -257,6 +254,7 @@ export class DaxClient {
         appliedStrategy: { usedSchema: false, boundParameters: Object.keys(base.parameters ?? {}), injectedSites: 0 } }, timing, start);
     }
     const bridge = await this.ready(timing);
+    signal?.throwIfAborted();
     this.checkOpen();
     const run = (handle: number): RewriteResult => {
       const before = now();

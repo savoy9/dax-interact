@@ -1,6 +1,7 @@
 import type { InteractionManager } from "@microsoft/fabric-interaction-manager";
 import type { InteractiveQuery, RewriteResult } from "./contracts.js";
 import { fromFabric } from "./fabric.js";
+import { notify } from "./notify.js";
 import type { DaxClient } from "./runtime.js";
 
 export interface FabricTargetOptions<T> {
@@ -23,18 +24,19 @@ export function registerFabricTarget<T>(
   { manager, targetId, client, query, execute }: FabricTargetOptions<T>,
   onState: (state: FabricTargetState<T>) => void,
 ): () => void {
-  let generation = 0;
+  let current: AbortController | undefined;
 
-  async function load(id: number): Promise<void> {
-    onState({ status: "loading" });
+  async function load(signal: AbortSignal): Promise<void> {
+    notify(onState, { status: "loading" });
+    if (signal.aborted) return;
     let executed: Executable | undefined;
     let result: FabricTargetState<T>;
     try {
       const state = manager.getTargetState(targetId);
       if (state.highlight) throw new Error("Fabric DAX targets support filtering, not cross-highlighting.");
       // Passing the template preserves the cold bypass and uses the client's shared prepared-plan cache.
-      const rewrite = await client.rewrite(query, fromFabric(manager.configuration.fields, state));
-      if (id !== generation) return;
+      const rewrite = await client.rewrite(query, fromFabric(manager.configuration.fields, state), signal);
+      if (signal.aborted) return;
       if (rewrite.status === "refused") {
         result = { status: "refused", rewrite };
       } else {
@@ -44,17 +46,19 @@ export function registerFabricTarget<T>(
     } catch (error) {
       result = { status: "error", error, rewrite: executed };
     }
-    if (id === generation) onState(result);
+    if (!signal.aborted) notify(onState, result);
   }
 
   function refresh() {
-    void load(++generation).catch(error => console.error("dax-interact observer failed", error));
+    current?.abort();
+    current = new AbortController();
+    void load(current.signal);
   }
 
   const unsubscribe = manager.subscribeTarget(targetId, refresh);
   refresh();
   return () => {
-    generation++;
+    current?.abort();
     unsubscribe();
   };
 }
