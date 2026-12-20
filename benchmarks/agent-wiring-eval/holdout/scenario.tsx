@@ -42,6 +42,7 @@ test("SpaceParts Overview and Detail interactions", async () => {
   };
   const selected = (name: string) => Array.from(list(name).selectedOptions, option => option.value);
   const busy = () => screen.getByRole("main").getAttribute("aria-busy");
+  const rows = (pattern: RegExp) => screen.getAllByText(pattern).map(row => row.textContent);
   const output = (name: string, key: string) =>
     expect(screen.getByLabelText(name).textContent).toBe(String(latest.get(key)));
 
@@ -56,8 +57,9 @@ test("SpaceParts Overview and Detail interactions", async () => {
       if (drill) {
         screen.getByRole("heading", { name: `Detail: ${drill.value}` });
         expect(screen.queryByRole("combobox")).toBeNull();
-        screen.getByText(`INV-101: ${latest.get("Invoice:INV-101")}`);
-        screen.getByText(`INV-102: ${latest.get("Invoice:INV-102")}`);
+        expect(rows(/^INV-\d+: /)).toEqual(
+          ["INV-101", "INV-102"].map(id => `${id}: ${latest.get(`Invoice:${id}`)}`),
+        );
         output("Detail total", "Total:Sales");
       } else {
         expect(screen.queryByLabelText("Detail total")).toBeNull();
@@ -74,9 +76,9 @@ test("SpaceParts Overview and Detail interactions", async () => {
             expect(bar.textContent?.trim()).toBe(`${label}: ${latest.get(`${group}:${label}`)}`);
           }
         }
-        for (const month of ["2022-06", "2022-07"]) {
-          screen.getByText(`${month}: ${latest.get(`Trend:${month}`)}`);
-        }
+        expect(rows(/^2022-\d\d: /)).toEqual(
+          ["2022-06", "2022-07"].map(month => `${month}: ${latest.get(`Trend:${month}`)}`),
+        );
         output("Sales", "KPI:Sales");
         output("Budget", "KPI:Budget");
       }
