@@ -45,6 +45,8 @@ export function defineInteractiveQuery<const Q extends InteractiveQuery>(query: 
 export type SortKey = ({ alias: string; column?: never } | { column: Field; alias?: never }) & { direction?: Direction };
 export interface Cursor { values: readonly Scalar[]; stateHash: string }
 export interface InteractionRequest {
+  /** Collect shareable planner decisions for this rewrite only. */
+  explain?: boolean;
   filters?: readonly Predicate[]; highlights?: readonly Predicate[];
   highlightMode?: "auto" | "singleQuery" | "dualQuery" | "highlightOnly"; baselineCached?: boolean;
   orderBy?: readonly SortKey[]; startAt?: Cursor;
@@ -69,8 +71,15 @@ export interface PreparedQuery { handle: number; analysis: QueryAnalysis; metric
 export interface AppliedStrategy {
   highlightMode?: InteractionRequest["highlightMode"]; usedSchema: boolean; boundParameters: string[]; injectedSites: number;
 }
+export interface RewriteDecision {
+  code: string; role: string; span: SourceSpan; reason: string;
+  output?: "dax" | "highlightDax";
+  highlightMode?: Exclude<InteractionRequest["highlightMode"], "auto">;
+}
+export interface RewriteExplanation { decisions: RewriteDecision[]; summary: string }
 export type RewriteResult = {
   appliedStrategy: AppliedStrategy; diagnostics: Diagnostic[]; metrics: TimingMetrics;
+  explanation?: RewriteExplanation;
 } & (
   | { status: "refused"; dax?: never; highlightDax?: never; stateHash?: never }
   | { status: "ok" | "degraded"; dax: string; highlightDax?: string; stateHash?: string }

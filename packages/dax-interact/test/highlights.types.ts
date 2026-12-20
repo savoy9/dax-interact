@@ -1,0 +1,62 @@
+import { normalizeHighlightResult, type HighlightOptions, type HighlightResult, type HighlightTable } from "dax-interact";
+
+const options = { groupingKeys: [], measures: [{ name: "Sales" }] };
+const result = normalizeHighlightResult({
+  ...options, appliedStrategy: { highlightMode: "singleQuery" },
+  table: {
+    caption: "Sales", columns: [{ name: "Sales", format: "$" }, { name: "__hl_Sales", format: "$" }],
+    rows: [[20, 5]],
+  },
+});
+const caption: string = result.all.caption;
+const format: string = result.highlighted.columns[0].format;
+// @ts-expect-error A preserved caption keeps its original type.
+const invalid: number = result.highlighted.caption;
+
+const cached = normalizeHighlightResult({
+  ...options, appliedStrategy: { highlightMode: "highlightOnly" },
+  table: { columns: [{ name: "Sales" }], rows: [[5]], subsetOnly: true },
+  cachedBaseline: { id: "page", table: { caption, columns: [{ name: "Sales", format }], rows: [[20]] } },
+  expectedBaselineId: "page",
+});
+const cachedCaption: string = cached.highlighted.caption;
+// @ts-expect-error The subset is not the source of visual table metadata.
+cached.all.subsetOnly;
+
+const cleared = normalizeHighlightResult({
+  ...options, appliedStrategy: {},
+  table: { caption, columns: [{ name: "Sales" }], rows: [[20]] },
+  cachedBaseline: { id: "other", table: { columns: [{ name: "Sales" }], rows: [] } },
+});
+const currentCaption: string = cleared.all.caption;
+
+function normalize<T extends HighlightTable>(input: HighlightOptions<T>): HighlightResult<T> {
+  return normalizeHighlightResult(input);
+}
+const table = { caption, columns: [{ name: "Sales", format }], rows: [[5]] };
+const typed: HighlightOptions<typeof table> = { ...options, appliedStrategy: {}, table };
+const typedCaption: string = normalizeHighlightResult(typed).all.caption;
+const typedFormat: string = normalize(typed).highlighted.columns[0].format;
+
+const dual = { ...options, appliedStrategy: { highlightMode: "dualQuery" }, table, highlightTable: table } as const;
+const subset = {
+  ...options, appliedStrategy: { highlightMode: "highlightOnly" }, table,
+  cachedBaseline: { id: "page", table: { columns: table.columns, rows: [[20]] } }, expectedBaselineId: "page",
+} as const;
+declare const useCache: boolean;
+const mixed = normalizeHighlightResult(useCache ? subset : dual);
+// @ts-expect-error A cached baseline need not have the subset's caption.
+mixed.all.caption.toUpperCase();
+if ("caption" in mixed.all) mixed.all.caption.toUpperCase();
+
+const captioned = {
+  ...subset, table: { columns: table.columns, rows: [[5]] },
+  cachedBaseline: { id: "page", table },
+};
+const shared = normalizeHighlightResult(useCache ? captioned : dual);
+const sharedCaption: string = shared.all.caption;
+
+// @ts-expect-error Literal highlightOnly calls require a cache and expected ID.
+normalizeHighlightResult({ ...options, appliedStrategy: { highlightMode: "highlightOnly" }, table });
+// @ts-expect-error Measure mapping typos must not silently change replacement behavior.
+normalizeHighlightResult({ ...typed, measures: [{ name: "Sales", missingValue: 0 }] });
