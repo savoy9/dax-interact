@@ -62,6 +62,23 @@ public sealed record Benchmark(double PrepareMs, int Iterations, double P50Ms, d
 [JsonSerializable(typeof(JsonElement))]
 public partial class DaxJsonContext : JsonSerializerContext;
 
+internal static class JsonProperties
+{
+    internal static bool TryReadProperty(this JsonElement element, string name, out JsonElement value)
+    {
+        // TryGetProperty can skip decoding keys of a different length. Validate all
+        // names regardless of lookup order, preserving last-property-wins semantics.
+        value = default;
+        try
+        {
+            foreach (var property in element.EnumerateObject())
+                if (property.Name == name) value = property.Value;
+            return value.ValueKind != JsonValueKind.Undefined;
+        }
+        catch (InvalidOperationException e) { throw new JsonException("Invalid JSON property name.", e); }
+    }
+}
+
 internal static class Names
 {
     internal static readonly StringComparer Comparer = StringComparer.OrdinalIgnoreCase;

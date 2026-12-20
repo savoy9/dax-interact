@@ -230,6 +230,29 @@ test("one-shot bridge agrees with prepared output and release invalidates the Co
   assert.equal(JSON.parse(bridge.RewritePrepared(handle, json)).diagnostics[0].code, "DAXR1003_HANDLE");
 });
 
+test("malformed escaped property names produce structured refusals across WASM exports", async () => {
+  const { dotnet } = await import("dax-interact/_framework/dotnet.js");
+  const runtime = await dotnet.create();
+  const bridge = (await runtime.getAssemblyExports("DaxInteract.Wasm.dll")).DaxInteract.Wasm.Bridge;
+  const { dax, parameters } = parameterized;
+  const { handle } = JSON.parse(bridge.PrepareQuery(dax, JSON.stringify({ parameters }), null));
+  function refused(raw) {
+    const result = JSON.parse(raw);
+    assert.equal(result.status, "refused");
+    assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+  }
+  for (const bad of [{ "\ud800": 1 }, { kind: "set", "\ud800": 1 }, { "\ud800": 1, kind: "set" }]) {
+    const config = JSON.stringify({ parameters: { Types: { ...parameters.Types, default: bad } } });
+    refused(bridge.PrepareQuery(dax, config, null));
+    refused(bridge.AnalyzeQuery(dax, config, null));
+    refused(bridge.Rewrite(dax, JSON.stringify({ config: { parameters }, parameters: { Types: bad } }), null));
+    refused(bridge.RewritePrepared(handle, JSON.stringify({ parameters: { Types: bad } })));
+  }
+  for (const payload of [{ "\ud800": 1 }, { table: { "\ud800": 1 } }])
+    refused(bridge.BuildSchemaFromInfoViews(JSON.stringify(payload), "[]", "[]", "[]", false, null));
+  assert.ok(bridge.ReleaseQuery(handle));
+});
+
 test("Fabric rejects invalid values, grouped identities, duplicate sources and ranking scopes", () => {
   const rank = { type: "topN", fieldId: "key", count: 4, orderByFieldId: "sales" };
   const ranked = { ...source(rank), sourceId: "rank" };

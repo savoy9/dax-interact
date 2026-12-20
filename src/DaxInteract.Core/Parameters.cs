@@ -14,9 +14,9 @@ internal sealed partial class Writer
         {
             JsonValueKind.Null or JsonValueKind.Undefined => true,
             JsonValueKind.Array => value.Value.GetArrayLength() == 0,
-            JsonValueKind.Object => value.Value.TryGetProperty("kind", out var kind) &&
+            JsonValueKind.Object => value.Value.TryReadProperty("kind", out var kind) &&
                 kind.ValueKind == JsonValueKind.String && Filters.ReadString(kind) == "set" &&
-                value.Value.TryGetProperty("values", out var values) && values.ValueKind == JsonValueKind.Array &&
+                value.Value.TryReadProperty("values", out var values) && values.ValueKind == JsonValueKind.Array &&
                 values.GetArrayLength() == 0,
             _ => false
         };

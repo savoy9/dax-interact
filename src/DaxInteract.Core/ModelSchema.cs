@@ -20,8 +20,8 @@ public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Rel
         {
             if (payload.ValueKind == JsonValueKind.Object)
             {
-                if (payload.TryGetProperty("table", out var table)) payload = table;
-                if (payload.ValueKind == JsonValueKind.Object) payload = payload.GetProperty("rows");
+                if (payload.TryReadProperty("table", out var table)) payload = table;
+                if (payload.ValueKind == JsonValueKind.Object && payload.TryReadProperty("rows", out var rows)) payload = rows;
             }
             if (payload.ValueKind != JsonValueKind.Array) throw new JsonException("Expected INFO.VIEW rows.");
             foreach (var row in payload.EnumerateArray())

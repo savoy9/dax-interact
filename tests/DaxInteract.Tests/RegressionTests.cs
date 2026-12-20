@@ -37,6 +37,28 @@ public partial class EngineTests
     }
 
     [Theory]
+    [InlineData("""{"\ud800":1}""")]
+    [InlineData("""{"\ud800":1,"kind":"set"}""")]
+    public void MalformedParameterKeysAreJsonErrors(string json)
+    {
+        const string dax = "EVALUATE ROW(\"N\", @N)";
+        var value = J(json);
+        var config = new QueryConfig(new() { ["N"] = new("scalar", Default: value, OnEmpty: "useDefault") });
+        Assert.Throws<System.Text.Json.JsonException>(() => new PreparedQueryRegistry().PrepareQuery(dax, config));
+        Assert.Throws<System.Text.Json.JsonException>(() => DaxRewriter.Rewrite(dax,
+            new(Parameters: new() { ["N"] = value }, Config: new(new() { ["N"] = new("scalar") }))));
+    }
+
+    [Theory]
+    [InlineData("""{"\ud800":1}""")]
+    [InlineData("""{"table":{"\ud800":1}}""")]
+    public void MalformedInfoViewWrapperKeysAreJsonErrors(string json)
+    {
+        var empty = J("[]");
+        Assert.Throws<System.Text.Json.JsonException>(() => ModelSchema.FromInfoViews(J(json), empty, empty, empty));
+    }
+
+    [Theory]
     [InlineData("Date/Time")]
     [InlineData("unknown")]
     [InlineData(null)]
