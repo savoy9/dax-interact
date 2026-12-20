@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install .NET wasm-tools workload
+        run: dotnet workload install wasm-tools
+
+      - name: Run .NET tests
+        run: dotnet test tests/DaxInteract.Tests -c Release
+
+      - name: Verify CLI NativeAOT and trim compatibility
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang zlib1g-dev
+          dotnet publish src/DaxInteract.Cli -c Release -r linux-x64 -p:PublishAot=true -o ./artifacts/cli-aot
+
+      - name: Build, typecheck, and test JS package
+        working-directory: packages/dax-interact
+        run: |
+          npm install
+          npm run build
+          npm run typecheck
+          npm test
