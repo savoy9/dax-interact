@@ -39,6 +39,18 @@ await connector.executeQuery({ query: result.dax });
 
 `prepare(query)` returns `{handle, analysis, metrics}`. Reuse `rewrite(handle, request)` to force the engine path, including for the first page. Pass the returned `stateHash` with `startAt.values` for inclusive paging. A capped `TOPN` supports dynamic ordering but refuses a matching cursor; use an uncapped template for `START AT`. Release registrations with `client.release(handle)` or `client.dispose()` on teardown. The client keeps 256 active plans in LRU order. Explicit handles retain their templates until released, so eviction and schema changes trigger lazy re-preparation. Boot and schema waits can overlap, so the timing components need not sum to `totalMs`.
 
+To explain a single rewrite, opt in on the request, not on the prepared query:
+
+```ts
+const { explanation } = await client.rewrite(query, { ...request, explain: true });
+if (explanation) {
+  console.log(explanation.summary);
+  const resets = explanation.decisions.filter(d => d.code === "DAXR3010_FILTER_RESET");
+}
+```
+
+Share **only `explanation`**, not the result, diagnostics or applied strategy. Decisions use stable `code` values and structural `role`s, with one-based `span.line` and `span.col` and a UTF-16 `length` in the original template. `binding.filter` marks a consumed parameter; `filter.evaluation`, `filter.reachable`, `filter.syntax`, `filter.intersect`, `filter.rank` and `filter.hint` identify actual placements. `output` distinguishes `dax` from `highlightDax`. Highlight choices carry `highlightMode`, including `DAXR3012_HIGHLIGHT_FALLBACK`. Read `reason` for guidance, not as a machine identifier. A reset is a possible context change, not a prediction of results. On refusal, earlier decisions describe attempted work only; `DAXR2004_AMBIGUOUS_FILTER_TARGET` explains how to disambiguate. A cold bypass has no planner decisions. Input errors before planning may have no explanation.
+
 Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDax` always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
 
 `fromFabric(fields, selection)` also accepts a single `SemanticSelection`. Multiple selections in a contribution are ORed, predicates within a selection are ANDed, and separate sources intersect. Positive exact selections use identity keys and preserve tuple correlations. Other same-table alternatives use `anyOf`; an active empty Fabric set matches no rows, unlike a cleared source. Top N retains the incoming ranking scope and an ascending entity tie-breaker. Pass normalized model dates or timezone-free timestamps with up to millisecond precision. `singleQuery` emits paired `__hl_` measures; for `dualQuery` execute `highlightDax` separately.
@@ -69,7 +81,12 @@ try {
     latest.set(targetId, selection);
     let result;
     try {
-      result = await client.rewrite(handle, request, targetId);
+      // This host doesn't cache baselines. Even the first update can be a highlight.
+      result = await client.rewrite(handle, {
+        ...request,
+        baselineCached: false,
+        highlightMode: request.highlightMode === "highlightOnly" ? "dualQuery" : request.highlightMode ?? "auto",
+      }, targetId);
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       throw error;
@@ -81,11 +98,7 @@ try {
       result.highlightDax === undefined ? undefined : connector.executeQuery({ query: result.highlightDax }),
     ]);
     if (latest.get(targetId) !== selection) return; // model requests can finish out of order
-    if (result.appliedStrategy.highlightMode === "highlightOnly") {
-      renderHighlights(targetId, primary); // keep the cached baseline
-    } else {
-      renderVisual(targetId, primary, highlights);
-    }
+    renderVisual(targetId, primary, highlights);
   }
   await runUntilPageClosed(update); // host supplies the selection loop
   await client.release(handle);
@@ -93,6 +106,8 @@ try {
   client.dispose();
 }
 ```
+
+The example requests a fresh baseline on every update. To reuse one with `highlightOnly` or `baselineCached: true`, first match its identity to the current request as described in [Cross-highlight results](#cross-highlight-results).
 
 One client owns one module worker. Keep `executeQuery`, credentials and connector callbacks on the host. Use a browser with `structuredClone` and supply only plain, cloneable query and interaction data. For example, hydrate with a host `DaxClient` and parse its non-null `exportSchemaJson()` once for `schema`. The worker gets the snapshot at preload, not on each rewrite. Dispose and create a fresh client and Prepared Queries when the model or permissions change. Worker handles cannot be used by other clients or interchanged with numeric `DaxClient` handles. Repeated preparation of the same template shares the underlying registration; release it after all consumers finish.
 
@@ -105,6 +120,38 @@ Calls run in order. Omit `targetId` to keep every rewrite. Within a client, a ne
 After `npm run build` in this package, serve the **repository root** locally, e.g. `python -m http.server 8000 --bind 127.0.0.1`. Open <http://127.0.0.1:8000/packages/dax-interact/test/browser-bench.html> in a foreground tab. Repeat with `?worker-first` to reverse order. Use the same browser, device, cache settings and refresh rate. Cold startup measures construction through first preload in a fresh runtime, not necessarily a cold HTTP cache.
 
 Each mode prepares 30 distinct copies of the same synthetic invoice KPI fixture. For 1, 10 and 30 targets, each selection alternates account type and waits for all results before starting the next selection on a new frame. After 10 warmups, 50 selections report milliseconds: `callP50/P95` from host call to result (including queueing and messaging), `lastP50/P95` from selection to last target ready, and `frameDelayP95/Max` for animation frame intervals above the median idle interval. Returned SDK metrics alone exclude worker messaging. No connector, model execution or rendering is timed. Moving work off the UI thread can increase total Time-to-Query.
+
+## Cross-highlight results
+
+Use `normalizeHighlightResult` in a highlight-capable Interaction Manager target loader after a successful rewrite. Pass the **applied** strategy, not the requested `auto`. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column. Use exact connector column names, including brackets when present.
+
+```ts
+import { normalizeHighlightResult } from "dax-interact";
+
+// Inside the loader, after checking result.status !== "refused":
+const { all, highlighted, matched } = normalizeHighlightResult({
+  appliedStrategy: result.appliedStrategy,
+  table: (await connector.executeQuery({ query: result.dax })).table,
+  highlightTable: result.highlightDax === undefined ? undefined
+    : (await connector.executeQuery({ query: result.highlightDax })).table,
+  groupingKeys: ["Month", "ProductID"], // include hidden IDs, not just display labels
+  measures: [
+    { name: "Sales", paired: "__hl_Sales", highlight: "Sales", missing: null },
+    { name: "Units", missing: 0 },
+  ],
+  cachedBaseline,     // { id, table } saved by the host
+  expectedBaselineId, // independent ID for the baseline this load needs
+});
+return { all, highlighted }; // Interaction Manager target data; already aligned
+```
+
+`all` is the baseline without paired projections. `highlighted` has the same columns, metadata, row order and non-measure values, with mapped measures replaced. Return the pair directly, without a second `createHighlightData` pass. The adapter does not rescale or replace the baseline. `matched` is `null` when there is no highlight (`highlighted === all`); otherwise it has one boolean per baseline row. An active empty subset yields all `false`. Only absent groups use each measure's `missing` value (`null` by default or `0`); matched BLANKs (`null`) and numeric zeroes are preserved.
+
+TypeScript infers table metadata such as `all.caption` and `highlighted.caption` from the baseline (`cachedBaseline.table` for `highlightOnly`, otherwise `table`), not from the subset.
+
+- `singleQuery`: map every paired alias. By default `paired` prefixes the measure name with `__hl_` inside any connector brackets (`[Sales]` becomes `[__hl_Sales]`). Declared grouping keys and baseline measures can themselves start with `__hl_`. A paired row is present by default: all-BLANK measures alone cannot prove absence. If the host knows membership, supply `pairedPresence: boolean[]` in result order, or use a separate subset when membership matters.
+- `dualQuery`: pass the `highlightDax` result as `highlightTable`. `highlightOnly`: `table` itself is the subset; supply a cached baseline with a nonempty `id` matching `expectedBaselineId`. Scope that ID to the query, model/data version, permissions, parameters, filters, sort and page, excluding the highlight. Do not use the rewrite's cursor `stateHash` as a baseline identity.
+- Separate results use `highlight` (default `name`) for the subset measure column and match the full ordered `groupingKeys` tuple by value and type (strings, finite numbers, booleans and `null`). Use `[]` for a single-row KPI. Subset-only groups are ignored. Duplicate keys, ambiguous mappings, missing columns, malformed rows and stale identities throw errors.
 
 ## Dev and build checks
 

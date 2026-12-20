@@ -45,7 +45,8 @@ test("worker entry matches prepared WASM rewrites, refusals and preparation erro
   assert.deepEqual(remote.analysis, local.analysis);
   const first = await main.rewrite(local.handle, sort);
   assert.ok(first.stateHash);
-  const inputs = [request, { highlights: request.filters, highlightMode: "dualQuery" }, sort,
+  const dual = { highlights: request.filters, highlightMode: "dualQuery" };
+  const inputs = [request, dual, { ...dual, explain: true }, sort,
     { ...sort, startAt: { stateHash: first.stateHash, values: [50, 42] } }];
   const results = await Promise.all(inputs.map(input => worker.rewrite(remote.handle, input)));
   for (const [i, input] of inputs.entries()) {
@@ -54,6 +55,8 @@ test("worker entry matches prepared WASM rewrites, refusals and preparation erro
     assert.deepEqual(actual, expected);
   }
   assert.ok(results[1].highlightDax);
+  assert.ok(results[2].explanation.decisions.length > 0);
+  assert.equal(results[3].explanation, undefined);
   assert.equal(results.at(-1).status, "refused");
   await assert.rejects(worker.prepare({ dax, parameters: { N: { kind: "scalar", default: NaN } } }),
     error => error instanceof DaxInputError && error.result.diagnostics[0].code === "DAXR1004_INVALID_REQUEST");
