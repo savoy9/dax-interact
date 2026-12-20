@@ -1,0 +1,1206 @@
+mod common;
+
+use common::*;
+use dax_core::NodeKind;
+use dax_interact_core::{build_schema_from_info_views, prepare_query, rewrite};
+use serde_json::{Value, json};
+use std::thread;
+
+#[test]
+fn single_column_binding_types_matching_predicates_without_schema() {
+    for kind in ["filterValues", "filterTable", "filterSlot"] {
+        let slot = if kind == "filterValues" {
+            "TREATAS(@Dates, 'Invoices'[Billing Date])"
+        } else {
+            "@Dates"
+        };
+        let dax = format!(r#"EVALUATE CALCULATETABLE(ROW("N", 1), {slot})"#);
+        let mut billing = billing_field();
+        billing["dataType"] = json!("date");
+        let binding = json!({ "kind": kind, "column": billing });
+        let run = |input: Value| {
+            run_rewrite(
+                &dax,
+                &json!({
+                    "filters": [{ "kind": "set", "column": billing_field(), "values": [input] }],
+                    "config": { "parameters": { "Dates": binding } }
+                }),
+                None,
+            )
+        };
+        assert!(
+            run(json!("2025-01-01"))["dax"]
+                .as_str()
+                .unwrap()
+                .contains(r#"dt"2025-01-01T00:00:00""#)
+        );
+        assert_eq!("refused", run(json!("not-a-date"))["status"]);
+    }
+}
+
+#[test]
+fn deferred_json_strings_report_decoding_failures_as_json_errors() {
+    let info = parse_json(&build_schema_from_info_views(
+        r#"[{"\ud800":"x"}]"#,
+        "[]",
+        "[]",
+        "[]",
+        false,
+        None,
+    ));
+    assert_eq!("refused", info["status"]);
+    assert!(has_diag(&info, "DAXR1004_INVALID_REQUEST"));
+
+    let rewritten = parse_json(&rewrite(
+        r#"EVALUATE ROW("N", @N)"#,
+        r#"{"parameters":{"N":{"kind":"\ud800"}},"config":{"parameters":{"N":{"kind":"scalar"}}}}"#,
+        None,
+    ));
+    assert_eq!("refused", rewritten["status"]);
+    assert!(has_diag(&rewritten, "DAXR1004_INVALID_REQUEST"));
+}
+
+#[test]
+fn malformed_parameter_keys_are_json_errors() {
+    let dax = r#"EVALUATE ROW("N", @N)"#;
+    for raw_val in [r#"{"\ud800":1}"#, r#"{"\ud800":1,"kind":"set"}"#] {
+        let cfg = format!(
+            r#"{{"parameters":{{"N":{{"kind":"scalar","default":{raw_val},"onEmpty":"useDefault"}}}}}}"#
+        );
+        let prep = parse_json(&prepare_query(Some(dax), Some(&cfg), None));
+        assert_eq!("refused", prep["status"]);
+        assert!(has_diag(&prep, "DAXR1004_INVALID_REQUEST"));
+
+        let req = format!(
+            r#"{{"parameters":{{"N":{raw_val}}},"config":{{"parameters":{{"N":{{"kind":"scalar"}}}}}}}}"#
+        );
+        let rw = parse_json(&rewrite(dax, &req, None));
+        assert_eq!("refused", rw["status"]);
+        assert!(has_diag(&rw, "DAXR1004_INVALID_REQUEST"));
+    }
+}
+
+#[test]
+fn malformed_info_view_wrapper_keys_are_json_errors() {
+    for raw in [r#"{"\ud800":1}"#, r#"{"table":{"\ud800":1}}"#] {
+        let res = parse_json(&build_schema_from_info_views(
+            raw, "[]", "[]", "[]", false, None,
+        ));
+        assert_eq!("refused", res["status"]);
+        assert!(has_diag(&res, "DAXR1004_INVALID_REQUEST"));
+    }
+}
+
+#[test]
+fn date_hints_survive_info_view_and_syntax_only_fallback() {
+    for dtype in [Some("Date/Time"), Some("unknown"), None] {
+        let mut date = billing_field();
+        date["dataType"] = json!("datetime");
+        let mut schema = schema_value();
+        for col in schema["columns"].as_array_mut().unwrap() {
+            if col["table"] == date["table"] && col["name"] == date["column"] {
+                col["dataType"] = match dtype {
+                    Some(t) => json!(t),
+                    None => Value::Null,
+                };
+            }
+        }
+        let res = success(
+            KPI,
+            &json!({ "filters": [{ "kind": "set", "column": date, "values": ["2026-01-01"] }] }),
+            Some(&schema),
+        );
+        assert!(
+            res["dax"]
+                .as_str()
+                .unwrap()
+                .contains(r#"dt"2026-01-01T00:00:00""#)
+        );
+
+        let no_schema = run_rewrite(
+            r#"EVALUATE ROW("D", @When)"#,
+            &json!({
+                "config": {
+                    "parameters": {
+                        "When": { "kind": "scalar", "column": date, "default": "2026-01-01" }
+                    }
+                }
+            }),
+            None,
+        );
+        assert!(
+            no_schema["dax"]
+                .as_str()
+                .unwrap()
+                .contains(r#"dt"2026-01-01T00:00:00""#)
+        );
+    }
+}
+
+#[test]
+fn tuple_binding_aligns_selected_values_with_declared_columns() {
+    let dax = "EVALUATE CALCULATETABLE(ROW(\"A\", 1), TREATAS(@Pairs, 'Account'[Account Type], 'Account'[Key]))";
+    let binding = json!({
+        "kind": "filterValues",
+        "columns": [account_type_field(), { "table": "Account", "column": "Key" }],
+        "default": [["old", 0]]
+    });
+    let tuple = json!({
+        "kind": "set",
+        "columns": [{ "table": "account", "column": "KEY" }, account_type_field()],
+        "operator": "tupleSet",
+        "values": [[7, "new"], [9, "other"]]
+    });
+    let result = success(
+        dax,
+        &json!({
+            "filters": [tuple],
+            "config": { "parameters": { "Pairs": binding } }
+        }),
+        None,
+    );
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains(r#"{ ("new", 7), ("other", 9) }"#), "{out}");
+    assert!(!out.contains("old"), "{out}");
+}
+
+#[test]
+fn commutative_filters_preserve_cursor_state() {
+    let text = json!({
+        "kind": "text",
+        "column": account_type_field(),
+        "operator": "equals",
+        "terms": ["Two", "One", "Two"]
+    });
+    let date = json!({
+        "kind": "datePart",
+        "column": billing_field(),
+        "part": "month",
+        "values": [2, 1, 2]
+    });
+    let blank = json!({
+        "kind": "blank",
+        "column": account_type_field(),
+        "operator": "isBlank"
+    });
+    let either = json!({
+        "kind": "anyOf",
+        "columns": [account_type_field()],
+        "alternatives": [[text], [blank], [text]]
+    });
+    let mut sorted = text.clone();
+    sorted["terms"] = json!(["One", "Two"]);
+    let mut date_b = date.clone();
+    date_b["values"] = json!([1, 2]);
+    let mut either_b = either.clone();
+    either_b["alternatives"] = json!([[blank], [sorted]]);
+
+    let a = success(KPI, &json!({ "filters": [text, date, either] }), None);
+    let b = success(KPI, &json!({ "filters": [sorted, date_b, either_b] }), None);
+    assert_eq!(a["dax"], b["dax"]);
+    assert_eq!(a["stateHash"], b["stateHash"]);
+}
+
+#[test]
+fn tuple_bindings_preserve_date_hints_without_schema() {
+    let dax = r#"EVALUATE CALCULATETABLE(ROW("A", 1), @Pairs)"#;
+    let mut billing = billing_field();
+    billing["dataType"] = json!("datetime");
+    for kind in ["filterTable", "filterSlot"] {
+        let binding = json!({
+            "kind": kind,
+            "columns": [billing, account_type_field()],
+            "onEmpty": "error"
+        });
+        let tuple = json!({
+            "kind": "set",
+            "columns": [account_type_field(), billing_field()],
+            "operator": "tupleSet",
+            "values": [["A", "2026-01-01"]]
+        });
+        let result = run_rewrite(
+            dax,
+            &json!({
+                "filters": [tuple],
+                "config": { "parameters": { "Pairs": binding } }
+            }),
+            None,
+        );
+        assert!(
+            result["dax"]
+                .as_str()
+                .unwrap()
+                .contains(r#"(dt"2026-01-01T00:00:00", "A")"#)
+        );
+    }
+}
+
+#[test]
+fn syntax_only_cursor_preserves_date_hint() {
+    let dax = "EVALUATE VALUES('Invoices'[Billing Date])";
+    let mut billing = billing_field();
+    billing["dataType"] = json!("date");
+    let request = json!({ "orderBy": [{ "column": billing }] });
+    let first = run_rewrite(dax, &request, None);
+    let mut next_req = request.clone();
+    next_req["startAt"] = json!({ "values": ["2026-01-01"], "stateHash": first["stateHash"] });
+    let next = run_rewrite(dax, &next_req, None);
+    assert!(
+        next["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#"START AT dt"2026-01-01T00:00:00""#)
+    );
+}
+
+#[test]
+fn blank_dates_and_whitespace_do_not_use_loose_equality() {
+    let result = success(
+        KPI,
+        &json!({
+            "filters": [
+                { "kind": "datePart", "column": billing_field(), "part": "hour", "value": 0 },
+                { "kind": "text", "column": account_type_field(), "operator": "equals", "value": "" },
+                { "kind": "text", "column": account_type_field(), "operator": "equals", "terms": ["A "] },
+                { "kind": "text", "column": account_type_field(), "operator": "startsWith", "terms": ["A* "] }
+            ]
+        }),
+        None,
+    );
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains("NOT(ISBLANK('Invoices'[Billing Date])) && HOUR("));
+    assert!(!out.contains("TREATAS("));
+    assert!(out.contains("EXACT(UPPER("));
+    assert!(out.contains(r#"SEARCH("A~* ", 'Account'[Account Type], 1, 0) == 1"#));
+}
+
+#[test]
+fn add_missing_items_filters_both_stages_without_wrapping() {
+    let res = success(
+        &fixture("02-pbi-style.dax"),
+        &json!({ "filters": [date_filter()] }),
+        None,
+    );
+    let dax = res["dax"].as_str().unwrap();
+    assert!(!dax.contains("CALCULATETABLE(ADDMISSINGITEMS"));
+
+    let tree = parse_query_ok(dax);
+    let root = tree.root().unwrap();
+    let calls: Vec<_> = tree
+        .descendant_nodes(root, false)
+        .filter(|&n| {
+            if tree.nodes[n.index()].kind != NodeKind::CallExpression {
+                return false;
+            }
+            let callee = tree.children(n).iter().find_map(|c| c.node());
+            let name = callee.map(|c| tree.trimmed_span(c).text(dax)).unwrap_or("");
+            name.eq_ignore_ascii_case("ADDMISSINGITEMS")
+                || name.eq_ignore_ascii_case("SUMMARIZECOLUMNS")
+        })
+        .collect();
+    assert_eq!(2, calls.len());
+    for call in calls {
+        let text = tree.trimmed_span(call).text(dax);
+        assert!(text.contains("KEEPFILTERS(__DS0FilterTable)"), "{text}");
+        assert!(text.contains("KEEPFILTERS(__ix_f1)"), "{text}");
+    }
+
+    let direct = success(
+        "EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month], ALL('Trend Date'))",
+        &json!({ "filters": [date_filter()] }),
+        None,
+    );
+    assert!(
+        direct["dax"]
+            .as_str()
+            .unwrap()
+            .contains("KEEPFILTERS(ALL('Trend Date')), KEEPFILTERS(TREATAS(")
+    );
+}
+
+#[test]
+fn highlight_preserves_window() {
+    for name in ["02-pbi-style", "04-round-2", "03-round-1"] {
+        let result = success(
+            &fixture(&format!("{name}.dax")),
+            &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+            None,
+        );
+        let hl = result["highlightDax"].as_str().unwrap();
+        assert!(hl.contains("WindowStart = [Trend start month]"));
+        assert!(hl.contains("WindowEnd = [Trend end month]"));
+        assert!(hl.contains("KEEPFILTERS(__ix_hl1)"));
+    }
+}
+
+#[test]
+fn sibling_measure_scopes_are_opaque() {
+    let defs = concat!(
+        "DEFINE\n",
+        "MEASURE 'Invoices'[M1] = VAR v = [Net sales EUR] RETURN v\n",
+        "MEASURE 'Invoices'[M2] = VAR v = [Invoiced EUR] RETURN v"
+    );
+    let query = format!(
+        "{defs}\nEVALUATE VAR v = [Net sales EUR] + 1 VAR w = COALESCE([Invoiced EUR], 0) RETURN ROW(\"V\", v, \"W\", w)"
+    );
+    let analysis = run_analyze(&query, None, Some(&schema_value()));
+    assert_eq!(2, analysis["variables"].as_array().unwrap().len());
+    let result = success(&query, &account_request(), None);
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains(&defs[6..]));
+    assert!(out.contains("VAR v = CALCULATE([Net sales EUR] + 1, KEEPFILTERS("));
+    assert!(out.contains("VAR w = CALCULATE(COALESCE([Invoiced EUR], 0), KEEPFILTERS("));
+}
+
+#[test]
+fn nested_calculate_finds_grain_and_rank() {
+    let query = concat!(
+        "EVALUATE VAR G = CALCULATETABLE(VALUES('Trend Date'[Year Month]))\n",
+        "RETURN CALCULATETABLE(TOPN(10, ADDCOLUMNS(G, \"Sales\", [Net sales EUR]), [Invoiced EUR], DESC))"
+    );
+    let result = success(query, &account_request(), None);
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains("VAR G = CALCULATETABLE(VALUES('Trend Date'[Year Month]))"));
+    assert!(out.contains("CALCULATE([Invoiced EUR], KEEPFILTERS("));
+    assert!(
+        success(query, &json!({ "filters": [date_filter()] }), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("VALUES('Trend Date'[Year Month]), KEEPFILTERS(")
+    );
+    let sorted = success(query, &json!({ "orderBy": [{ "alias": "Sales" }] }), None);
+    assert!(sorted["dax"].as_str().unwrap().contains("[Sales], ASC)"));
+    assert!(
+        success(
+            "EVALUATE CALCULATETABLE(Invoices)",
+            &account_request(),
+            None
+        )["dax"]
+            .as_str()
+            .unwrap()
+            .contains("CALCULATETABLE(Invoices, KEEPFILTERS(")
+    );
+    assert_eq!(
+        "Incompatible",
+        run_analyze(
+            "EVALUATE CALCULATETABLE(UnknownTable)",
+            None,
+            Some(&schema_value())
+        )["tier"]
+    );
+}
+
+#[test]
+fn generated_columns_are_not_unknown() {
+    for (input, alias) in [
+        ("CALENDARAUTO()", "Date"),
+        ("CALENDAR(DATE(2025,1,1),DATE(2026,1,1))", "Date"),
+        (r#"DATATABLE("N", INTEGER, {{1}})"#, "N"),
+        (
+            r#"SUMMARIZE(Invoices, 'Invoices'[Billing Date], "Total", [Net sales EUR])"#,
+            "Total",
+        ),
+    ] {
+        let query = format!(r#"EVALUATE SELECTCOLUMNS({input}, "X", [{alias}])"#);
+        let analysis = run_analyze(&query, None, Some(&schema_value()));
+        assert!(
+            !has_diag(&analysis, "DAXR1002_UNKNOWN_REFERENCE"),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn shared_variable_remains_eligible_when_reached_as_output() {
+    let query = concat!(
+        "EVALUATE\n",
+        "VAR G = SUMMARIZECOLUMNS('Trend Date'[Year Month], \"Sales\", [Net sales EUR])\n",
+        "RETURN NATURALLEFTOUTERJOIN(SELECTCOLUMNS(G, \"Month\", 'Trend Date'[Year Month]), G)"
+    );
+    let result = success(
+        query,
+        &json!({ "highlights": account_filters(), "highlightMode": "singleQuery" }),
+        None,
+    );
+    assert!(
+        result["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#""__hl_Sales", IGNORE(CALCULATE("#)
+    );
+}
+
+#[test]
+fn unrelated_join_branch_cannot_supply_backing_column() {
+    let query = concat!(
+        "EVALUATE NATURALLEFTOUTERJOIN(SUMMARIZECOLUMNS('Trend Date'[Year Month], 'Trend Date'[Month Start]),\n",
+        "    ADDCOLUMNS(VALUES('Invoices'[Billing Date]), \"Sales\", [Net sales EUR]))"
+    );
+    let result = run_rewrite(
+        query,
+        &json!({ "orderBy": [{ "column": month_field() }] }),
+        Some(&schema_value()),
+    );
+    assert!(has_diag(&result, "DAXR2030_SORT"));
+}
+
+#[test]
+fn dynamic_measure_ranking_receives_same_filters_as_rows() {
+    let mut request = account_request();
+    request["orderBy"] = json!([{ "alias": "Sales", "direction": "desc" }]);
+    let output = success(&fixture("invoice-lines.dax"), &request, None);
+    let out = output["dax"].as_str().unwrap();
+    assert!(out.contains("CALCULATE([Invoice line sales EUR], KEEPFILTERS(__ix_f1)), DESC"));
+    assert!(out.contains("CALCULATETABLE('Invoices', KEEPFILTERS(__ix_f1))"));
+}
+
+#[test]
+fn top_depends_on_output_despite_lexical_order() {
+    let result = success(
+        &fixture("02-pbi-style.dax"),
+        &json!({ "orderBy": [{ "alias": "Sales", "direction": "desc" }] }),
+        None,
+    );
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains("TOPN(1001, __DS0PrimaryShowAll, [Sales], DESC)"));
+    assert!(out.contains("ORDER BY [Sales] DESC"));
+
+    let upstream = r#"EVALUATE VAR T = TOPN(10, Invoices, 'Invoices'[Billing Date], ASC) RETURN SELECTCOLUMNS(T, "Amount", [Net sales EUR])"#;
+    assert!(
+        success(
+            upstream,
+            &json!({ "orderBy": [{ "alias": "Amount" }] }),
+            None
+        )["dax"]
+            .as_str()
+            .unwrap()
+            .contains("TOPN(10, Invoices, [Net sales EUR], ASC)")
+    );
+
+    let invoice = fixture("invoice-lines.dax");
+    assert_eq!(
+        false,
+        run_analyze(&invoice, None, Some(&schema_value()))["capabilities"]["topNPaging"]
+    );
+    assert!(
+        success(
+            &invoice,
+            &json!({ "orderBy": [{ "alias": "Sales", "direction": "desc" }] }),
+            None
+        )["dax"]
+            .as_str()
+            .unwrap()
+            .contains("ORDER BY [Sales] DESC, [BillingDocument] ASC, [Line] ASC, [RowId] ASC")
+    );
+}
+
+#[test]
+fn backing_column_uses_correct_row_context() {
+    let after = r#"EVALUATE TOPN(5, SELECTCOLUMNS('Trend Date', "Month", 'Trend Date'[Year Month]), [Month], ASC)"#;
+    let request = json!({ "orderBy": [{ "alias": "Month" }] });
+    assert!(
+        success(after, &request, None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#""__ix_sort0", 'Trend Date'[Month Start]), [__ix_sort0], ASC)"#)
+    );
+
+    let before = r#"EVALUATE SELECTCOLUMNS(TOPN(5, Invoices, 'Invoices'[Billing Date], ASC), "Month", RELATED('Trend Date'[Year Month]))"#;
+    let sorted = success(before, &request, None);
+    let out = sorted["dax"].as_str().unwrap();
+    assert!(out.contains("TOPN(5, Invoices, RELATED('Trend Date'[Month Start]), ASC)"));
+    assert!(out.contains(r#""__ix_sort0", RELATED('Trend Date'[Month Start])"#));
+
+    let mut no_rels = schema_value();
+    no_rels["relationships"] = json!([]);
+    assert!(run_rewrite(before, &request, Some(&no_rels))["dax"].is_null());
+}
+
+#[test]
+fn actual_lineage_and_date_cursor() {
+    for expression in [
+        "DISTINCT('Invoices'[Billing Date])",
+        r#"ADDCOLUMNS(VALUES('Invoices'[Billing Date]), "Sales", [Net sales EUR])"#,
+        "CALCULATETABLE(Invoices)",
+    ] {
+        let query = format!("EVALUATE {expression}");
+        let request = json!({ "orderBy": [{ "column": billing_field() }] });
+        let first = success(&query, &request, None);
+        let mut paged = request.clone();
+        paged["startAt"] = json!({ "values": ["2026-03-01"], "stateHash": first["stateHash"] });
+        assert!(
+            success(&query, &paged, None)["dax"]
+                .as_str()
+                .unwrap()
+                .contains(r#"START AT dt"2026-03-01T00:00:00""#)
+        );
+        assert!(
+            run_rewrite(
+                &query,
+                &json!({ "orderBy": [{ "column": month_field() }] }),
+                Some(&schema_value())
+            )["dax"]
+                .is_null()
+        );
+    }
+}
+
+#[test]
+fn authored_order_and_dual_state() {
+    let query =
+        r#"EVALUATE SELECTCOLUMNS(Invoices, "Day", 'Invoices'[Billing Date]) ORDER BY [Day] ASC"#;
+    let request = json!({ "highlights": account_filters(), "highlightMode": "dualQuery" });
+    let first = success(query, &request, None);
+    let mut page = request.clone();
+    page["startAt"] = json!({ "values": ["2025-02-01"], "stateHash": first["stateHash"] });
+    let next = success(query, &page, None);
+    assert!(
+        next["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#"START AT dt"2025-02-01T00:00:00""#)
+    );
+    assert!(
+        next["highlightDax"]
+            .as_str()
+            .unwrap()
+            .contains(r#"START AT dt"2025-02-01T00:00:00""#)
+    );
+
+    let mut changed_req = page.clone();
+    changed_req["highlights"] = json!([date_filter()]);
+    let changed = success(query, &changed_req, None);
+    assert_ne!(first["stateHash"], changed["stateHash"]);
+    assert!(!changed["dax"].as_str().unwrap().contains("START AT"));
+    assert!(
+        !changed["highlightDax"]
+            .as_str()
+            .unwrap()
+            .contains("START AT")
+    );
+}
+
+#[test]
+fn highlights_cover_every_measure_without_changing_nonblank_rows() {
+    let query = concat!(
+        "EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month], \"A\", [Net sales EUR],\n",
+        "    \"B\", [Net sales EUR] * 1.1, \"C\", CALCULATE([Invoiced EUR]))"
+    );
+    let request = json!({ "highlights": account_filters(), "highlightMode": "singleQuery" });
+    let result = success(query, &request, None);
+    let out = result["dax"].as_str().unwrap();
+    for label in ["A", "B", "C"] {
+        assert!(out.contains(&format!(r#""__hl_{label}", IGNORE(CALCULATE("#)));
+    }
+    assert!(out.contains("CALCULATE([Net sales EUR] * 1.1, KEEPFILTERS("));
+    assert!(run_rewrite(query, &request, None)["dax"].is_null());
+}
+
+#[test]
+fn isolated_ranking_and_literal_text() {
+    let rank = json!({
+        "kind": "topN",
+        "count": 4,
+        "rankingFields": [account_type_field()],
+        "orderBy": "'Invoices'[Net sales EUR]"
+    });
+    assert!(
+        success(KPI, &json!({ "filters": [rank] }), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("CALCULATETABLE(TOPN(4, VALUES('Account'[Account Type]), CALCULATE('Invoices'[Net sales EUR]), DESC), REMOVEFILTERS())")
+    );
+    let mut with_in = rank.clone();
+    with_in["incomingFilters"] = json!([date_filter()]);
+    assert!(
+        success(KPI, &json!({ "filters": [with_in] }), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("CALCULATETABLE(CALCULATETABLE(TOPN(")
+    );
+    let mut bad_rank = rank.clone();
+    bad_rank["orderBy"] = json!("'Invoices'[Unknown]");
+    assert!(
+        run_rewrite(
+            KPI,
+            &json!({ "filters": [bad_rank] }),
+            Some(&schema_value())
+        )["dax"]
+            .is_null()
+    );
+
+    let text = json!({
+        "kind": "text",
+        "column": account_type_field(),
+        "operator": "contains",
+        "value": "~*?",
+        "caseSensitive": true,
+        "groupOnKeys": [],
+        "columns": [],
+        "rankingFields": []
+    });
+    assert!(
+        success(KPI, &json!({ "filters": [text] }), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#"CONTAINSSTRINGEXACT('Account'[Account Type], "~*?")"#)
+    );
+    let mut ci = text.clone();
+    ci["caseSensitive"] = json!(false);
+    assert!(
+        success(KPI, &json!({ "filters": [ci] }), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#"CONTAINSSTRING('Account'[Account Type], "~~~*~?")"#)
+    );
+    let mut sw = ci.clone();
+    sw["operator"] = json!("startsWith");
+    assert!(
+        success(KPI, &json!({ "filters": [sw] }), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#"LEFT('Account'[Account Type], LEN("~*?")) = "~*?""#)
+    );
+}
+
+#[test]
+fn model_metadata_and_many_to_many() {
+    let mut schema = schema_value();
+    let mut rel = schema["relationships"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["toTable"] == "Account")
+        .unwrap()
+        .clone();
+    rel["toCardinality"] = json!("many");
+    schema["relationships"] = json!([rel]);
+
+    assert!(
+        success(
+            "EVALUATE VALUES('Invoices'[Customer Key])",
+            &account_request(),
+            Some(&schema)
+        )["dax"]
+            .as_str()
+            .unwrap()
+            .contains("KEEPFILTERS")
+    );
+    assert!(
+        run_rewrite(
+            "EVALUATE VALUES('Account'[Key])",
+            &json!({ "filters": [{ "kind": "blank", "column": billing_field(), "operator": "isBlank" }] }),
+            Some(&schema)
+        )["dax"]
+            .is_null()
+    );
+
+    let mut empty_tables = schema_value();
+    empty_tables["tables"] = json!([]);
+    let bad = run_analyze(KPI, None, Some(&empty_tables));
+    assert_eq!("refused", bad["status"]);
+    assert!(has_diag(&bad, "DAXR1004_INVALID_REQUEST"));
+
+    let info = parse_json(&build_schema_from_info_views(
+        r#"[{"Name":"CG","CalculationGroupPrecedence":0}]"#,
+        "[]",
+        "[]",
+        "[]",
+        false,
+        None,
+    ));
+    assert_eq!(true, info["tables"][0]["isCalculationGroup"]);
+}
+
+#[test]
+fn empty_direct_parameters_honor_policy() {
+    for val in [Value::Null, json!({ "kind": "set", "values": [] })] {
+        let mut config = json!({
+            "parameters": {
+                "Types": {
+                    "kind": "filterValues",
+                    "column": account_type_field(),
+                    "default": ["A"],
+                    "onEmpty": "useDefault"
+                }
+            }
+        });
+        assert!(
+            success(
+                PARAM,
+                &json!({ "parameters": { "Types": val }, "config": config }),
+                None
+            )["dax"]
+                .as_str()
+                .unwrap()
+                .contains(r#"TREATAS({ "A" }"#)
+        );
+
+        config["parameters"]["Types"] = json!({
+            "kind": "filterValues",
+            "column": account_type_field(),
+            "onEmpty": "elide"
+        });
+        assert!(
+            !success(
+                PARAM,
+                &json!({ "parameters": { "Types": val }, "config": config }),
+                None
+            )["dax"]
+                .as_str()
+                .unwrap()
+                .contains("TREATAS")
+        );
+    }
+}
+
+#[test]
+fn typed_parameters_and_wrapper_safety() {
+    let query =
+        "EVALUATE VAR Account = @A RETURN CALCULATETABLE(VALUES(Account[Account Type]), Account)";
+    let config = json!({
+        "parameters": { "A": { "kind": "filterTable", "column": account_type_field() } }
+    });
+    let mut valued = account_request();
+    valued["config"] = config.clone();
+    assert!(
+        success(query, &valued, None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("KEEPFILTERS(Account)")
+    );
+    assert!(
+        success(query, &json!({ "config": config }), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("VALUES(Account[Account Type])")
+    );
+
+    let wrapped = "EVALUATE CALCULATETABLE(Invoices, KEEPFILTERS(@A))";
+    assert!(
+        success(wrapped, &valued, None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("KEEPFILTERS(TREATAS(")
+    );
+    assert!(
+        !success(wrapped, &json!({ "config": config }), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("KEEPFILTERS")
+    );
+
+    let direct = json!({
+        "parameters": {
+            "A": {
+                "kind": "set",
+                "column": account_type_field(),
+                "values": ["A"],
+                "mode": "replace"
+            }
+        },
+        "config": config
+    });
+    assert!(
+        run_rewrite(
+            "EVALUATE CALCULATETABLE(Invoices, @A)",
+            &direct,
+            Some(&schema_value())
+        )["dax"]
+            .is_null()
+    );
+
+    let scalar = json!({
+        "parameters": { "D": { "kind": "scalar", "column": billing_field(), "default": "2026-01-02" } }
+    });
+    assert!(
+        success(
+            r#"EVALUATE ROW("Day", @D)"#,
+            &json!({ "config": scalar }),
+            None
+        )["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#"dt"2026-01-02T00:00:00""#)
+    );
+    for kind in ["scalar", "filterValues"] {
+        let cfg = json!({
+            "parameters": { "A": { "kind": kind, "column": account_type_field() } }
+        });
+        assert_eq!(
+            "Incompatible",
+            run_analyze(
+                "EVALUATE CALCULATETABLE(Invoices, @A)",
+                Some(&cfg),
+                Some(&schema_value())
+            )["tier"]
+        );
+    }
+}
+
+#[test]
+fn bounded_registry_and_concurrent_rewrites() {
+    let null_dax = parse_json(&prepare_query(None, None, None));
+    assert_eq!("refused", null_dax["status"]);
+
+    let old = run_prepare(KPI, None, None)["handle"].as_i64().unwrap() as i32;
+    for _ in 0..256 {
+        let _ = run_prepare(KPI, None, None);
+    }
+    assert_eq!(
+        "refused",
+        run_rewrite_prepared(old, &account_request())["status"]
+    );
+
+    let current = run_prepare(KPI, None, Some(&schema_value()))["handle"]
+        .as_i64()
+        .unwrap() as i32;
+    let mut with_cfg = account_request();
+    with_cfg["config"] = json!({});
+    assert_eq!(
+        "refused",
+        run_rewrite_prepared(current, &with_cfg)["status"]
+    );
+    assert!(run_release(current));
+
+    let expected = success(KPI, &account_request(), None)["dax"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let handles: Vec<_> = (0..16)
+        .map(|i| {
+            let expected = expected.clone();
+            thread::spawn(move || {
+                let s = schema_value();
+                let h = run_prepare(KPI, None, Some(&s))["handle"].as_i64().unwrap() as i32;
+                let req = if i % 2 == 0 {
+                    account_request()
+                } else {
+                    json!({})
+                };
+                let got = run_rewrite_prepared(h, &req)["dax"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                assert_eq!(if i % 2 == 0 { expected } else { KPI.to_owned() }, got);
+                assert!(run_release(h));
+            })
+        })
+        .collect();
+    for t in handles {
+        t.join().unwrap();
+    }
+}
+
+#[test]
+fn ranking_scope_retains_candidate_restrictions() {
+    let key = json!({ "table": "Account", "column": "Key" });
+    let rank = json!({
+        "kind": "topN",
+        "count": 1,
+        "rankingFields": [key],
+        "orderBy": "[Net sales EUR]",
+        "incomingFilters": [{ "kind": "set", "column": key, "values": [2, 1] }]
+    });
+    let one = success(KPI, &json!({ "filters": [rank] }), None);
+    assert!(
+        one["dax"]
+            .as_str()
+            .unwrap()
+            .contains("CALCULATETABLE(CALCULATETABLE(TOPN(1, VALUES('Account'[Key]), CALCULATE([Net sales EUR]), DESC), KEEPFILTERS(TREATAS({ 1, 2 }, 'Account'[Key]))), REMOVEFILTERS())")
+    );
+    let mut many = rank.clone();
+    many["rankingFields"] = json!([key, account_type_field()]);
+    assert!(
+        success(KPI, &json!({ "filters": [many] }), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("TOPN(1, SUMMARIZE('Account', 'Account'[Key], 'Account'[Account Type])")
+    );
+}
+
+#[test]
+fn authored_cursor_does_not_invalidate_its_replacement() {
+    let query = "EVALUATE VALUES('Account'[Key]) ORDER BY 'Account'[Key] START AT 1";
+    let first = success(query, &json!({}), None);
+    assert_eq!(query, first["dax"]);
+    let second = success(
+        query,
+        &json!({ "startAt": { "values": [2], "stateHash": first["stateHash"] } }),
+        None,
+    );
+    assert_eq!(first["stateHash"], second["stateHash"]);
+    let normalized = second["dax"]
+        .as_str()
+        .unwrap()
+        .trim()
+        .replace("\r\n", " ")
+        .replace('\n', " ");
+    assert_eq!(query.replace("START AT 1", "START AT 2"), normalized);
+    assert!(!has_diag(&second, "DAXR3030_STALE_CURSOR"));
+}
+
+#[test]
+fn grouping_modifiers_are_never_filter_tables() {
+    for group in [
+        r#"ROLLUPADDISSUBTOTAL('Account'[Account Type], "Total")"#,
+        "ROLLUPGROUP('Account'[Account Type])",
+        "ROLLUP('Account'[Account Type])",
+        r#"ROLLUPISSUBTOTAL('Account'[Account Type], "Total")"#,
+    ] {
+        let r = success(
+            &format!("EVALUATE SUMMARIZECOLUMNS({group}, ALL('Account'))"),
+            &account_request(),
+            None,
+        );
+        assert!(r["dax"].as_str().unwrap().contains(&format!(
+            "SUMMARIZECOLUMNS({group}, KEEPFILTERS(ALL('Account')), KEEPFILTERS("
+        )));
+    }
+}
+
+#[test]
+fn bound_filter_clusters() {
+    for (slot, expected) in [
+        ("KEEPFILTERS(@P)", "KEEPFILTERS(TREATAS("),
+        ("NONVISUAL(@P)", "NONVISUAL(KEEPFILTERS(TREATAS("),
+        ("F", "KEEPFILTERS(F)"),
+    ] {
+        let prefix = if slot == "F" {
+            "VAR F = @P RETURN "
+        } else {
+            ""
+        };
+        let query = format!(
+            "EVALUATE {prefix}SUMMARIZECOLUMNS('Account'[Account Type], ALL('Account'), {slot})"
+        );
+        let config = json!({
+            "parameters": {
+                "P": { "kind": "filterTable", "column": account_type_field(), "columns": [] }
+            }
+        });
+        let mut req = account_request();
+        req["config"] = config;
+        let r = success(&query, &req, None);
+        assert!(
+            r["dax"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("KEEPFILTERS(ALL('Account')), {expected}"))
+        );
+        assert_eq!(0, r["appliedStrategy"]["injectedSites"]);
+    }
+}
+
+#[test]
+fn precomputed_scalar_disables_partial_pairing() {
+    for aggregation in [
+        "DISTINCTCOUNT('Invoices'[Customer Key])",
+        "COUNT('Invoices'[Customer Key])",
+        "COUNTAX(Invoices, 'Invoices'[Customer Key])",
+        "CONCATENATEX(Invoices, 'Invoices'[Customer Key])",
+        "[Net sales EUR]",
+    ] {
+        let query = format!(
+            r#"EVALUATE VAR v = {aggregation} VAR w = v * 2 RETURN ROW("A", w, "B", [Invoiced EUR])"#
+        );
+        let analysis = run_analyze(&query, None, Some(&schema_value()));
+        for v in analysis["variables"].as_array().unwrap() {
+            assert_eq!("evaluation", v["classification"]);
+        }
+        assert_eq!(false, analysis["capabilities"]["singleQueryHighlight"]);
+        let r = success(&query, &json!({ "highlights": account_filters() }), None);
+        assert_eq!("dualQuery", r["appliedStrategy"]["highlightMode"]);
+        assert!(
+            r["highlightDax"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("VAR v = CALCULATE({aggregation}, KEEPFILTERS("))
+        );
+        assert!(
+            run_rewrite(
+                &query,
+                &json!({ "highlights": account_filters(), "highlightMode": "singleQuery" }),
+                Some(&schema_value())
+            )["dax"]
+                .is_null()
+        );
+    }
+}
+
+#[test]
+fn precomputed_table_and_scalar_kpi_receive_highlight_at_definition() {
+    let table = r#"EVALUATE VAR t = CALCULATETABLE(Invoices) RETURN ROW("N", COUNTROWS(t))"#;
+    let r = success(table, &json!({ "highlights": account_filters() }), None);
+    assert_eq!("dualQuery", r["appliedStrategy"]["highlightMode"]);
+    assert!(
+        r["highlightDax"]
+            .as_str()
+            .unwrap()
+            .contains("VAR t = CALCULATETABLE(Invoices, KEEPFILTERS(__ix_hl1))")
+    );
+    assert!(
+        success(table, &account_request(), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("VAR t = CALCULATETABLE(Invoices, KEEPFILTERS(")
+    );
+
+    let scalar = r#"EVALUATE VAR v = [Net sales EUR] RETURN ROW("Sales", v)"#;
+    assert!(
+        success(
+            scalar,
+            &json!({ "highlights": account_filters(), "highlightMode": "highlightOnly" }),
+            None
+        )["dax"]
+            .as_str()
+            .unwrap()
+            .contains("VAR v = CALCULATE([Net sales EUR], KEEPFILTERS(__ix_hl1))")
+    );
+}
+
+#[test]
+fn rank_source_must_exist_at_top() {
+    for query in [
+        r#"EVALUATE SELECTCOLUMNS(ADDCOLUMNS(TOPN(5, Invoices, 'Invoices'[Billing Date], ASC), "Computed", [Net sales EUR]), "X", [Computed])"#,
+        r#"EVALUATE VAR T = TOPN(5, Invoices, 'Invoices'[Billing Date], ASC) VAR Later = 2 RETURN SELECTCOLUMNS(T, "X", Later)"#,
+    ] {
+        let r = run_rewrite(
+            query,
+            &json!({ "orderBy": [{ "alias": "X" }] }),
+            Some(&schema_value()),
+        );
+        assert!(r["dax"].is_null());
+        assert!(has_diag(&r, "DAXR2030_SORT"));
+    }
+}
+
+#[test]
+fn output_aliases_win_over_same_named_measures() {
+    let query = concat!(
+        "EVALUATE TOPN(5, SELECTCOLUMNS(Invoices, \"X\", 'Invoices'[Billing Date], \"Net sales EUR\", [Invoiced EUR]),\n",
+        "[X], ASC, [Net sales EUR], DESC) ORDER BY [X] ASC, [Net sales EUR] DESC"
+    );
+    assert!(
+        !success(query, &account_request(), None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("CALCULATE([Net sales EUR]")
+    );
+    let mut req = account_request();
+    req["orderBy"] = json!([{ "alias": "X", "direction": "desc" }]);
+    assert!(
+        success(query, &req, None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("[X], DESC, [Net sales EUR], DESC)")
+    );
+}
+
+#[test]
+fn shared_backing_column_and_add_missing_consistency() {
+    let grouped = "SUMMARIZECOLUMNS('Trend Date'[Year Month])";
+    let request = json!({ "orderBy": [{ "column": month_field() }, { "column": month_field() }] });
+    assert_eq!(
+        "EVALUATE SUMMARIZECOLUMNS('Trend Date'[Month Start], 'Trend Date'[Year Month])\nORDER BY 'Trend Date'[Month Start] ASC",
+        success(&format!("EVALUATE {grouped}"), &request, None)["dax"]
+    );
+    let missing = format!(
+        "EVALUATE ADDMISSINGITEMS('Trend Date'[Year Month], {grouped}, 'Trend Date'[Year Month])"
+    );
+    let r = run_rewrite(&missing, &request, Some(&schema_value()));
+    assert!(has_diag(&r, "DAXR2030_SORT"));
+
+    let inner = r#"EVALUATE ADDMISSINGITEMS('Trend Date'[Year Month], SUMMARIZECOLUMNS('Trend Date'[Year Month], "X", SUM('Invoices'[Net Invoice Value])), 'Trend Date'[Year Month])"#;
+    assert_eq!(
+        1,
+        success(inner, &account_request(), None)["appliedStrategy"]["injectedSites"]
+    );
+}
+
+#[test]
+fn inner_shadow_does_not_consume_outer_filter() {
+    let query = r#"EVALUATE VAR F = @P RETURN CALCULATETABLE(ROW("X", VAR F = 2 RETURN F + 1), F)"#;
+    let config = json!({
+        "parameters": { "P": { "kind": "filterTable", "column": account_type_field() } }
+    });
+    let cleared = success(query, &json!({ "config": config }), None);
+    let c_dax = cleared["dax"].as_str().unwrap();
+    assert!(c_dax.contains("VAR F = 2 RETURN F + 1"));
+    assert!(!c_dax.contains(", F)"));
+    let mut req = account_request();
+    req["config"] = config;
+    assert!(
+        success(query, &req, None)["dax"]
+            .as_str()
+            .unwrap()
+            .contains("VAR F = 2 RETURN F + 1), KEEPFILTERS(F)")
+    );
+}
+
+#[test]
+fn scalar_binding_cannot_supply_table() {
+    let config = json!({
+        "parameters": { "A": { "kind": "scalar", "default": 1 } }
+    });
+    for expression in [
+        "@A",
+        "VAR v = 1 RETURN @A",
+        r#"ROW("N", COUNTROWS(@A))"#,
+        "TOPN(1, @A, [Net sales EUR], ASC)",
+        "FILTER(@A, TRUE())",
+        "SUMMARIZE(@A, 'Invoices'[Billing Date])",
+        "UNION(Invoices, @A)",
+        "VALUES(@A)",
+        "ADDMISSINGITEMS('Trend Date'[Month Start], @A)",
+    ] {
+        let r = run_rewrite(
+            &format!("EVALUATE {expression}"),
+            &json!({ "config": config }),
+            Some(&schema_value()),
+        );
+        assert!(r["dax"].is_null(), "{expression}");
+        assert!(has_diag(&r, "DAXR2021_BINDING"), "{expression}");
+    }
+}
+
+#[test]
+fn reverse_one_to_one_path_can_supply_backing_key() {
+    let mut schema = schema_value();
+    schema["relationships"] = json!([{
+        "fromTable": "Trend Date",
+        "fromColumn": "Month Start",
+        "toTable": "Invoices",
+        "toColumn": "Billing Date",
+        "fromCardinality": "one",
+        "toCardinality": "one"
+    }]);
+    let query = r#"EVALUATE SELECTCOLUMNS(Invoices, "Month", RELATED('Trend Date'[Year Month]))"#;
+    assert!(
+        success(
+            query,
+            &json!({ "orderBy": [{ "alias": "Month" }] }),
+            Some(&schema)
+        )["dax"]
+            .as_str()
+            .unwrap()
+            .contains("RELATED('Trend Date'[Month Start])")
+    );
+    let base = schema_value();
+    for target in [
+        "Customers",
+        "Regions",
+        "Product Type",
+        "Budget Rate",
+        "Invoice Document Type",
+    ] {
+        assert!(
+            base["relationships"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["toTable"] == target && r["isActive"].as_bool().unwrap_or(true)),
+            "missing active relationship to {target}"
+        );
+    }
+}

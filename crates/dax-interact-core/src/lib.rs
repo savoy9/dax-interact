@@ -1,0 +1,470 @@
+mod analyzer;
+mod ast;
+mod contracts;
+mod explanation;
+mod filters;
+mod model;
+mod parameters;
+mod sorting;
+mod suggestions;
+mod writer;
+
+use analyzer::*;
+use ast::*;
+use dax_core::NodeKind;
+use explanation::RewriteTrace;
+use filters::*;
+use indexmap::IndexMap;
+use model::*;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
+use writer::*;
+
+pub(crate) fn key(s: &str) -> String {
+    s.to_uppercase()
+}
+
+pub(crate) fn list(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    pub message: String,
+    pub code: &'static str,
+    pub node: Option<Id>,
+    pub hint: &'static str,
+}
+
+impl Refusal {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: "DAXR2001_INVALID_REQUEST",
+            node: None,
+            hint: "Correct the interaction or bind an explicit parameter.",
+        }
+    }
+
+    pub fn code(mut self, v: &'static str) -> Self {
+        self.code = v;
+        self
+    }
+
+    pub fn at(mut self, v: Id) -> Self {
+        self.node = Some(v);
+        self
+    }
+
+    pub fn hint(mut self, v: &'static str) -> Self {
+        self.hint = v;
+        self
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    next: i32,
+    plans: BTreeMap<i32, Plan>,
+}
+
+thread_local! {
+    static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+pub fn prepare_query(dax: Option<&str>, config: Option<&str>, schema: Option<&str>) -> String {
+    contracts::export_json(|| {
+        let config = contracts::read_optional(config, "config")?;
+        let schema = contracts::read_optional(schema, "schema")?;
+        let start = Instant::now();
+        let plan = Plan::new(
+            dax.ok_or("Value cannot be null. (Parameter 'dax')")?
+                .to_owned(),
+            &config,
+            &schema,
+        )?;
+        REGISTRY.with_borrow_mut(|r| {
+            let handle = r.next.checked_add(1).ok_or("Handle space exhausted.")?;
+            r.next = handle;
+            if r.plans.len() == 256 {
+                r.plans.pop_first();
+            }
+            r.plans.insert(handle, plan);
+            Ok(json!({
+                "handle": handle,
+                "analysis": r.plans[&handle].analysis,
+                "metrics": contracts::timing(elapsed_ms(start), 0.0)
+            }))
+        })
+    })
+}
+
+pub fn release_query(handle: i32) -> bool {
+    REGISTRY.with_borrow_mut(|r| r.plans.remove(&handle).is_some())
+}
+
+pub fn analyze_query(dax: &str, config: Option<&str>, schema: Option<&str>) -> String {
+    contracts::export_json(|| {
+        Ok(Plan::new(
+            dax.to_owned(),
+            &contracts::read_optional(config, "config")?,
+            &contracts::read_optional(schema, "schema")?,
+        )?
+        .analysis)
+    })
+}
+
+pub fn suggest_bindings(dax: &str, config: Option<&str>, schema: Option<&str>) -> String {
+    contracts::export_json(|| {
+        suggestions::suggest(
+            dax.to_owned(),
+            &contracts::read_optional(config, "config")?,
+            &contracts::read_optional(schema, "schema")?,
+        )
+    })
+}
+
+pub fn rewrite_prepared(handle: i32, request: &str) -> String {
+    contracts::export_json(|| {
+        let request = contracts::read_json(request, "request")?;
+        Ok(REGISTRY.with_borrow(|r| match r.plans.get(&handle) {
+            Some(plan) => run(plan, &request, 0.0),
+            None => contracts::failure(
+                "DAXR1003_HANDLE",
+                "Unknown handle.",
+                "Prepare the query first.",
+            ),
+        }))
+    })
+}
+
+pub fn rewrite(dax: &str, request: &str, schema: Option<&str>) -> String {
+    contracts::export_json(|| {
+        let mut request = contracts::read_json(request, "request")?;
+        let schema = contracts::read_optional(schema, "schema")?;
+        let start = Instant::now();
+        let plan = Plan::new(dax.to_owned(), &request["config"], &schema)?;
+        request["config"] = Value::Null;
+        Ok(run(&plan, &request, elapsed_ms(start)))
+    })
+}
+
+pub fn build_schema_from_info_views(
+    tables: &str,
+    columns: &str,
+    relationships: &str,
+    measures: &str,
+    case_sensitive: bool,
+    collation: Option<&str>,
+) -> String {
+    contracts::export_json(|| {
+        from_info_views(
+            &contracts::read_json(tables, "json")?,
+            &contracts::read_json(columns, "json")?,
+            &contracts::read_json(relationships, "json")?,
+            &contracts::read_json(measures, "json")?,
+            case_sensitive,
+            collation,
+        )
+    })
+}
+
+/// Convenience wrapper for callers that already hold `serde_json::Value` documents.
+pub fn analyze_value(dax: &str, config: &Value, schema: &Value) -> Result<Value, String> {
+    if !config.is_null() {
+        contracts::validate_contract(config, "config")?;
+    }
+    if !schema.is_null() {
+        contracts::validate_contract(schema, "schema")?;
+    }
+    Ok(Plan::new(dax.to_owned(), config, schema)?.analysis)
+}
+
+/// Convenience wrapper for callers that already hold `serde_json::Value` documents.
+pub fn suggest_bindings_value(dax: &str, config: &Value, schema: &Value) -> Result<Value, String> {
+    if !config.is_null() {
+        contracts::validate_contract(config, "config")?;
+    }
+    if !schema.is_null() {
+        contracts::validate_contract(schema, "schema")?;
+    }
+    suggestions::suggest(dax.to_owned(), config, schema)
+}
+
+/// Convenience wrapper for callers that already hold `serde_json::Value` documents.
+pub fn rewrite_value(dax: &str, request: &Value, schema: &Value) -> Result<Value, String> {
+    contracts::validate_contract(request, "request")?;
+    if !schema.is_null() {
+        contracts::validate_contract(schema, "schema")?;
+    }
+    let mut request = request.clone();
+    let start = Instant::now();
+    let plan = Plan::new(dax.to_owned(), &request["config"], schema)?;
+    request["config"] = Value::Null;
+    Ok(run(&plan, &request, elapsed_ms(start)))
+}
+
+fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
+    let start = Instant::now();
+    let ast = &plan.ast;
+    let mut diagnostics = list(&plan.analysis["diagnostics"]).to_vec();
+    let mut trace = (request["explain"] == true).then(|| {
+        let mut t = RewriteTrace::new(plan);
+        t.analyze();
+        t
+    });
+    let mut degraded = plan.model.schema.is_null();
+    let mut mode = None;
+    let mut sites = 0;
+    let mut result = json!({ "status": "refused" });
+
+    let mut apply = || -> Result<(), Refusal> {
+        if diagnostics.iter().any(|d| d["severity"] == "error") {
+            return Ok(());
+        }
+        if !request["config"].is_null() {
+            return Err(Refusal::new("Supply config only at preparation.").code("DAXR2021_BINDING"));
+        }
+        let eval = plan.evaluate.unwrap();
+        let filters = compile_all(&plan.model, &request["filters"])?;
+        let highlights = compile_all(&plan.model, &request["highlights"])?;
+        if highlights
+            .iter()
+            .any(|h| h.mode() != "keepFilters" || !h.predicate["parameter"].is_null())
+        {
+            return Err(Refusal::new(
+                "Highlights require intersecting predicates, not bindings.",
+            ));
+        }
+        if !highlights.is_empty() {
+            let single = plan.analysis["capabilities"]["singleQueryHighlight"] == true;
+            let cached = request["baselineCached"] == true;
+            let requested_mode = request
+                .get("highlightMode")
+                .map_or("auto", |v| v.as_str().unwrap_or_default());
+            let mut m = requested_mode;
+            if m == "auto" {
+                if cached && plan.tops.is_empty() {
+                    m = "highlightOnly";
+                    if let Some(t) = trace.as_mut() {
+                        t.strategy(
+                            "highlight.cached",
+                            m,
+                            "Unranked output has a cached baseline.",
+                        );
+                    }
+                } else if single {
+                    m = "singleQuery";
+                    if let Some(t) = trace.as_mut() {
+                        t.strategy(
+                            "highlight.paired",
+                            m,
+                            "Direct measure projections can be paired.",
+                        );
+                    }
+                } else {
+                    m = if cached { "highlightOnly" } else { "dualQuery" };
+                    degraded = true;
+                    if let Some(t) = trace.as_mut() {
+                        t.strategy(
+                            "DAXR3012_HIGHLIGHT_FALLBACK",
+                            m,
+                            if plan.model.schema.is_null() {
+                                "Pairing requires a model schema."
+                            } else {
+                                "No safe paired measure projection."
+                            },
+                        );
+                    }
+                    diagnostics.push(plan.report(
+                        "DAXR3012_HIGHLIGHT_FALLBACK",
+                        &format!("Using {m}."),
+                        "Expose direct measure projections for singleQuery.",
+                        ast.span(ast.expr(eval).unwrap()),
+                        "warning",
+                    ));
+                }
+            }
+            mode = Some(m);
+            if m == "singleQuery" && !single {
+                if let Some(t) = trace.as_mut() {
+                    t.add(
+                        "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT",
+                        "output",
+                        ast.expr(eval).unwrap(),
+                        "Cannot pair measures for singleQuery. Request auto or dualQuery instead.",
+                    );
+                }
+                let mut e = Refusal::new("Cannot synthesize paired measures.")
+                    .code("DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT")
+                    .hint("Use auto or dualQuery.");
+                e.node = plan.output;
+                return Err(e);
+            }
+            if !matches!(m, "highlightOnly" | "singleQuery" | "dualQuery") {
+                return Err(Refusal::new("Unknown highlight mode."));
+            }
+            if requested_mode != "auto"
+                && let Some(t) = trace.as_mut()
+            {
+                t.strategy("highlight.explicit", m, "Requested explicitly.");
+            }
+        }
+
+        struct BuiltOutput {
+            key_types: Vec<Option<String>>,
+            cursor_pos: usize,
+            edits: Vec<(usize, usize, String)>,
+            text: String,
+        }
+
+        let build = |subset: bool,
+                     trace: &mut Option<RewriteTrace<'a>>,
+                     sites: &mut usize|
+         -> Result<BuiltOutput, Refusal> {
+            if let Some(t) = trace.as_mut() {
+                t.output = Some(if mode == Some("dualQuery") && subset {
+                    "highlightDax"
+                } else {
+                    "dax"
+                });
+            }
+            let mut w = Writer::new(plan, request, trace.as_mut());
+            let remaining = w.bind(filters.clone())?;
+            w.inject(&remaining, if subset { &highlights } else { &[] })?;
+            if mode == Some("singleQuery") {
+                w.pair(&highlights)?;
+            }
+            w.sort()?;
+            *sites += w.injected;
+            let text = w.render(None)?;
+            Ok(BuiltOutput {
+                key_types: w.key_types,
+                cursor_pos: w.cursor,
+                edits: w.edits,
+                text,
+            })
+        };
+
+        let first = build(mode == Some("highlightOnly"), &mut trace, &mut sites)?;
+        let second = if mode == Some("dualQuery") {
+            Some(build(true, &mut trace, &mut sites)?)
+        } else {
+            None
+        };
+        let mut digest = Sha256::new();
+        if second.is_some() {
+            digest.update(format!("{}:", first.text.encode_utf16().count()));
+        }
+        digest.update(&first.text);
+        if let Some(s) = &second {
+            digest.update(&s.text);
+        }
+        let hash = format!("{:X}", digest.finalize());
+        let cursor = &request["startAt"];
+        if !cursor.is_null() && cursor["stateHash"] != hash {
+            diagnostics.push(plan.report(
+                "DAXR3030_STALE_CURSOR",
+                "Dropped stale cursor.",
+                "Restart from the first page.",
+                ast.span(eval),
+                "info",
+            ));
+        }
+        let emit = |built: BuiltOutput| {
+            let BuiltOutput {
+                key_types,
+                cursor_pos,
+                edits,
+                mut text,
+            } = built;
+            if cursor["stateHash"] == hash {
+                let mut w = Writer::new(plan, request, None);
+                w.key_types = key_types;
+                w.cursor = cursor_pos;
+                w.edits = edits;
+                text = w.with_cursor(&cursor["values"])?;
+            }
+            let tree = parse_query(&text);
+            let root = tree.root().unwrap();
+            if !tree.diagnostics.is_empty()
+                || tree
+                    .children(root)
+                    .iter()
+                    .filter_map(|c| c.node())
+                    .filter(|n| tree.nodes[n.index()].kind == NodeKind::EvaluateStatement)
+                    .count()
+                    != 1
+                || text.contains('@')
+                    && tree.descendant_nodes(root, false).any(|n| {
+                        tree.nodes[n.index()].kind == NodeKind::PrefixUnaryExpression
+                            && tree.trimmed_span(n).text(&text).starts_with('@')
+                    })
+            {
+                return Err(Refusal::new("Rewritten query failed syntax validation.")
+                    .code("DAXR2099_OUTPUT")
+                    .at(eval));
+            }
+            if ast.child(eval, NodeKind::StartAtClause).is_some()
+                && cursor.is_null()
+                && list(&request["orderBy"]).is_empty()
+                && filters.is_empty()
+                && highlights.is_empty()
+                && plan.parameters.is_empty()
+            {
+                return Ok(ast.dax().to_owned());
+            }
+            Ok(text)
+        };
+        let dax = emit(first)?;
+        let highlight = second.map(emit).transpose()?;
+        result = json!({
+            "status": if degraded { "degraded" } else { "ok" },
+            "dax": dax,
+            "stateHash": hash
+        });
+        if let Some(s) = highlight {
+            result["highlightDax"] = s.into();
+        }
+        Ok(())
+    };
+
+    if let Err(e) = apply() {
+        let id = e
+            .node
+            .or_else(|| plan.evaluate.and_then(|i| ast.expr(i)))
+            .unwrap_or_else(|| ast.root());
+        diagnostics.push(plan.report(e.code, &e.message, e.hint, ast.span(id), "error"));
+    }
+    let mut seen = HashSet::new();
+    let mut bound: Vec<_> = plan
+        .parameters
+        .iter()
+        .filter_map(|&n| ast.expr(n))
+        .map(|i| ast.text(i))
+        .filter(|s| seen.insert(key(s)))
+        .collect();
+    bound.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    let mut strategy = json!({
+        "usedSchema": !plan.model.schema.is_null(),
+        "boundParameters": bound,
+        "injectedSites": sites
+    });
+    if let Some(mode) = mode {
+        strategy["highlightMode"] = mode.into();
+    }
+    result["appliedStrategy"] = strategy;
+    result["diagnostics"] = diagnostics.into();
+    result["metrics"] = contracts::timing(prepare, elapsed_ms(start));
+    if let Some(t) = trace {
+        result["explanation"] = t.finish();
+    }
+    result
+}

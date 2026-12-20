@@ -1,0 +1,2612 @@
+use crate::*;
+use NodeKind::*;
+use indexmap::IndexMap;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Debug)]
+pub(crate) struct Projection {
+    pub alias: String,
+    pub expression: Id,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Site {
+    pub node: Id,
+    pub kind: String,
+    pub evaluates: bool,
+    pub tables: Vec<String>,
+    pub forced: bool,
+    pub enumerated_key: Option<Value>,
+}
+
+impl Site {
+    fn new(node: Id, kind: &str, evaluates: bool, tables: Vec<String>, forced: bool) -> Self {
+        Self {
+            node,
+            kind: kind.to_owned(),
+            evaluates,
+            tables,
+            forced,
+            enumerated_key: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Variable {
+    pub declaration: Id,
+    pub expression: Id,
+}
+
+pub(crate) struct Plan {
+    pub ast: Ast,
+    pub model: Model,
+    pub bindings: IndexMap<String, Value>,
+    pub variables: IndexMap<String, Variable>,
+    pub parameters: Vec<Id>,
+    pub sites: Vec<Site>,
+    pub tops: Vec<Id>,
+    pub aliases: IndexMap<String, Id>,
+    pub highlights: Vec<Projection>,
+    pub analysis: Value,
+    pub evaluate: Option<Id>,
+    pub output: Option<Id>,
+    pub highlight_site: Option<Id>,
+    pub output_ranks: IndexMap<usize, Span>,
+    pub dynamic_sort_sites: Vec<Site>,
+    pub rank_only_owners: HashMap<usize, usize>,
+    pub grain_scalars: HashSet<usize>,
+    pub shared_bound_scalars: HashSet<usize>,
+    pub inline_top_counts: Vec<(Span, bool, Vec<String>)>,
+    pub grain_table_spans: HashSet<Span>,
+    pub shared_top_count_tables: HashSet<Span>,
+    pub top_after_output: bool,
+    locals: HashSet<String>,
+    local_measures: HashSet<String>,
+    has_hints: bool,
+    state: AnalysisState,
+}
+
+#[derive(Default)]
+struct AnalysisState {
+    diagnostics: Vec<Value>,
+    ambiguous: bool,
+    visited: HashSet<(usize, bool, bool)>,
+    count_only_expressions: HashSet<Span>,
+    top_count_variables: HashMap<usize, bool>,
+    required_scalars: HashSet<usize>,
+    required_locals: IndexMap<usize, Variable>,
+    local_count_variables: IndexMap<usize, Variable>,
+    grain_visited: HashSet<(usize, Option<usize>)>,
+    grain_expressions: HashSet<Span>,
+    generator_bounds: HashSet<usize>,
+    direct_grain_tables: Vec<Variable>,
+    evaluation_dependencies: HashMap<Span, bool>,
+    context_free_lists: HashMap<Span, bool>,
+    context_reads: HashMap<Span, bool>,
+}
+
+fn contains(outer: Span, inner: Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+fn distinct(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    names.into_iter().filter(|n| seen.insert(key(n))).collect()
+}
+
+fn eq(a: &str, b: &str) -> bool {
+    key(a) == key(b)
+}
+
+impl Plan {
+    pub(crate) fn new(dax: String, config: &Value, schema: &Value) -> Result<Self, String> {
+        let has_hints = dax.contains("@dax-interact:");
+        let ast = Ast::new(dax);
+        let evaluate = ast
+            .children(ast.root())
+            .into_iter()
+            .find(|&n| ast.kind(n) == EvaluateStatement);
+        let mut plan = Self {
+            ast,
+            model: Model::new(schema)?,
+            has_hints,
+            evaluate,
+            bindings: IndexMap::new(),
+            variables: IndexMap::new(),
+            parameters: vec![],
+            sites: vec![],
+            tops: vec![],
+            aliases: IndexMap::new(),
+            highlights: vec![],
+            analysis: Value::Null,
+            output: None,
+            highlight_site: None,
+            output_ranks: IndexMap::new(),
+            dynamic_sort_sites: vec![],
+            rank_only_owners: HashMap::new(),
+            grain_scalars: HashSet::new(),
+            shared_bound_scalars: HashSet::new(),
+            inline_top_counts: vec![],
+            grain_table_spans: HashSet::new(),
+            shared_top_count_tables: HashSet::new(),
+            top_after_output: false,
+            locals: HashSet::new(),
+            local_measures: HashSet::new(),
+            state: AnalysisState::default(),
+        };
+        plan.analyze(config);
+        plan.state = AnalysisState::default();
+        Ok(plan)
+    }
+
+    pub(crate) fn report(
+        &self,
+        code: &str,
+        message: &str,
+        hint: &str,
+        span: Span,
+        severity: &str,
+    ) -> Value {
+        json!({
+            "code": code,
+            "severity": severity,
+            "span": self.ast.source_span(span),
+            "message": message,
+            "fixHint": hint
+        })
+    }
+
+    pub(crate) fn syntax_target(&self, site: &Site) -> bool {
+        self.model.schema.is_null()
+            && (Some(site.node) == self.output && site.kind == "SUMMARIZECOLUMNS"
+                || site.kind == "CALCULATETABLE"
+                    && !self.ast.ancestors(site.node).iter().any(|&i| {
+                        matches!(
+                            self.ast.kind(i),
+                            VariableDeclaration | QueryVariableDefinition
+                        )
+                    }))
+    }
+
+    fn diagnostic(&mut self, code: &str, message: &str, hint: &str, node: Id, severity: &str) {
+        self.state.diagnostics.push(self.report(
+            code,
+            message,
+            hint,
+            self.ast.span(node),
+            severity,
+        ));
+    }
+
+    fn ambiguous(&mut self, node: Id) {
+        self.state.ambiguous = true;
+        self.diagnostic(
+            "DAXR2004_AMBIGUOUS_FILTER_TARGET",
+            "Cannot infer filter scope here.",
+            "Use a filterSlot parameter or a filter-target hint.",
+            node,
+            "warning",
+        );
+    }
+
+    fn nodes(&self, e: Id) -> impl Iterator<Item = Id> + use<> {
+        std::iter::once(e).chain(self.ast.descendants(e))
+    }
+
+    fn parent_kind(&self, id: Id) -> Option<NodeKind> {
+        self.ast.parent(id).map(|p| self.ast.kind(p))
+    }
+
+    fn order_items(&self) -> Vec<Id> {
+        self.evaluate
+            .into_iter()
+            .flat_map(|e| self.ast.order_by_items(e))
+            .collect()
+    }
+
+    fn qualified(&self, id: Id) -> Option<(&str, &str)> {
+        self.ast.qualified_name(id)
+    }
+
+    pub(crate) fn operator(&self, id: Id) -> &str {
+        self.ast
+            .tree
+            .children(ast::node(id))
+            .iter()
+            .find_map(|child| child.token())
+            .map_or("", |token| {
+                self.ast.tree.tokens[token.index()]
+                    .span
+                    .text(self.ast.dax())
+            })
+    }
+
+    pub(crate) fn is_parameter(&self, id: Id) -> bool {
+        self.ast.kind(id) == PrefixUnaryExpression && self.ast.text(id).starts_with('@')
+    }
+
+    pub(crate) fn parameter_name(&self, id: Id) -> &str {
+        self.ast.expr(id).map_or("", |n| self.ast.text(n))
+    }
+
+    fn analyze(&mut self, config: &Value) {
+        let root = self.ast.root();
+        let errors = self.ast.errors();
+        let parsed = errors.is_empty();
+        for (span, message) in errors {
+            self.state.diagnostics.push(self.report(
+                "DAXR1000_PARSE",
+                message,
+                "Correct the DAX syntax.",
+                span,
+                "error",
+            ));
+        }
+        if self.evaluate.is_none()
+            || self
+                .ast
+                .children(root)
+                .into_iter()
+                .filter(|&n| matches!(self.ast.kind(n), EvaluateStatement | UnknownStatement))
+                .count()
+                != 1
+            || self.evaluate.is_some_and(|e| {
+                self.ast
+                    .children(e)
+                    .into_iter()
+                    .any(|n| self.ast.kind(n) == VisualShapeClause)
+            })
+        {
+            self.diagnostic(
+                "DAXR1001_QUERY",
+                "Expected a single ordinary EVALUATE.",
+                "Split the query.",
+                root,
+                "error",
+            );
+        }
+        if self.model.schema.is_null() {
+            self.diagnostic(
+                "DAXR3001_SCHEMA_UNAVAILABLE",
+                "Using syntax-only analysis.",
+                "Supply a model schema for relationship propagation.",
+                root,
+                "warning",
+            );
+        }
+        let mut names = vec![];
+        if let Some(bindings) = config["parameters"].as_object() {
+            for (name, binding) in bindings {
+                let duplicate = self.bindings.contains_key(&key(name));
+                if !duplicate {
+                    self.bindings.insert(key(name), binding.clone());
+                    names.push((name, binding));
+                }
+                if duplicate
+                    || !matches!(
+                        binding["kind"].as_str(),
+                        Some("filterValues" | "filterTable" | "filterSlot" | "scalar")
+                    )
+                    || (!binding["onEmpty"].is_null()
+                        && !matches!(
+                            binding["onEmpty"].as_str(),
+                            Some("useDefault" | "elide" | "error")
+                        ))
+                {
+                    self.diagnostic(
+                        "DAXR2021_BINDING",
+                        &format!("Invalid binding @{name}."),
+                        "Check kind and onEmpty.",
+                        root,
+                        "error",
+                    );
+                }
+            }
+        }
+        if parsed {
+            self.collect_declarations();
+            for (name, binding) in names {
+                self.validate_binding(name, binding);
+            }
+            if !self.model.schema.is_null() {
+                self.validate_references();
+            }
+            if let Some(e) = self.evaluate.and_then(|e| self.ast.expr(e)) {
+                self.visit(e, true, "", true);
+            }
+            for item in self.order_items() {
+                if let Some(expr) = self.ast.expr(item) {
+                    let span = self.ast.span(expr);
+                    self.output_ranks.insert(span.start, span);
+                    self.visit_table_dependencies(expr, true, false);
+                    if self.order_evaluates(expr) {
+                        self.sites
+                            .push(Site::new(expr, "ranking", true, vec![], false));
+                    }
+                }
+            }
+            for v in self.variables.values().copied().collect::<Vec<_>>() {
+                self.register_scalar(
+                    v,
+                    self.state
+                        .required_scalars
+                        .contains(&self.ast.span(v.expression).start),
+                );
+            }
+            for v in self
+                .state
+                .required_locals
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+            {
+                self.register_scalar(v, true);
+            }
+            if !self.state.local_count_variables.is_empty()
+                || !self.output_ranks.is_empty()
+                || !self.state.top_count_variables.is_empty()
+            {
+                self.classify_top_variables();
+            }
+            self.finish_sites();
+        }
+        self.dynamic_sort_sites = self
+            .sites
+            .iter()
+            .cloned()
+            .map(|s| self.without_output_ranks(s))
+            .collect();
+        let mut variables = vec![];
+        for v in self.variables.values().copied().collect::<Vec<_>>() {
+            let e = v.expression;
+            let evaluates = if self.is_table(e) {
+                self.evaluates(e)
+            } else {
+                self.depends_on_evaluation(e)
+            };
+            let classification = if matches!(
+                self.ast.function(e),
+                "TREATAS" | "FILTER" | "ALL" | "KEEPFILTERS"
+            ) {
+                "filterTable"
+            } else if evaluates {
+                "evaluation"
+            } else {
+                "dimensionGrain"
+            };
+            variables.push(json!({
+                "name": self.ast.name(v.declaration),
+                "classification": classification,
+                "tables": self.tables(e)
+            }));
+        }
+        let valid = self
+            .state
+            .diagnostics
+            .iter()
+            .all(|d| d["severity"] != "error");
+        let automatic = !self.state.ambiguous && !self.sites.is_empty();
+        let explicit = self
+            .bindings
+            .values()
+            .any(|b| !b.is_null() && b["kind"] != "scalar");
+        let single = valid
+            && !self.model.schema.is_null()
+            && !self.state.ambiguous
+            && !self.highlights.is_empty()
+            && self.highlight_site.is_some();
+        if !single && let Some(expr) = self.evaluate.and_then(|e| self.ast.expr(e)) {
+            self.diagnostic(
+                "DAXR3011_NO_HIGHLIGHT",
+                "No safe paired measure projection.",
+                "Use dualQuery or expose direct measures.",
+                expr,
+                "info",
+            );
+        }
+        let sort = valid && !self.state.ambiguous && self.tops.len() <= 1 && self.output.is_some();
+        let tier = if !valid || (!automatic && !explicit && self.parameters.is_empty()) {
+            "Incompatible"
+        } else if self.parameters.is_empty() {
+            "Canonical"
+        } else if !automatic || self.bindings.values().any(|b| b["kind"] == "filterSlot") {
+            "Parameterized"
+        } else {
+            "Hybrid"
+        };
+        self.analysis = json!({
+            "tier": tier,
+            "capabilities": {
+                "crossFilter": valid && (automatic || explicit),
+                "singleQueryHighlight": single,
+                "dynamicSort": sort,
+                "topNPaging": false
+            },
+            "variables": variables,
+            "diagnostics": self.state.diagnostics
+        });
+    }
+}
+
+impl Plan {
+    fn collect_declarations(&mut self) {
+        for n in self.ast.descendants(self.ast.root()) {
+            match self.ast.kind(n) {
+                MeasureDefinition => {
+                    if let Some(name) = self
+                        .ast
+                        .children(n)
+                        .first()
+                        .and_then(|&q| self.qualified(q))
+                        .map(|(_, m)| key(m))
+                    {
+                        self.local_measures.insert(name);
+                    }
+                }
+                VariableDeclaration | QueryVariableDefinition if self.in_query_chain(n) => {
+                    let name = self.ast.name(n);
+                    if self.variables.contains_key(&key(name)) {
+                        self.diagnostic(
+                            "DAXR2004_AMBIGUOUS_FILTER_TARGET",
+                            &format!("Shadowed VAR {name}."),
+                            "Use unique VAR names.",
+                            n,
+                            "error",
+                        );
+                    } else if let Some(expression) = self.ast.expr(n) {
+                        self.variables.insert(
+                            key(name),
+                            Variable {
+                                declaration: n,
+                                expression,
+                            },
+                        );
+                    }
+                }
+                PrefixUnaryExpression if self.is_parameter(n) => {
+                    if self.in_definition(n) {
+                        self.diagnostic(
+                            "DAXR2021_BINDING",
+                            "Parameters in model definitions are unsupported.",
+                            "Move the binding into a query VAR.",
+                            n,
+                            "error",
+                        );
+                    } else {
+                        self.parameters.push(n);
+                        if !self.bindings.contains_key(&key(self.parameter_name(n))) {
+                            self.diagnostic(
+                                "DAXR2020_UNBOUND_REQUIRED_PARAMETER",
+                                &format!("Unbound {}.", self.ast.text(n)),
+                                "Add a matching parameters entry.",
+                                n,
+                                "error",
+                            );
+                        }
+                    }
+                }
+                CallExpression => match self.ast.function(n) {
+                    "REMOVEFILTERS" | "ALL" => self.diagnostic(
+                        "DAXR3010_FILTER_RESET",
+                        &format!(
+                            "{} can clear interactions.",
+                            self.ast
+                                .children(n)
+                                .first()
+                                .map_or("", |&id| self.ast.text(id))
+                        ),
+                        "Check the intended filter scope.",
+                        n,
+                        "warning",
+                    ),
+                    "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
+                    | "GROUPBY" | "DATATABLE" => self
+                        .locals
+                        .extend(self.ast.projections(n).iter().map(|p| key(&p.alias))),
+                    "GENERATESERIES" => {
+                        self.locals.insert("VALUE".into());
+                    }
+                    "CALENDAR" | "CALENDARAUTO" => {
+                        self.locals.insert("DATE".into());
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn validate_binding(&mut self, name: &str, binding: &Value) {
+        let root = self.ast.root();
+        let sites = self
+            .parameters
+            .iter()
+            .copied()
+            .filter(|&n| eq(self.parameter_name(n), name))
+            .collect::<Vec<_>>();
+        if sites.is_empty() {
+            self.diagnostic(
+                "DAXR2022_UNUSED_PARAMETER",
+                &format!("Unused binding @{name}."),
+                "Remove the unused binding.",
+                root,
+                "warning",
+            );
+        }
+        if binding.is_null() {
+            return;
+        }
+        let fields = filters::fields(binding);
+        let kind = binding["kind"].as_str().unwrap_or("");
+        if fields.iter().any(|f| {
+            f.is_null()
+                || !self.model.schema.is_null()
+                    && self
+                        .model
+                        .column(
+                            f["table"].as_str().unwrap_or(""),
+                            f["column"].as_str().unwrap_or(""),
+                        )
+                        .is_none()
+        }) || kind == "filterValues" && fields.is_empty()
+            || binding["onEmpty"] == "useDefault" && parameters::empty(&binding["default"])
+        {
+            self.diagnostic(
+                "DAXR2021_BINDING",
+                &format!("Invalid fields or missing default for @{name}."),
+                "Check the binding against the model.",
+                sites.first().copied().unwrap_or(root),
+                "error",
+            );
+        } else {
+            for p in sites {
+                if !parameters::compatible(self, p, binding) {
+                    self.diagnostic(
+                        "DAXR2021_BINDING",
+                        &format!("Incompatible {kind} position for @{name}."),
+                        "Match scalar, TREATAS constructor or filter argument to the binding kind.",
+                        p,
+                        "error",
+                    );
+                }
+            }
+        }
+    }
+
+    fn table_exists(&self, name: &str) -> bool {
+        list(&self.model.schema["tables"])
+            .iter()
+            .any(|t| t["name"].as_str().is_some_and(|n| eq(n, name)))
+    }
+
+    fn validate_references(&mut self) {
+        for n in self.ast.descendants(self.ast.root()) {
+            let name = self.ast.name(n);
+            let unknown = match self.ast.kind(n) {
+                QualifiedName => self.qualified(n).is_some_and(|(t, c)| {
+                    !self.local_measures.contains(&key(c))
+                        && self.model.column(t, c).is_none()
+                        && !self.model.is_measure(c, Some(t))
+                }),
+                QuotedName if self.parent_kind(n) != Some(QualifiedName) => {
+                    !self.table_exists(name)
+                }
+                BracketedName if self.parent_kind(n) != Some(QualifiedName) => {
+                    !self.locals.contains(&key(name))
+                        && !self.is_measure(name)
+                        && !list(&self.model.schema["columns"])
+                            .iter()
+                            .any(|c| c["name"].as_str().is_some_and(|s| eq(s, name)))
+                }
+                IdentifierName
+                    if !self.in_definition(n)
+                        && self.table_reference(self.consumer_expression(n)) =>
+                {
+                    !self.variables.contains_key(&key(name))
+                        && !self.table_exists(name)
+                        && self.local_declaration(n).is_none()
+                }
+                _ => false,
+            };
+            if unknown {
+                self.diagnostic(
+                    "DAXR1002_UNKNOWN_REFERENCE",
+                    &format!("Unknown model reference {}.", self.ast.text(n)),
+                    "Correct the reference or refresh the schema.",
+                    n,
+                    "error",
+                );
+            }
+        }
+    }
+
+    fn table_reference(&self, n: Id) -> bool {
+        self.parent_kind(n) == Some(EvaluateStatement)
+            || self
+                .ast
+                .ancestors(n)
+                .into_iter()
+                .find(|&a| self.ast.kind(a) == CallExpression)
+                .is_some_and(|a| {
+                    self.ast.function(a) == "CALCULATETABLE" && self.ast.args(a).first() == Some(&n)
+                })
+    }
+
+    pub(crate) fn in_definition(&self, n: Id) -> bool {
+        self.ast.ancestors(n).into_iter().any(|a| {
+            matches!(
+                self.ast.kind(a),
+                MeasureDefinition | ColumnDefinition | TableDefinition | FunctionDefinition
+            )
+        })
+    }
+
+    fn in_query_chain(&self, d: Id) -> bool {
+        self.ast.kind(d) == QueryVariableDefinition
+            || self
+                .ast
+                .ancestors(d)
+                .into_iter()
+                .find(|&n| {
+                    !matches!(
+                        self.ast.kind(n),
+                        VariableExpression | ReturnClause | ParenthesizedExpression
+                    )
+                })
+                .is_some_and(|a| self.ast.kind(a) == EvaluateStatement)
+    }
+
+    fn is_reference(&self, id: Id) -> bool {
+        self.ast.kind(id) == IdentifierName
+            && !self.ast.parent(id).is_some_and(|p| {
+                matches!(self.ast.kind(p), CallExpression | QualifiedName) || self.is_parameter(p)
+            })
+    }
+
+    pub(crate) fn visible(&self, id: Id, declaration: Id) -> bool {
+        !self.in_definition(id) && self.ast.var_declaration(id) == Some(declaration)
+    }
+
+    pub(crate) fn local_declaration(&self, id: Id) -> Option<Id> {
+        if !self.is_reference(id) || self.in_definition(id) {
+            return None;
+        }
+        self.ast
+            .var_declaration(id)
+            .filter(|&d| self.ast.kind(d) == VariableDeclaration)
+    }
+
+    pub(crate) fn encloses(&self, local: Id, node: Id) -> bool {
+        self.ast.parent(local).is_some_and(|p| {
+            self.ast.kind(p) == VariableExpression
+                && contains(self.ast.span(p), self.ast.span(node))
+                && self.ast.span(local).end <= self.ast.span(node).start
+        })
+    }
+
+    pub(crate) fn consumer_expression(&self, mut n: Id) -> Id {
+        while let Some(parent) = self.ast.parent(n) {
+            match self.ast.kind(parent) {
+                ParenthesizedExpression => n = parent,
+                ReturnClause if self.parent_kind(parent) == Some(VariableExpression) => {
+                    n = self.ast.parent(parent).unwrap()
+                }
+                _ => break,
+            }
+        }
+        n
+    }
+
+    fn resolve_variable(&self, id: Id, locals: bool) -> Option<Variable> {
+        if locals
+            && let Some(d) = self.local_declaration(id)
+            && !self.in_query_chain(d)
+        {
+            return Some(Variable {
+                declaration: d,
+                expression: self.ast.expr(d)?,
+            });
+        }
+        self.variables
+            .get(&key(self.ast.name(id)))
+            .copied()
+            .filter(|v| self.visible(id, v.declaration))
+    }
+
+    fn resolve_input(&self, mut e: Id) -> Id {
+        let mut seen = HashSet::new();
+        loop {
+            e = self.ast.unwrap(e);
+            match self.ast.kind(e) {
+                VariableExpression if let Some(ret) = self.ast.expr(e) => e = ret,
+                IdentifierName
+                    if seen.insert(e)
+                        && let Some(v) = self.resolve_variable(e, true) =>
+                {
+                    e = v.expression
+                }
+                _ => return e,
+            }
+        }
+    }
+
+    fn visible_uses(&self, v: Variable) -> Vec<Id> {
+        self.ast
+            .var_uses(v.declaration)
+            .iter()
+            .copied()
+            .filter(|&id| !self.in_definition(id))
+            .collect()
+    }
+
+    fn only_filter_uses(&self, v: Variable) -> bool {
+        self.visible_uses(v)
+            .into_iter()
+            .all(|id| parameters::is_filter_argument(&self.ast, self.consumer_expression(id)))
+    }
+
+    fn hint(&self, n: Id) -> &'static str {
+        if !self.has_hints {
+            return "";
+        }
+        let comments = self.ast.comments(n);
+        if comments
+            .iter()
+            .any(|c| c.contains("@dax-interact: ignore-filters"))
+        {
+            "ignore"
+        } else if comments
+            .iter()
+            .any(|c| c.contains("@dax-interact: filter-target"))
+        {
+            "target"
+        } else {
+            ""
+        }
+    }
+
+    fn variable_hint(&self, v: Variable) -> &'static str {
+        match self.hint(v.declaration) {
+            "" => self.hint(v.expression),
+            h => h,
+        }
+    }
+
+    fn ignored(&self, v: Variable) -> bool {
+        self.hint(v.declaration) == "ignore" || self.hint(v.expression) == "ignore"
+    }
+
+    fn inside_ignored_declaration(&self, id: Id, root: Id) -> bool {
+        self.has_hints
+            && id != root
+            && self
+                .ast
+                .ancestors(id)
+                .into_iter()
+                .take_while(|&a| a != root)
+                .any(|n| {
+                    self.ast.kind(n) == VariableDeclaration
+                        && (self.hint(n) == "ignore"
+                            || self.ast.expr(n).is_some_and(|e| self.hint(e) == "ignore"))
+                })
+    }
+
+    pub(crate) fn dependencies(&self, expression: Id, include_locals: bool) -> Vec<Variable> {
+        self.collect_dependencies(expression, include_locals, false, false)
+    }
+
+    fn active_dependencies(&self, expression: Id) -> Vec<Variable> {
+        self.collect_dependencies(expression, true, true, false)
+    }
+
+    fn collect_dependencies(
+        &self,
+        expression: Id,
+        include_locals: bool,
+        skip_ignored: bool,
+        direct_only: bool,
+    ) -> Vec<Variable> {
+        let mut pending = vec![expression];
+        let mut seen = HashSet::new();
+        let mut result = vec![];
+        while let Some(current) = pending.pop() {
+            for id in self.nodes(current).filter(|&id| self.is_reference(id)) {
+                let Some(v) = self.resolve_variable(id, include_locals) else {
+                    continue;
+                };
+                if skip_ignored
+                    && self.has_hints
+                    && (self.ignored(v) || self.inside_ignored_declaration(id, current))
+                {
+                    continue;
+                }
+                if !seen.insert(v.expression) {
+                    continue;
+                }
+                result.push(v);
+                if !direct_only {
+                    pending.push(v.expression);
+                }
+            }
+        }
+        result
+    }
+
+    fn is_table(&self, e: Id) -> bool {
+        let n = self.resolve_input(e);
+        match self.ast.kind(n) {
+            QuotedName => true,
+            IdentifierName => self.table_exists(self.ast.name(n)),
+            CallExpression => table_function(self.ast.function(n)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_measure(&self, name: &str) -> bool {
+        self.local_measures.contains(&key(name)) || self.model.is_measure(name, None)
+    }
+
+    pub(crate) fn evaluates(&self, e: Id) -> bool {
+        self.evaluates_except(e, false, |_| false)
+    }
+
+    fn in_output_rank(&self, n: Id) -> bool {
+        self.output_ranks
+            .values()
+            .any(|&rank| contains(rank, self.ast.span(n)))
+    }
+
+    fn evaluates_except(
+        &self,
+        e: Id,
+        exclude_ranks: bool,
+        is_alias: impl Fn(&str) -> bool,
+    ) -> bool {
+        self.nodes(e).any(|n| {
+            if exclude_ranks && self.in_output_rank(n) {
+                return false;
+            }
+            match self.ast.kind(n) {
+                BracketedName if self.parent_kind(n) != Some(QualifiedName) => {
+                    let name = self.ast.name(n);
+                    (self.is_measure(name)
+                        || self.model.schema.is_null() && !self.locals.contains(&key(name)))
+                        && !is_alias(name)
+                }
+                QualifiedName => self.qualified(n).is_some_and(|(t, c)| {
+                    self.local_measures.contains(&key(c)) || self.model.is_measure(c, Some(t))
+                }),
+                CallExpression => {
+                    self.ast.function(n) == "CALCULATE" || aggregate(self.ast.function(n))
+                }
+                _ => false,
+            }
+        })
+    }
+
+    pub(crate) fn tables(&self, e: Id) -> Vec<String> {
+        self.tables_except(e, false)
+    }
+
+    fn tables_except(&self, e: Id, exclude_ranks: bool) -> Vec<String> {
+        distinct(self.nodes(e).filter_map(|n| {
+            if exclude_ranks && self.in_output_rank(n) {
+                return None;
+            }
+            match self.ast.kind(n) {
+                QualifiedName | QuotedName => Some(self.ast.name(n).to_owned()),
+                IdentifierName
+                    if self.is_reference(n)
+                        && !self.variables.contains_key(&key(self.ast.name(n)))
+                        && self.local_declaration(n).is_none() =>
+                {
+                    Some(self.ast.name(n).to_owned())
+                }
+                _ => None,
+            }
+        }))
+    }
+
+    fn depends_on_evaluation(&mut self, e: Id) -> bool {
+        let span = self.ast.span(e);
+        if let Some(&result) = self.state.evaluation_dependencies.get(&span) {
+            return result;
+        }
+        let result = self.evaluates(e)
+            || self
+                .collect_dependencies(e, true, true, true)
+                .into_iter()
+                .any(|v| self.depends_on_evaluation(v.expression));
+        self.state.evaluation_dependencies.insert(span, result);
+        result
+    }
+
+    fn without_output_ranks(&self, mut site: Site) -> Site {
+        if site.kind != "ranking"
+            && self
+                .output_ranks
+                .values()
+                .any(|&rank| contains(self.ast.span(site.node), rank))
+        {
+            let input = if site.kind == "CALCULATETABLE" {
+                self.ast.args(site.node)[0]
+            } else {
+                site.node
+            };
+            site.evaluates &= self.evaluates_except(input, true, |_| false);
+            let tables = self.tables_except(input, true);
+            site.tables.retain(|t| tables.iter().any(|n| eq(n, t)));
+        }
+        site
+    }
+}
+
+impl Plan {
+    pub(crate) fn is_missing_items_source(&self, arg: Id) -> bool {
+        matches!(
+            self.ast.kind(self.ast.unwrap(arg)),
+            IdentifierName | CallExpression | VariableExpression
+        )
+    }
+
+    fn has_known_lineage(&self, input: Id, cache: &mut HashMap<Id, bool>) -> bool {
+        let input = self.resolve_input(input);
+        match self.ast.kind(input) {
+            QuotedName | QualifiedName => return true,
+            IdentifierName => return self.table_exists(self.ast.name(input)),
+            CallExpression => {}
+            _ => return false,
+        }
+        if let Some(&known) = cache.get(&input) {
+            return known;
+        }
+        cache.insert(input, false);
+        let args = self.ast.args(input);
+        let known = match self.ast.function(input) {
+            "VALUES" | "CALENDAR" | "CALENDARAUTO" | "DATATABLE" | "GENERATESERIES" | "ROW"
+            | "SUMMARIZECOLUMNS" => true,
+            "TOPN" if args.len() >= 2 => self.has_known_lineage(args[1], cache),
+            "CALCULATETABLE" | "FILTER" | "DISTINCT" | "ADDCOLUMNS" | "SELECTCOLUMNS"
+            | "SUMMARIZE"
+                if !args.is_empty() =>
+            {
+                self.has_known_lineage(args[0], cache)
+            }
+            "ADDMISSINGITEMS" => args
+                .into_iter()
+                .find(|&n| self.is_missing_items_source(n))
+                .is_some_and(|n| self.has_known_lineage(n, cache)),
+            "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" if args.len() == 2 => {
+                args.into_iter().all(|s| self.has_known_lineage(s, cache))
+            }
+            _ => false,
+        };
+        cache.insert(input, known);
+        known
+    }
+
+    fn projection_lineage(&self, mut input: Id) -> Vec<Id> {
+        let mut seen = HashSet::new();
+        let mut calls = vec![];
+        while seen.insert(input) {
+            input = self.resolve_input(input);
+            if self.ast.kind(input) != CallExpression {
+                break;
+            }
+            let args = self.ast.args(input);
+            match self.ast.function(input) {
+                "TOPN" if args.len() >= 2 => input = args[1],
+                "CALCULATETABLE" | "FILTER" | "DISTINCT" if !args.is_empty() => input = args[0],
+                "ADDMISSINGITEMS" => {
+                    let Some(source) = args.into_iter().find(|&a| self.is_missing_items_source(a))
+                    else {
+                        break;
+                    };
+                    input = source;
+                }
+                "ADDCOLUMNS" | "SELECTCOLUMNS" if !args.is_empty() => {
+                    calls.push(input);
+                    input = args[0];
+                }
+                "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" if args.len() != 2 => break,
+                "NATURALLEFTOUTERJOIN"
+                | "NATURALINNERJOIN"
+                | "SUMMARIZECOLUMNS"
+                | "SUMMARIZE"
+                | "GROUPBY"
+                | "ROW" => {
+                    calls.push(input);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        calls
+    }
+
+    fn group_keys(&self, call: Id) -> HashSet<String> {
+        self.ast
+            .args(call)
+            .into_iter()
+            .skip(1)
+            .take_while(|&a| !self.ast.is_label(a))
+            .filter(|&a| self.ast.kind(a) == BracketedName)
+            .map(|n| key(self.ast.name(n)))
+            .collect()
+    }
+
+    fn references(&self, expr: Id, names: &HashSet<String>) -> bool {
+        !names.is_empty()
+            && self.nodes(expr).any(|n| {
+                self.ast.kind(n) == BracketedName
+                    && self.parent_kind(n) != Some(QualifiedName)
+                    && names.contains(&key(self.ast.name(n)))
+            })
+    }
+
+    fn computed_columns(
+        &mut self,
+        input: Id,
+        cache: &mut HashMap<Id, HashSet<String>>,
+    ) -> HashSet<String> {
+        if let Some(names) = cache.get(&input) {
+            return names.clone();
+        }
+        let mut names = HashSet::new();
+        cache.insert(input, HashSet::new());
+        for call in self.projection_lineage(input).into_iter().rev() {
+            if matches!(
+                self.ast.function(call),
+                "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN"
+            ) {
+                for side in self.ast.args(call) {
+                    names.extend(self.computed_columns(side, cache));
+                }
+                continue;
+            }
+            if self.ast.function(call) == "SUMMARIZE"
+                && let Some(&table) = self.ast.args(call).first()
+            {
+                names.extend(self.computed_columns(table, cache));
+            }
+            let computed = self
+                .ast
+                .projections(call)
+                .into_iter()
+                .filter(|p| {
+                    self.depends_on_evaluation(p.expression)
+                        || self.reads_filter_context(p.expression)
+                        || self.references(p.expression, &names)
+                })
+                .map(|p| key(&p.alias))
+                .collect::<Vec<_>>();
+            match self.ast.function(call) {
+                "SELECTCOLUMNS" => names.clear(),
+                "SUMMARIZE" => {
+                    let keys = self.group_keys(call);
+                    names.retain(|k| keys.contains(k));
+                }
+                _ => {}
+            }
+            names.extend(computed);
+        }
+        cache.insert(input, names.clone());
+        names
+    }
+
+    fn has_alias(&self, input: Id, name: &str, seen: &mut HashSet<Id>) -> bool {
+        if !seen.insert(input) {
+            return false;
+        }
+        for call in self.projection_lineage(input) {
+            if matches!(
+                self.ast.function(call),
+                "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN"
+            ) {
+                return self
+                    .ast
+                    .args(call)
+                    .into_iter()
+                    .any(|side| self.has_alias(side, name, seen));
+            }
+            if self
+                .ast
+                .projections(call)
+                .iter()
+                .any(|p| eq(&p.alias, name))
+            {
+                return true;
+            }
+            if self.ast.function(call) == "SUMMARIZE" {
+                return self.group_keys(call).contains(&key(name));
+            }
+            if self.ast.function(call) == "SELECTCOLUMNS" {
+                break;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn rank_alias(&self, name: &str, top: Id) -> bool {
+        self.ast
+            .args(top)
+            .get(1)
+            .is_some_and(|&input| self.has_alias(input, name, &mut HashSet::new()))
+    }
+
+    pub(crate) fn rank_evaluates(&self, rank: Id, top: Id) -> bool {
+        self.evaluates_except(rank, false, |name| self.rank_alias(name, top))
+    }
+
+    pub(crate) fn order_evaluates(&self, item: Id) -> bool {
+        self.evaluates_except(item, false, |name| {
+            self.aliases.contains_key(&key(name))
+                || self
+                    .evaluate
+                    .and_then(|e| self.ast.expr(e))
+                    .is_some_and(|expr| self.has_alias(expr, name, &mut HashSet::new()))
+        })
+    }
+
+    pub(crate) fn aligned(&self, top: Id) -> bool {
+        let args = self.ast.args(top);
+        let order = self.order_items();
+        if order.is_empty() || order.len() * 2 + 2 != args.len() {
+            return false;
+        }
+        for (item, pair) in order.into_iter().zip(args[2..].as_chunks::<2>().0) {
+            let Some(expr) = self.ast.expr(item) else {
+                return false;
+            };
+            let mut source = expr;
+            if !self.top_after_output
+                && self.ast.kind(expr) == BracketedName
+                && let Some(&alias) = self.aliases.get(&key(self.ast.name(expr)))
+            {
+                source = self.ast.without_ignore(alias);
+            }
+            if !eq(self.ast.text(source), self.ast.text(pair[0])) {
+                return false;
+            }
+            let asc = matches!(key(self.ast.text(pair[1])).as_str(), "1" | "ASC" | "TRUE");
+            if asc == (self.ast.order_direction(item) == "DESC") {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn computed_after_top(&self, name: &str, top: Id) -> bool {
+        let mut current = self.output;
+        let mut seen = HashSet::new();
+        while let Some(expr) = current
+            && seen.insert(expr)
+        {
+            let call = self.resolve_input(expr);
+            if call == top {
+                return false;
+            }
+            if self.ast.kind(call) != CallExpression {
+                break;
+            }
+            if Some(call) != self.output
+                && matches!(self.ast.function(call), "SELECTCOLUMNS" | "ADDCOLUMNS")
+                && self
+                    .ast
+                    .projections(call)
+                    .iter()
+                    .any(|p| eq(&p.alias, name))
+            {
+                return true;
+            }
+            current = self.ast.args(call).first().copied();
+        }
+        true
+    }
+
+    fn context_free_list(&mut self, right: Id) -> bool {
+        let resolved = self.resolve_input(right);
+        let span = self.ast.span(resolved);
+        if let Some(&cached) = self.state.context_free_lists.get(&span) {
+            return cached;
+        }
+        self.state.context_free_lists.insert(span, false);
+        let result = self.is_parameter(resolved)
+            || self.ast.kind(resolved) == TableConstructorExpression
+                && self.tables(resolved).is_empty()
+                && !self.depends_on_evaluation(resolved)
+                && !self.reads(resolved)
+                && !self
+                    .ast
+                    .descendants(resolved)
+                    .into_iter()
+                    .any(|n| self.ast.kind(n) == CallExpression && self.is_table(n));
+        self.state.context_free_lists.insert(span, result);
+        result
+    }
+
+    fn reads(&mut self, root: Id) -> bool {
+        let span = self.ast.span(root);
+        if let Some(&cached) = self.state.context_reads.get(&span) {
+            return cached;
+        }
+        self.state.context_reads.insert(span, true);
+        let result = self.nodes(root).any(|node| match self.ast.kind(node) {
+            MembershipExpression => self
+                .ast
+                .children(node)
+                .last()
+                .is_some_and(|&right| !self.context_free_list(right)),
+            CallExpression => {
+                context_function(self.ast.function(node))
+                    || matches!(self.ast.function(node), "VALUES" | "DISTINCT")
+                        && !self.ast.ancestors(node).into_iter().any(|parent| {
+                            self.ast.function(parent) == "TOPN"
+                                && self
+                                    .ast
+                                    .args(parent)
+                                    .get(1)
+                                    .is_some_and(|&t| self.ast.unwrap(t) == node)
+                        })
+            }
+            _ => false,
+        });
+        self.state.context_reads.insert(span, result);
+        result
+    }
+
+    fn reads_filter_context(&mut self, e: Id) -> bool {
+        self.reads(e)
+            || self
+                .active_dependencies(e)
+                .into_iter()
+                .any(|v| self.reads(v.expression))
+    }
+
+    fn pure_filter(&mut self, call: Id) -> bool {
+        if self.reads_filter_context(call)
+            || self
+                .ast
+                .descendants(call)
+                .into_iter()
+                .any(|c| self.ast.function(c) == "TOPN")
+        {
+            return false;
+        }
+        let args = self.ast.args(call);
+        match self.ast.function(call) {
+            "ALL" | "ALLNOBLANKROW" => !self.depends_on_evaluation(call),
+            "KEEPFILTERS" if args.len() == 1 && self.ast.kind(args[0]) == CallExpression => {
+                self.pure_filter(args[0])
+            }
+            "TREATAS" => args.first().is_some_and(|&first| {
+                (self.ast.kind(first) == TableConstructorExpression || self.is_parameter(first))
+                    && !self.depends_on_evaluation(first)
+            }),
+            "FILTER" => {
+                args.len() == 2
+                    && self.ast.function(args[0]) == "ALL"
+                    && !self.depends_on_evaluation(args[1])
+            }
+            _ => false,
+        }
+    }
+
+    fn safe_filter_source(&self, source: Id) -> bool {
+        let n = self.ast.unwrap(source);
+        match self.ast.kind(n) {
+            TableConstructorExpression => true,
+            PrefixUnaryExpression => self.is_parameter(n),
+            IdentifierName => self.resolve_variable(n, false).is_some(),
+            CallExpression => match self.ast.function(n) {
+                "ALL" | "ALLNOBLANKROW" | "GENERATESERIES" | "CALENDAR" | "CALENDARAUTO"
+                | "DATATABLE" | "TOPN" => true,
+                "FILTER" | "SELECTCOLUMNS" | "KEEPFILTERS" => self
+                    .ast
+                    .args(n)
+                    .first()
+                    .is_some_and(|&f| self.safe_filter_source(f)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+impl Plan {
+    fn finish_sites(&mut self) {
+        for i in 0..self.sites.len() {
+            let node = self.sites[i].node;
+            match self.sites[i].kind.as_str() {
+                "SUMMARIZECOLUMNS" => {
+                    for arg in self.ast.args(node) {
+                        if self.ast.is_label(arg) {
+                            break;
+                        }
+                        self.mark_grain(arg, Some(node));
+                    }
+                }
+                "ROW" | "scalar" | "ranking" | "ADDMISSINGITEMS" | "ADDCOLUMNS" | "SUMMARIZE"
+                | "DISTINCT" => {}
+                _ => {
+                    if !self.depends_on_evaluation(node) {
+                        self.mark_grain(node, None);
+                    }
+                }
+            }
+        }
+        self.classify_grain_tables();
+        let mut unique = IndexMap::<usize, Site>::new();
+        for site in self.sites.drain(..) {
+            unique
+                .entry(self.ast.span(site.node).start)
+                .and_modify(|s| s.forced |= site.forced)
+                .or_insert(site);
+        }
+        self.sites = unique.into_values().collect();
+        if let [top] = self.tops[..]
+            && !self.aligned(top)
+        {
+            self.diagnostic(
+                "DAXR3020_SORT_MISMATCH",
+                "TOPN and ORDER BY differ.",
+                "Align keys and directions or supply orderBy.",
+                top,
+                "warning",
+            );
+        }
+    }
+
+    fn register_scalar(&mut self, v: Variable, required: bool) {
+        let expr = v.expression;
+        if self.ignored(v) || self.is_table(expr) {
+            return;
+        }
+        let evaluates = self.evaluates(expr);
+        let tables = self.tables(expr);
+        if !evaluates && tables.is_empty() {
+            return;
+        }
+        let start = self.ast.span(expr).start;
+        let forced = self.state.top_count_variables.get(&start).copied();
+        let mut value = self.ast.unwrap(expr);
+        if forced.is_some() && self.ast.kind(value) == VariableExpression {
+            value = self.resolve_input(value);
+        }
+        if matches!(
+            self.ast.kind(value),
+            TableConstructorExpression | VariableExpression
+        ) || self.ast.kind(value) == CallExpression && !scalar_function(self.ast.function(value))
+        {
+            if evaluates || forced.is_some() || required {
+                self.ambiguous(expr);
+            }
+            return;
+        }
+        self.sites.push(Site::new(
+            expr,
+            "scalar",
+            evaluates,
+            tables,
+            forced.unwrap_or(false),
+        ));
+        if forced.is_some() {
+            self.grain_scalars.insert(start);
+        }
+    }
+
+    fn use_within(&self, id: Id, mut test: impl FnMut(Span) -> bool) -> bool {
+        std::iter::once(id)
+            .chain(self.ast.ancestors(id))
+            .filter(|&a| {
+                matches!(
+                    self.ast.kind(a),
+                    ParenthesizedExpression
+                        | PrefixUnaryExpression
+                        | BinaryExpression
+                        | MembershipExpression
+                        | CallExpression
+                        | LiteralExpression
+                        | IdentifierName
+                        | QuotedName
+                        | BracketedName
+                        | QualifiedName
+                        | DottedName
+                        | VariableExpression
+                        | TableConstructorExpression
+                        | RowConstructorExpression
+                        | LambdaExpression
+                )
+            })
+            .any(|a| test(self.ast.span(a)))
+    }
+
+    fn classify_count_variable(&mut self, expression: Id, uses: &[Id]) {
+        let count_only = uses
+            .iter()
+            .all(|&id| self.use_within(id, |s| self.state.count_only_expressions.contains(&s)));
+        let span = self.ast.span(expression);
+        if count_only {
+            self.state.count_only_expressions.insert(span);
+        }
+        if self.is_table(expression) {
+            if count_only {
+                self.grain_table_spans.insert(span);
+            } else {
+                self.shared_top_count_tables.insert(span);
+            }
+        }
+    }
+
+    fn classify_top_variables(&mut self) {
+        let mut rank_only = IndexMap::new();
+        let mut variables = self.variables.values().copied().collect::<Vec<_>>();
+        for n in self.ast.descendants(self.ast.root()) {
+            if self.ast.kind(n) == VariableDeclaration
+                && !self.in_query_chain(n)
+                && let Some(expression) = self.ast.expr(n)
+            {
+                variables.push(Variable {
+                    declaration: n,
+                    expression,
+                });
+            }
+        }
+        let mut locals = self
+            .state
+            .local_count_variables
+            .values()
+            .copied()
+            .collect::<Vec<_>>();
+        // A consumer can contain its input declaration, so sort by completion, not start.
+        locals.sort_by_key(|v| std::cmp::Reverse(self.ast.span(v.declaration).end));
+        variables.sort_by_key(|v| std::cmp::Reverse(self.ast.span(v.declaration).end));
+        for (is_local, v) in locals
+            .into_iter()
+            .map(|v| (true, v))
+            .chain(variables.into_iter().map(|v| (false, v)))
+        {
+            let uses = self.visible_uses(v);
+            if is_local {
+                self.classify_count_variable(v.expression, &uses);
+                continue;
+            }
+            if uses.is_empty() {
+                continue;
+            }
+            let span = self.ast.span(v.expression);
+            if uses.iter().all(|&id| {
+                self.use_within(id, |s| {
+                    self.output_ranks.contains_key(&s.start) || rank_only.contains_key(&s.start)
+                })
+            }) {
+                rank_only.insert(span.start, span);
+            }
+            if self.state.top_count_variables.contains_key(&span.start) {
+                self.classify_count_variable(v.expression, &uses);
+            }
+        }
+        for site in &self.sites {
+            let span = self.ast.span(site.node);
+            if let Some(owner) = rank_only.values().find(|&&s| contains(s, span)) {
+                self.rank_only_owners.insert(span.start, owner.start);
+            } else if !self.output_ranks.contains_key(&span.start)
+                && let Some(owner) = self.output_ranks.values().find(|&&s| contains(s, span))
+            {
+                self.rank_only_owners.insert(span.start, owner.start);
+            }
+        }
+    }
+
+    fn mark_grain(&mut self, expression: Id, consumer: Option<Id>) {
+        let e = self.ast.unwrap(expression);
+        if !self.state.grain_visited.insert((
+            self.ast.span(e).start,
+            consumer.map(|n| self.ast.span(n).start),
+        )) {
+            return;
+        }
+        if self.ast.kind(e) == IdentifierName
+            && let Some(v) = self.resolve_variable(e, true)
+            && !self.ignored(v)
+            && self.is_table(v.expression)
+        {
+            self.mark_grain(v.expression, consumer);
+            return;
+        }
+        if self.ast.kind(e) == VariableExpression
+            && let Some(ret) = self.ast.expr(e)
+        {
+            self.mark_grain(ret, consumer);
+            return;
+        }
+        if self.ast.kind(e) == CallExpression {
+            let args = self.ast.args(e);
+            match self.ast.function(e) {
+                "FILTER" | "CALENDAR" | "GENERATESERIES" => {
+                    let filter = self.ast.function(e) == "FILTER";
+                    if filter && !args.is_empty() {
+                        self.mark_grain(args[0], Some(e));
+                    }
+                    for bound in args.into_iter().skip(usize::from(filter)) {
+                        if !self.state.grain_expressions.insert(self.ast.span(bound)) {
+                            continue;
+                        }
+                        for v in self.active_dependencies(bound) {
+                            if filter
+                                && !self.in_query_chain(v.declaration)
+                                && !self.encloses(v.declaration, bound)
+                            {
+                                continue;
+                            }
+                            if self.is_table(v.expression) {
+                                self.state.direct_grain_tables.push(v);
+                            } else {
+                                let start = self.ast.span(v.expression).start;
+                                self.grain_scalars.insert(start);
+                                if !filter {
+                                    self.state.generator_bounds.insert(start);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                "SELECTCOLUMNS" if !args.is_empty() => {
+                    self.mark_grain(args[0], Some(e));
+                    let synthetic = matches!(
+                        self.ast.function(self.resolve_input(args[0])),
+                        "GENERATESERIES" | "CALENDAR" | "CALENDARAUTO" | "DATATABLE" | "ROW"
+                    );
+                    for p in self.ast.projections(e) {
+                        if synthetic
+                            || !self.depends_on_evaluation(p.expression)
+                            || consumer.is_some_and(|c| {
+                                self.ast.descendants(c).into_iter().any(|b| {
+                                    self.ast.kind(b) == BracketedName
+                                        && self.parent_kind(b) != Some(QualifiedName)
+                                        && eq(self.ast.name(b), &p.alias)
+                                        && !contains(self.ast.span(e), self.ast.span(b))
+                                })
+                            })
+                        {
+                            self.mark_grain(p.expression, Some(e));
+                        }
+                    }
+                    return;
+                }
+                "ADDCOLUMNS"
+                | "DISTINCT"
+                | "SUMMARIZECOLUMNS"
+                | "SUMMARIZE"
+                | "ROW"
+                | "NATURALLEFTOUTERJOIN"
+                | "NATURALINNERJOIN"
+                | "ADDMISSINGITEMS"
+                | "TOPN" => {
+                    let count = match self.ast.function(e) {
+                        "ADDCOLUMNS" | "DISTINCT" => 1,
+                        "SUMMARIZECOLUMNS" | "SUMMARIZE" | "ROW" => {
+                            args.iter().take_while(|&&a| !self.ast.is_label(a)).count()
+                        }
+                        _ => args.len(),
+                    };
+                    for input in args.into_iter().take(count) {
+                        self.mark_grain(input, Some(e));
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        for v in self.active_dependencies(e) {
+            if !self.is_table(v.expression) {
+                self.grain_scalars.insert(self.ast.span(v.expression).start);
+            }
+        }
+    }
+
+    fn classify_grain_tables(&mut self) {
+        if !self.state.generator_bounds.is_empty()
+            && let Some(output) = self.output
+        {
+            for p in self.ast.projections(output) {
+                for v in self.active_dependencies(p.expression) {
+                    let start = self.ast.span(v.expression).start;
+                    if self.state.generator_bounds.contains(&start) {
+                        self.shared_bound_scalars.insert(start);
+                    }
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut tables = self
+            .sites
+            .iter()
+            .filter(|s| {
+                s.kind == "scalar" && self.grain_scalars.contains(&self.ast.span(s.node).start)
+            })
+            .flat_map(|s| self.active_dependencies(s.node))
+            .chain(self.state.direct_grain_tables.iter().copied())
+            .filter(|v| seen.insert(v.expression) && self.is_table(v.expression))
+            .collect::<Vec<_>>();
+        tables.sort_by_key(|v| std::cmp::Reverse(self.ast.span(v.declaration).end));
+        for table in tables {
+            let span = self.ast.span(table.expression);
+            if self.grain_table_spans.contains(&span)
+                || self.shared_top_count_tables.contains(&span)
+            {
+                continue;
+            }
+            let grain_only = self.visible_uses(table).into_iter().all(|id| {
+                self.use_within(id, |s| {
+                    self.state.grain_expressions.contains(&s)
+                        || self.grain_scalars.contains(&s.start)
+                        || self.state.count_only_expressions.contains(&s)
+                        || self.grain_table_spans.contains(&s)
+                })
+            });
+            if grain_only {
+                self.grain_table_spans.insert(span);
+            } else {
+                self.shared_top_count_tables.insert(span);
+            }
+        }
+    }
+
+    fn visit_top_count(&mut self, top: Id, count: Id, forced: bool) {
+        let mut pending = vec![(count, self.hint(count) == "ignore")];
+        let mut seen = HashSet::new();
+        self.state
+            .count_only_expressions
+            .insert(self.ast.span(count));
+        while let Some((expression, ignore)) = pending.pop() {
+            if !ignore {
+                self.visit_table_dependencies(expression, false, false);
+            }
+            self.mark_grain(expression, Some(top));
+            for v in self.dependencies(expression, false) {
+                *self
+                    .state
+                    .top_count_variables
+                    .entry(self.ast.span(v.expression).start)
+                    .or_default() |= forced;
+            }
+            for id in self.nodes(expression) {
+                let Some(local) = self.local_declaration(id) else {
+                    continue;
+                };
+                if self.in_query_chain(local) {
+                    continue;
+                }
+                let Some(init) = self.ast.expr(local) else {
+                    continue;
+                };
+                let v = Variable {
+                    declaration: local,
+                    expression: init,
+                };
+                let skip =
+                    ignore || self.inside_ignored_declaration(id, expression) || self.ignored(v);
+                if !seen.insert((local, skip)) {
+                    continue;
+                }
+                if !skip {
+                    *self
+                        .state
+                        .top_count_variables
+                        .entry(self.ast.span(init).start)
+                        .or_default() |= forced;
+                }
+                self.state
+                    .local_count_variables
+                    .insert(self.ast.span(local).start, v);
+                pending.push((init, skip));
+            }
+            let tables = self.tables(expression);
+            let evaluates = self.evaluates(expression);
+            let scope = self.ast.unwrap(expression);
+            if !ignore
+                && self.ast.kind(scope) == VariableExpression
+                && self.ast.descendants(scope).into_iter().any(|d| {
+                    self.ast.kind(d) == VariableDeclaration
+                        && self.ast.expr(d).is_some_and(|expr| {
+                            self.ignored(Variable {
+                                declaration: d,
+                                expression: expr,
+                            })
+                        })
+                })
+                && let Some(ret) = self.ast.expr(scope)
+            {
+                pending.push((ret, false));
+                continue;
+            }
+            let span = self.ast.span(expression);
+            if evaluates || !tables.is_empty() {
+                self.inline_top_counts
+                    .push((span, evaluates, tables.clone()));
+            }
+            if ignore {
+                continue;
+            }
+            if expression != count && self.is_table(expression) {
+                self.visit(expression, false, "", false);
+                continue;
+            }
+            if !evaluates && tables.is_empty()
+                || self.ast.kind(expression) == TableConstructorExpression
+            {
+                continue;
+            }
+            self.sites
+                .push(Site::new(expression, "scalar", evaluates, tables, forced));
+            self.grain_scalars.insert(span.start);
+        }
+    }
+
+    fn track_top(&mut self, top: Id, output: bool) {
+        if !self.tops.contains(&top) {
+            self.tops.push(top);
+        }
+        self.top_after_output |= output;
+    }
+
+    fn track_input_caps(&mut self, mut input: Id) {
+        loop {
+            let call = self.resolve_input(input);
+            let args = self.ast.args(call);
+            match self.ast.function(call) {
+                "TOPN" if args.len() >= 2 => {
+                    self.track_top(call, false);
+                    input = args[1];
+                }
+                "FILTER" | "CALCULATETABLE" | "DISTINCT" if !args.is_empty() => input = args[0],
+                _ => break,
+            }
+        }
+    }
+}
+
+impl Plan {
+    fn omitted(&self, call: Id) -> bool {
+        self.ast.has_omitted_argument(call)
+    }
+
+    fn visit(&mut self, expr: Id, output: bool, mut hint: &str, track_top: bool) {
+        if self.ast.kind(expr) == ParenthesizedExpression && !self.hint(expr).is_empty() {
+            hint = self.hint(expr);
+        }
+        let e = self.ast.unwrap(expr);
+        if !self
+            .state
+            .visited
+            .insert((self.ast.span(e).start, output, track_top))
+        {
+            return;
+        }
+        if self.ast.kind(e) == VariableExpression
+            && let Some(ret) = self.ast.expr(e)
+        {
+            self.visit(ret, output, hint, track_top);
+            return;
+        }
+        if !self.hint(e).is_empty() {
+            hint = self.hint(e);
+        }
+        if self.ast.kind(e) == IdentifierName {
+            let variable = self
+                .local_declaration(e)
+                .filter(|&d| !self.in_query_chain(d))
+                .and_then(|d| {
+                    self.ast.expr(d).map(|expression| Variable {
+                        declaration: d,
+                        expression,
+                    })
+                })
+                .or_else(|| self.variables.get(&key(self.ast.name(e))).copied());
+            if let Some(v) = variable {
+                if !self.hint(v.declaration).is_empty() {
+                    hint = self.hint(v.declaration);
+                }
+                self.visit(v.expression, output, hint, track_top);
+                return;
+            }
+        }
+        if hint == "ignore" {
+            return;
+        }
+        let forced = hint == "target";
+        if self.ast.kind(e) != CallExpression {
+            if matches!(self.ast.kind(e), QuotedName | IdentifierName) {
+                self.sites.push(Site::new(
+                    e,
+                    "table",
+                    false,
+                    vec![self.ast.name(e).to_owned()],
+                    forced,
+                ));
+            } else {
+                self.ambiguous(e);
+            }
+            return;
+        }
+        let args = self.ast.args(e);
+        let kind = self.ast.function(e).to_owned();
+        if self.omitted(e) || args.is_empty() && kind != "CALENDARAUTO" {
+            self.ambiguous(e);
+            return;
+        }
+        match kind.as_str() {
+            "TOPN" if args.len() >= 2 => {
+                self.visit_top_count(e, args[0], forced);
+                if track_top {
+                    self.track_top(e, output);
+                }
+                self.mark_grain(args[1], Some(e));
+                self.visit(args[1], output, hint, track_top);
+                for rank in args.into_iter().skip(2).step_by(2) {
+                    let span = self.ast.span(rank);
+                    if track_top {
+                        self.output_ranks.insert(span.start, span);
+                    }
+                    self.visit_table_dependencies(rank, true, true);
+                    if self.rank_evaluates(rank, e) {
+                        self.sites
+                            .push(Site::new(rank, "ranking", true, vec![], forced));
+                    }
+                }
+                return;
+            }
+            "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" if args.len() == 2 => {
+                self.visit(args[0], false, "", track_top);
+                self.visit(args[1], output, "", track_top);
+                if output
+                    && (!self.has_known_lineage(args[0], &mut HashMap::new())
+                        || !self
+                            .computed_columns(args[0], &mut HashMap::new())
+                            .is_empty()
+                        || self.highlight_collision(args[0]))
+                {
+                    self.highlight_site = None;
+                }
+                return;
+            }
+            "ADDMISSINGITEMS" => {
+                let source = args
+                    .iter()
+                    .copied()
+                    .find(|&a| self.is_missing_items_source(a));
+                if let Some(s) = source {
+                    self.visit(s, output, "", track_top);
+                } else {
+                    self.ambiguous(e);
+                }
+                let mut tables = vec![];
+                for arg in args.into_iter().filter(|&a| Some(a) != source) {
+                    self.visit_table_dependencies(arg, true, false);
+                    tables.extend(self.tables(arg));
+                }
+                self.sites
+                    .push(Site::new(e, &kind, false, distinct(tables), forced));
+                return;
+            }
+            "FILTER"
+                if output
+                    && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
+                    && args.len() == 2
+                    && self.is_filtered_aggregate(args[0], args[1]) =>
+            {
+                self.visit(args[0], output, hint, track_top);
+                return;
+            }
+            "GROUPBY" if !forced => {
+                // CURRENTGROUP consumes rows already materialized by its summary.
+                let summary = self.resolve_input(args[0]);
+                if output
+                    && self.ast.kind(self.ast.unwrap(args[0])) == IdentifierName
+                    && self.ast.function(summary) == "SUMMARIZECOLUMNS"
+                    && self.is_grouped_summary(summary, &args)
+                {
+                    self.visit(args[0], false, hint, track_top);
+                    if self.sites.iter().any(|s| s.node == summary) {
+                        return;
+                    }
+                }
+                self.ambiguous(e);
+                return;
+            }
+            "CALCULATETABLE" => {
+                for &filter in &args[1..] {
+                    self.visit_table_dependencies(filter, true, false);
+                }
+                let input = args[0];
+                self.sites.push(Site::new(
+                    e,
+                    &kind,
+                    self.evaluates(input),
+                    self.tables(input),
+                    forced,
+                ));
+                let inner = self.ast.unwrap(input);
+                if matches!(self.ast.kind(inner), CallExpression | VariableExpression)
+                    || self.ast.kind(inner) == IdentifierName
+                        && self.resolve_variable(inner, true).is_some()
+                {
+                    self.visit(input, output, "", track_top);
+                    let resolved = self.resolve_input(inner);
+                    if contains(self.ast.span(input), self.ast.span(resolved)) {
+                        self.sites.retain(|s| {
+                            s.node != resolved
+                                || !matches!(
+                                    s.kind.as_str(),
+                                    "ROW" | "ADDCOLUMNS" | "VALUES" | "DISTINCT" | "table"
+                                )
+                        });
+                    }
+                } else if output {
+                    self.output.get_or_insert(e);
+                }
+                return;
+            }
+            "SELECTCOLUMNS" => {
+                self.mark_grain(args[0], Some(e));
+                self.register_output(e, output);
+                if output
+                    && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
+                    && let Some(site) = self.projected_enumeration(&args, forced)
+                {
+                    self.sites.push(site);
+                    return;
+                }
+                self.visit(args[0], false, "", track_top);
+                if self.evaluates(e) {
+                    self.sites
+                        .push(Site::new(e, "table", true, self.tables(e), forced));
+                }
+                return;
+            }
+            "ADDCOLUMNS" | "SUMMARIZE" | "DISTINCT" => {
+                if !forced {
+                    self.visit_input(args[0], track_top && kind != "SUMMARIZE");
+                } else {
+                    if track_top && kind != "SUMMARIZE" {
+                        self.track_input_caps(args[0]);
+                    }
+                    for nested in self.nodes(args[0]) {
+                        match self.ast.function(nested) {
+                            "TOPN" => {
+                                if let [count, _, ..] = self.ast.args(nested)[..] {
+                                    self.visit_top_count(nested, count, false);
+                                }
+                            }
+                            "FILTER" => {
+                                for predicate in self.ast.args(nested).into_iter().skip(1) {
+                                    self.visit_table_dependencies(predicate, true, true);
+                                }
+                            }
+                            "CALENDAR" | "GENERATESERIES" => {
+                                for arg in self.ast.args(nested) {
+                                    self.visit_table_dependencies(arg, true, false);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.mark_grain(args[0], Some(e));
+            }
+            "SUMMARIZECOLUMNS" => {
+                for &arg in &args {
+                    if self.ast.is_label(arg) {
+                        break;
+                    }
+                    self.visit_table_dependencies(arg, true, false);
+                }
+            }
+            "FIRSTDATE" | "LASTDATE" | "FIRSTNONBLANK" | "LASTNONBLANK" | "CALENDAR"
+            | "GENERATESERIES" => {
+                for &arg in &args {
+                    self.visit_table_dependencies(arg, true, false);
+                }
+            }
+            "ROW" | "VALUES" | "CALENDARAUTO" | "DATATABLE" => {}
+            _ if !forced => {
+                self.ambiguous(e);
+                return;
+            }
+            _ => {}
+        }
+        self.register_output(e, output);
+        let tables = if kind == "SUMMARIZECOLUMNS" {
+            distinct(
+                args.into_iter()
+                    .take_while(|&a| !self.ast.is_label(a))
+                    .filter(|&a| {
+                        self.ast.kind(a) == QualifiedName
+                            || self.ast.function(a).starts_with("ROLLUP")
+                    })
+                    .flat_map(|a| self.tables(a)),
+            )
+        } else {
+            self.tables(e)
+        };
+        self.sites
+            .push(Site::new(e, &kind, self.evaluates(e), tables, forced));
+    }
+
+    fn visit_input(&mut self, input: Id, track_top: bool) {
+        let value = self.ast.unwrap(input);
+        if self.ast.function(value) == "TREATAS" {
+            if self.hint(input) == "ignore" || self.hint(value) == "ignore" {
+                return;
+            }
+            if self.hint(input) == "target" || self.hint(value) == "target" {
+                self.visit(input, false, "target", track_top);
+            } else {
+                self.ambiguous(value);
+            }
+            return;
+        }
+        if self.ast.function(value) == "FILTER"
+            && let [table, predicates @ ..] = self.ast.args(value).as_slice()
+        {
+            self.visit_input(*table, track_top);
+            for &p in predicates {
+                self.visit_table_dependencies(p, true, true);
+            }
+            return;
+        }
+        if self.ast.kind(value) == VariableExpression
+            || self.ast.kind(value) == IdentifierName
+                && self.resolve_variable(value, true).is_some()
+            || matches!(
+                self.ast.function(value),
+                "TOPN"
+                    | "NATURALLEFTOUTERJOIN"
+                    | "NATURALINNERJOIN"
+                    | "ADDMISSINGITEMS"
+                    | "CALCULATETABLE"
+                    | "SELECTCOLUMNS"
+                    | "ADDCOLUMNS"
+                    | "SUMMARIZECOLUMNS"
+                    | "ROW"
+                    | "VALUES"
+                    | "SUMMARIZE"
+                    | "DISTINCT"
+                    | "CALENDAR"
+                    | "CALENDARAUTO"
+                    | "DATATABLE"
+                    | "GENERATESERIES"
+            )
+        {
+            self.visit(input, false, "", track_top);
+        } else {
+            self.visit_table_dependencies(input, true, false);
+        }
+    }
+
+    fn visit_table_dependencies(&mut self, input: Id, register_locals: bool, row_predicate: bool) {
+        let mut consumer = input;
+        while !row_predicate
+            && self.ast.kind(self.ast.unwrap(consumer)) == VariableExpression
+            && let Some(ret) = self.ast.expr(self.ast.unwrap(consumer))
+        {
+            consumer = ret;
+        }
+        for dep in self.active_dependencies(input) {
+            let mut outer_local = false;
+            let value = self.ast.unwrap(dep.expression);
+            if !self.in_query_chain(dep.declaration) {
+                if !self.encloses(dep.declaration, consumer) {
+                    if row_predicate
+                        && filter_modifier(self.ast.function(value))
+                        && !self.pure_filter(value)
+                        && self.only_filter_uses(dep)
+                    {
+                        self.ambiguous(value);
+                    }
+                    continue;
+                }
+                outer_local = self.encloses(dep.declaration, input);
+            }
+            if !self.is_table(dep.expression) {
+                let start = self.ast.span(dep.expression).start;
+                if register_locals && outer_local {
+                    self.state.required_locals.insert(start, dep);
+                } else if register_locals && self.reads_filter_context(dep.expression) {
+                    self.state.required_scalars.insert(start);
+                }
+                continue;
+            }
+            let hint = self.variable_hint(dep);
+            if hint != "target"
+                && self.ast.kind(value) == CallExpression
+                && (self.pure_filter(value)
+                    || matches!(self.ast.function(value), "TREATAS" | "FILTER")
+                        && self
+                            .ast
+                            .args(value)
+                            .first()
+                            .is_some_and(|&f| self.safe_filter_source(f))
+                        && !self.reads_filter_context(value))
+                && !self.evaluates(value)
+                && self.only_filter_uses(dep)
+            {
+                let tops = self
+                    .ast
+                    .descendants(value)
+                    .into_iter()
+                    .filter(|&n| self.ast.function(n) == "TOPN")
+                    .collect::<Vec<_>>();
+                if tops.is_empty() {
+                    continue;
+                }
+                if let Some(&source) = self.ast.args(value).first()
+                    && tops
+                        .iter()
+                        .all(|&t| contains(self.ast.span(source), self.ast.span(t)))
+                {
+                    self.visit_input(source, false);
+                    if !tops.iter().all(|&t| {
+                        self.state
+                            .visited
+                            .contains(&(self.ast.span(t).start, false, false))
+                    }) {
+                        self.ambiguous(value);
+                    }
+                } else {
+                    self.ambiguous(value);
+                }
+                continue;
+            }
+            self.visit(dep.expression, false, hint, false);
+        }
+    }
+
+    fn highlight_collision(&self, c: Id) -> bool {
+        self.highlights
+            .iter()
+            .any(|p| self.has_alias(c, &format!("__hl_{}", p.alias), &mut HashSet::new()))
+    }
+
+    fn register_output(&mut self, c: Id, output: bool) {
+        if output {
+            self.output = Some(c);
+        }
+        let mut complete = self.ast.function(c) != "GROUPBY";
+        let mut computed = HashSet::new();
+        if output
+            && matches!(
+                self.ast.function(c),
+                "SELECTCOLUMNS" | "ADDCOLUMNS" | "SUMMARIZE"
+            )
+        {
+            let input = self.ast.args(c)[0];
+            computed = self.computed_columns(input, &mut HashMap::new());
+            if self.ast.function(c) == "ADDCOLUMNS" && !computed.is_empty()
+                || !self.has_known_lineage(input, &mut HashMap::new())
+                || self.ast.function(c) == "SUMMARIZE" && !computed.is_disjoint(&self.group_keys(c))
+            {
+                complete = false;
+            }
+        }
+        for p in self.ast.projections(c) {
+            let expr = self.ast.without_ignore(p.expression);
+            if self.references(expr, &computed) {
+                complete = false;
+            }
+            for dep in self.active_dependencies(expr) {
+                let outer_local = !self.in_query_chain(dep.declaration);
+                if outer_local && !self.encloses(dep.declaration, c) {
+                    continue;
+                }
+                let value = self.ast.unwrap(dep.expression);
+                if self.is_table(value) {
+                    let hint = self.variable_hint(dep);
+                    if hint == "ignore"
+                        || hint != "target"
+                            && self.ast.kind(value) == CallExpression
+                            && self.pure_filter(value)
+                            && self.only_filter_uses(dep)
+                    {
+                        continue;
+                    }
+                    self.visit(dep.expression, false, hint, false);
+                    complete = false;
+                } else {
+                    let reads = self.reads_filter_context(value);
+                    let start = self.ast.span(dep.expression).start;
+                    if outer_local {
+                        self.state.required_locals.insert(start, dep);
+                    } else if reads {
+                        self.state.required_scalars.insert(start);
+                    }
+                    if self.evaluates(value) || reads {
+                        complete = false;
+                    }
+                }
+            }
+            if !output {
+                continue;
+            }
+            if self.aliases.contains_key(&key(&p.alias)) {
+                self.ambiguous(c);
+            } else {
+                self.aliases.insert(key(&p.alias), p.expression);
+            }
+            if self.evaluates(expr) {
+                self.highlights.push(p);
+            }
+        }
+        if output && complete && !self.highlights.is_empty() && !self.highlight_collision(c) {
+            self.highlight_site = Some(c);
+        }
+    }
+}
+
+impl Plan {
+    fn projected_enumeration(&self, args: &[Id], forced: bool) -> Option<Site> {
+        let &[filter, label, column] = args else {
+            return None;
+        };
+        if !self.ast.is_label(label)
+            || self.ast.function(filter) != "FILTER"
+            || self.omitted(filter)
+            || !self.hint(filter).is_empty()
+        {
+            return None;
+        }
+        let [all, bound] = self.ast.args(filter)[..] else {
+            return None;
+        };
+        if self.ast.function(all) != "ALL" || self.omitted(all) || !self.hint(all).is_empty() {
+            return None;
+        }
+        let [field] = self.ast.args(all)[..] else {
+            return None;
+        };
+        let (t, c) = self.qualified(field)?;
+        let (other_table, other_column) = self.qualified(column)?;
+        if self.evaluates(field)
+            || !eq(t, other_table)
+            || !eq(c, other_column)
+            || !self.column_bound(bound, t, Some(c))
+        {
+            return None;
+        }
+        let mut site = Site::new(all, "ALL", false, vec![t.to_owned()], forced);
+        site.enumerated_key = Some(json!({ "table": t, "column": c }));
+        Some(site)
+    }
+
+    fn is_grouped_summary(&mut self, summary: Id, args: &[Id]) -> bool {
+        let keys = self
+            .ast
+            .args(summary)
+            .into_iter()
+            .take_while(|&a| !self.ast.is_label(a))
+            .filter_map(|a| self.qualified(a).map(|(t, c)| (key(t), key(c))))
+            .collect::<HashSet<_>>();
+        let has_key = |plan: &Self, n| {
+            plan.qualified(n)
+                .is_some_and(|(t, c)| keys.contains(&(key(t), key(c))))
+        };
+        let mut aliases = HashSet::new();
+        for p in self.ast.projections(summary) {
+            if !aliases.insert(key(&p.alias)) || keys.iter().any(|(_, name)| *name == key(&p.alias))
+            {
+                return false;
+            }
+        }
+        let mut i = 1;
+        while i < args.len() && !self.ast.is_label(args[i]) {
+            if !has_key(self, args[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        for pair in args[i..].chunks(2) {
+            if pair.len() != 2 || !self.ast.is_label(pair[0]) {
+                return false;
+            }
+            let iterator = self.ast.unwrap(pair[1]);
+            if !aggregate(self.ast.function(iterator)) || self.omitted(iterator) {
+                return false;
+            }
+            let [group, row] = self.ast.args(iterator)[..] else {
+                return false;
+            };
+            if self.ast.function(group) != "CURRENTGROUP"
+                || self.omitted(group)
+                || !self.ast.args(group).is_empty()
+                || self.evaluates(row)
+                || self.reads_filter_context(row)
+            {
+                return false;
+            }
+            for n in self.nodes(row) {
+                match self.ast.kind(n) {
+                    IdentifierName | QuotedName
+                        if !matches!(self.parent_kind(n), Some(CallExpression | QualifiedName)) =>
+                    {
+                        return false;
+                    }
+                    QualifiedName if !has_key(self, n) => return false,
+                    BracketedName
+                        if self.parent_kind(n) != Some(QualifiedName)
+                            && !aliases.contains(&key(self.ast.name(n))) =>
+                    {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    fn is_filtered_aggregate(&self, calculation: Id, predicate: Id) -> bool {
+        if self.ast.function(calculation) != "CALCULATETABLE" {
+            return false;
+        }
+        let args = self.ast.args(calculation);
+        let Some(&summary) = args.first() else {
+            return false;
+        };
+        if self.ast.function(summary) != "SUMMARIZECOLUMNS" {
+            return false;
+        }
+        let [field, label, agg] = self.ast.args(summary)[..] else {
+            return false;
+        };
+        let Some((table, column)) = self.qualified(field) else {
+            return false;
+        };
+        if !self.ast.is_label(label)
+            || eq(self.ast.name(label), column)
+            || !aggregate(self.ast.function(agg))
+        {
+            return false;
+        }
+        let [value] = self.ast.args(agg)[..] else {
+            return false;
+        };
+        if !self.qualified(value).is_some_and(|(t, _)| eq(t, table))
+            || self.evaluates(field)
+            || self.evaluates(value)
+            || !args[1..]
+                .iter()
+                .all(|&f| !self.evaluates(f) && self.column_bound(f, table, None))
+        {
+            return false;
+        }
+        let negation = self.ast.unwrap(predicate);
+        if self.ast.kind(negation) != PrefixUnaryExpression || !eq(self.operator(negation), "NOT") {
+            return false;
+        }
+        let Some(blank) = self.ast.expr(negation).map(|n| self.ast.unwrap(n)) else {
+            return false;
+        };
+        if self.ast.function(blank) != "ISBLANK" {
+            return false;
+        }
+        let [alias] = self.ast.args(blank)[..] else {
+            return false;
+        };
+        self.ast.kind(alias) == BracketedName
+            && eq(self.ast.name(label), self.ast.name(alias))
+            && !self.is_measure(self.ast.name(alias))
+    }
+
+    fn column_bound(&self, expr: Id, table: &str, column: Option<&str>) -> bool {
+        let comparison = self.ast.unwrap(expr);
+        if self.ast.kind(comparison) != BinaryExpression {
+            return false;
+        }
+        let [left, right] = self.ast.children(comparison)[..] else {
+            return false;
+        };
+        let op = self.operator(comparison);
+        if op == "&&" {
+            return self.column_bound(left, table, column)
+                && self.column_bound(right, table, column);
+        }
+        if !matches!(op, "=" | "==" | "<>" | "<" | "<=" | ">" | ">=")
+            || !self
+                .qualified(left)
+                .is_some_and(|(t, c)| eq(t, table) && column.is_none_or(|name| eq(c, name)))
+        {
+            return false;
+        }
+        self.ast.kind(right) == LiteralExpression
+            || match self.ast.function(right) {
+                "TODAY" => self.ast.args(right).is_empty(),
+                "DATE" => {
+                    let args = self.ast.args(right);
+                    args.len() == 3 && args.iter().all(|&a| self.ast.kind(a) == LiteralExpression)
+                }
+                _ => false,
+            }
+    }
+}
+
+fn aggregate(name: &str) -> bool {
+    matches!(
+        name,
+        "SUM"
+            | "SUMX"
+            | "COUNTROWS"
+            | "AVERAGE"
+            | "MIN"
+            | "MAX"
+            | "DISTINCTCOUNT"
+            | "DISTINCTCOUNTNOBLANK"
+            | "COUNT"
+            | "COUNTA"
+            | "COUNTAX"
+            | "COUNTX"
+            | "COUNTBLANK"
+            | "AVERAGEX"
+            | "AVERAGEA"
+            | "MINA"
+            | "MAXA"
+            | "MINX"
+            | "MAXX"
+            | "PRODUCT"
+            | "PRODUCTX"
+            | "MEDIAN"
+            | "MEDIANX"
+            | "CONCATENATEX"
+            | "STDEV.S"
+            | "STDEV.P"
+            | "STDEVX.S"
+            | "STDEVX.P"
+            | "VAR.S"
+            | "VAR.P"
+            | "VARX.S"
+            | "VARX.P"
+            | "PERCENTILE.INC"
+            | "PERCENTILE.EXC"
+            | "PERCENTILEX.INC"
+            | "PERCENTILEX.EXC"
+    )
+}
+
+fn filter_modifier(name: &str) -> bool {
+    matches!(
+        name,
+        "ALL" | "ALLEXCEPT" | "ALLNOBLANKROW" | "ALLSELECTED" | "REMOVEFILTERS" | "KEEPFILTERS"
+    )
+}
+
+fn table_function(name: &str) -> bool {
+    filter_modifier(name)
+        || matches!(
+            name,
+            "CALCULATETABLE"
+                | "ADDCOLUMNS"
+                | "SELECTCOLUMNS"
+                | "CROSSJOIN"
+                | "EXCEPT"
+                | "INTERSECT"
+                | "FIRSTDATE"
+                | "LASTDATE"
+                | "FIRSTNONBLANK"
+                | "LASTNONBLANK"
+                | "SUMMARIZECOLUMNS"
+                | "SUMMARIZE"
+                | "GROUPBY"
+                | "ROW"
+                | "TOPN"
+                | "FILTER"
+                | "TREATAS"
+                | "ADDMISSINGITEMS"
+                | "NATURALLEFTOUTERJOIN"
+                | "NATURALINNERJOIN"
+                | "UNION"
+                | "VALUES"
+                | "DISTINCT"
+                | "GENERATESERIES"
+                | "CALENDAR"
+                | "CALENDARAUTO"
+                | "DATATABLE"
+        )
+}
+
+fn scalar_function(name: &str) -> bool {
+    aggregate(name)
+        || matches!(
+            name,
+            "CALCULATE"
+                | "COALESCE"
+                | "IF"
+                | "EDATE"
+                | "DATE"
+                | "DIVIDE"
+                | "ROUND"
+                | "SELECTEDVALUE"
+                | "HASONEVALUE"
+                | "HASONEFILTER"
+                | "ISFILTERED"
+                | "ISCROSSFILTERED"
+                | "ISINSCOPE"
+                | "SWITCH"
+                | "CONTAINS"
+                | "CONTAINSROW"
+                | "ISEMPTY"
+                | "FIRSTNONBLANKVALUE"
+                | "LASTNONBLANKVALUE"
+        )
+}
+
+fn context_function(name: &str) -> bool {
+    matches!(
+        name,
+        "SELECTEDVALUE"
+            | "HASONEVALUE"
+            | "HASONEFILTER"
+            | "ISFILTERED"
+            | "ISCROSSFILTERED"
+            | "ISINSCOPE"
+            | "FILTERS"
+            | "ALLSELECTED"
+            | "ALLEXCEPT"
+            | "ISEMPTY"
+            | "CONTAINS"
+            | "CONTAINSROW"
+            | "CALCULATETABLE"
+            | "FIRSTDATE"
+            | "LASTDATE"
+            | "FIRSTNONBLANK"
+            | "LASTNONBLANK"
+            | "FIRSTNONBLANKVALUE"
+            | "LASTNONBLANKVALUE"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn analyze(dax: &str) -> Plan {
+        Plan::new(dax.to_owned(), &Value::Null, &Value::Null).unwrap()
+    }
+
+    #[test]
+    fn grouped_rows_filter_the_materialized_summary_only() {
+        let plan = analyze(
+            r#"DEFINE VAR G = SUMMARIZECOLUMNS('T'[D], 'T'[K], "V", SUM('T'[X]))
+            EVALUATE GROUPBY(G, 'T'[D], "N", SUMX(CURRENTGROUP(), IF([V] > 0, 1, 0)))"#,
+        );
+        assert_eq!(plan.analysis["tier"], "Canonical");
+        assert_eq!(plan.sites.len(), 1);
+        assert_eq!(plan.sites[0].kind, "SUMMARIZECOLUMNS");
+        assert!(plan.output.is_none());
+    }
+
+    #[test]
+    fn enumeration_uses_the_bound_column_despite_operator_trivia() {
+        let plan = analyze(
+            r#"EVALUATE SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] /* inclusive */ >= TODAY()), "D", 'T'[D])"#,
+        );
+        assert_eq!(plan.sites.len(), 1);
+        assert_eq!(
+            plan.sites[0].enumerated_key,
+            Some(json!({ "table": "T", "column": "D" }))
+        );
+    }
+
+    #[test]
+    fn aligned_top_rank_can_use_a_projected_alias() {
+        let plan = analyze(
+            r#"EVALUATE SELECTCOLUMNS(TOPN(10, VALUES('T'[D]), 'T'[D], DESC), "Date", 'T'[D])
+            ORDER BY [Date] /* direction */ DESC"#,
+        );
+        assert_eq!(plan.tops.len(), 1);
+        assert!(plan.aligned(plan.tops[0]));
+        assert!(!plan.top_after_output);
+    }
+}
