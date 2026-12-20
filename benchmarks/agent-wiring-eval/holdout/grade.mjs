@@ -1,9 +1,8 @@
 import { readFileSync } from "node:fs";
 
-// Compare the five small templates, not arbitrary DAX. Preserve whitespace inside literals and identifiers.
+// Compare tokens in the five small templates, not arbitrary DAX.
 function compact(dax) {
-  return dax.replace(/"(?:""|[^"])*"|'(?:''|[^'])*'|\[(?:\]\]|[^\]])*\]|\s+/g,
-    token => token.trim() ? token : "");
+  return (dax.match(/"(?:""|[^"])*"|'(?:''|[^'])*'|\[(?:\]\]|[^\]])*\]|[\p{L}_][\p{L}\p{M}\p{N}_]*|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|>=|<=|<>|==|&&|\|\||\/\/|--|\/\*|\*\/|\S/gu) ?? []).join(" ");
 }
 
 const templates = Object.fromEntries(["months", "accounts", "product-types", "kpis-budget", "trend"]
@@ -20,17 +19,17 @@ function expected(id, { month, account }) {
   const variants = [];
   for (const order of [filters, [...filters].reverse()]) {
     for (const args of [order, order.map(f => `KEEPFILTERS(${f})`)]) {
-      variants.push(id === "kpis-budget"
+      variants.push(compact(id === "kpis-budget"
         ? `${raw.slice(0, -1)},${args.join(",")})`
-        : raw.replace('"Sales"', `${args.join(",")},"Sales"`));
+        : raw.replace('"Sales"', `${args.join(",")},"Sales"`)));
     }
   }
   // Selective injection can share the Account predicate across the two window VARs and main grouping.
   if (id === "trend") {
     const ref = "KEEPFILTERS(__ix_f1)";
-    variants.push(`DEFINEVAR__ix_f1=${filters[0]}` + raw
+    variants.push(compact(`DEFINE VAR __ix_f1=${filters[0]} ` + raw
       .replace(/\[Trend (?:start|end) month\]/g, measure => `CALCULATE(${measure},${ref})`)
-      .replace('"Sales"', `${ref},"Sales"`));
+      .replace('"Sales"', `${ref},"Sales"`)));
   }
   return variants;
 }
