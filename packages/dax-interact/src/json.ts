@@ -57,6 +57,15 @@ function value(input: Scalar | Values | Predicate | undefined, validate = true) 
   return "kind" in input ? predicate(input, validate) : values(input);
 }
 
+export function hasDefault(binding: Binding) {
+  if (binding?.onEmpty === "error" || !binding) return false;
+  if (binding.kind !== "scalar" && binding.onEmpty !== "useDefault") return true;
+  const v = binding.default;
+  if (binding.onEmpty === "elide" || v == null) return false;
+  if (typeof v !== "object") return true;
+  return "kind" in v ? v.kind !== "set" || v.values?.length > 0 : v.length > 0;
+}
+
 function binding(b: Binding, validate: boolean) {
   return { kind: b.kind, onEmpty: b.onEmpty, default: value(b.default, validate),
     column: "column" in b && b.column ? field(b.column) : undefined,

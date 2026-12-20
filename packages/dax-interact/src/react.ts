@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { InteractiveQuery } from "./contracts.js";
-import { projectConfig } from "./json.js";
+import { hasDefault, projectConfig } from "./json.js";
 import { registerFabricTarget, type FabricTargetOptions, type FabricTargetState } from "./target.js";
 
 const useCommitEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
@@ -14,8 +14,9 @@ function registrationKey(query: string | InteractiveQuery) {
       typeof value === "number" && !Number.isFinite(value) ? { nonFinite: String(value) } : value);
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
-    // Keep malformed inline bindings stable and let DaxClient report the refusal.
-    return JSON.stringify({ dax, defaultDax, invalid: error.message });
+    // DaxClient can bypass projection for defaultDax even with a malformed binding.
+    const defaults = Object.entries(query.parameters ?? {}).map(([name, b]) => [name, hasDefault(b)]);
+    return JSON.stringify({ dax, defaultDax, defaults, invalid: error.message });
   }
 }
 

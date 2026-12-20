@@ -301,6 +301,28 @@ test("React lets the client refuse invalid ranking defaults instead of throwing 
   await act(async () => root.unmount());
 });
 
+test("React stops bypassing malformed defaults when the binding becomes required", async t => {
+  const client = new DaxClient({ schema }), manager = managerFor(), calls = [];
+  t.after(() => client.dispose());
+  await client.preload();
+  function Trend({ onEmpty }) {
+    const template = { dax: "EVALUATE @Filter", defaultDax: query, parameters: {
+      Filter: { kind: "filterTable", onEmpty, default: { kind: "topN", count: 1, orderBy: "[Net sales EUR]" } },
+    } };
+    return useFabricTarget({ manager, targetId: "trend", client, query: template, execute: async dax => calls.push(dax) }).status;
+  }
+  let root;
+  await act(async () => { root = create(createElement(Trend, { onEmpty: "useDefault" })); });
+  assert.equal(root.toJSON(), "ready");
+  await act(async () => root.update(createElement(Trend, { onEmpty: "error" })));
+  assert.equal(root.toJSON(), "refused");
+  await act(async () => select(manager, "Bike"));
+  await act(async () => manager.clearSource("products"));
+  assert.equal(root.toJSON(), "refused");
+  assert.deepEqual(calls, [query]);
+  await act(async () => root.unmount());
+});
+
 test("React does not reuse a blank binding when its replacement is non-finite", async t => {
   const manager = managerFor(), client = new DaxClient({ schema });
   t.after(() => client.dispose());

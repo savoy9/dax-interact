@@ -1,5 +1,5 @@
-import type { Binding, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
-import { configJson, requestJson, schemaJson } from "./json.js";
+import type { InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
+import { configJson, hasDefault, requestJson, schemaJson } from "./json.js";
 import { notify } from "./notify.js";
 
 interface Bridge {
@@ -36,15 +36,6 @@ function template(query: Query): InteractiveQuery {
 }
 function config(query: InteractiveQuery) {
   return query.parameters ? project(() => configJson(query)) : null;
-}
-
-function hasDefault(binding: Binding) {
-  if (binding?.onEmpty === "error" || !binding) return false;
-  if (binding.kind !== "scalar" && binding.onEmpty !== "useDefault") return true;
-  const v = binding.default;
-  if (binding.onEmpty === "elide" || v == null) return false;
-  if (typeof v !== "object") return true;
-  return "kind" in v ? v.kind !== "set" || v.values.length > 0 : v.length > 0;
 }
 
 function project(serialize: () => string) {
