@@ -4,13 +4,35 @@ ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does n
 
 ## Browser setup
 
-Serve `dist/_framework` intact alongside the ESM files. With Vite or another bundler, copy the entire directory to `public/dax/_framework` and pass the absolute URL to `dotnet.js` as below. Serve `.wasm` as `application/wasm`. `runtimeUrl` can be omitted for unbundled ESM and Node.
+### Vite
+
+Add the runtime plugin to `vite.config.ts`. It is independent of the `daxPlugin` query checks below.
+
+```ts
+import { defineConfig } from "vite";
+import { daxRuntime } from "dax-interact/vite";
+
+export default defineConfig({
+  base: "/demo/", // Omit for a site served at /.
+  plugins: [daxRuntime()],
+});
+```
+
+Use `new DaxClient()` or the exported `preload()` without a `runtimeUrl` or a `public` directory. In development the plugin serves the installed SDK's runtime. `vite build` emits one content-versioned `_framework` tree with the original loader, boot metadata and referenced assets. Deploy the entire output under the configured `base`, not under each client-side route. Rebuild after upgrading the SDK. If the plugin reports missing or mismatched files, reinstall `dax-interact` or rebuild the local SDK with `npm run build`.
+
+See the [minimal Vite app](test/vite) for a parameterized rewrite. The browser test uses an installed Google Chrome via `playwright-core` and runs the app in development and static preview at `/` and `/demo/`.
+
+### Manual hosting and other environments
+
+Unbundled ESM and Node use the adjacent `dist/_framework` by default. To host the runtime yourself, copy that entire directory intact and pass an absolute `runtimeUrl` pointing to `dotnet.js`. An explicit URL takes precedence even with the Vite plugin enabled.
+
+If WebAssembly streaming fails on a static host, inspect the `.wasm` requests in the browser's Network panel. Check for HTTP 200 and `Content-Type: application/wasm`. A `text/html` response often means an SPA fallback returned `index.html` instead of the asset: check the deployment base and serve static files before the fallback. For `application/octet-stream`, configure the host's `.wasm` MIME mapping.
 
 ```ts
 import { DaxClient, defineInteractiveQuery, fromFabric } from "dax-interact";
 
 const client = new DaxClient({
-  runtimeUrl: new URL("/dax/_framework/dotnet.js", location.origin).href,
+  // Manual hosting only: runtimeUrl: new URL("/dax/_framework/dotnet.js", location.origin).href,
   executeQuery: dax => connector.executeQuery({ query: dax }),
   onSchemaError: console.warn,
   onMetrics: console.debug,

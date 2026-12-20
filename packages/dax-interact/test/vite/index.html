@@ -1,0 +1,12 @@
+<!doctype html>
+<title>DAX rewrite</title>
+<output></output>
+<script type="module">
+  import { preload } from "dax-interact";
+  import { rewrite } from "/rewrite.js";
+
+  window.result = preload().then(() => rewrite());
+  window.result.then(result => {
+    document.querySelector("output").textContent = result.dax ?? JSON.stringify(result.diagnostics);
+  });
+</script>

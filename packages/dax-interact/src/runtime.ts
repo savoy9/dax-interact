@@ -1,5 +1,6 @@
 import type { Binding, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
 import { configJson, requestJson, schemaJson } from "./json.js";
+import { defaultRuntimeUrl } from "./runtime-url.js";
 
 interface Bridge {
   PrepareQuery(dax: string, config: string | null, schema: string | null): string;
@@ -95,7 +96,7 @@ function infoRows(table: InfoTable) {
 }
 
 export interface ClientOptions {
-  /** Absolute URL to the published dotnet.js, or the adjacent _framework by default. */
+  /** Absolute URL to dotnet.js. Overrides Vite discovery and the adjacent _framework default. */
   runtimeUrl?: string;
   schema?: ModelSchema;
   executeQuery?: (dax: string) => Promise<{ table: InfoTable }>;
@@ -132,7 +133,7 @@ export class DaxClient {
   async preload(): Promise<void> {
     this.checkOpen();
     if (this.bridge) return;
-    const url = this.options.runtimeUrl ?? new URL("./_framework/dotnet.js", import.meta.url).href;
+    const url = this.options.runtimeUrl ?? defaultRuntimeUrl();
     let loading = runtimes.get(url);
     if (!loading) {
       loading = load(url).catch(error => { runtimes.delete(url); throw error; });

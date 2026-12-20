@@ -1,11 +1,12 @@
-import { copyFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { runtimeFiles } from "./src/runtime-files.js";
 
 const source = "obj/publish/wwwroot/_framework";
-const { resources } = JSON.parse(readFileSync(`${source}/blazor.boot.json`, "utf8"));
-const files = ["dotnet.js", "blazor.boot.json"];
-for (const group of ["jsModuleNative", "jsModuleRuntime", "wasmNative", "coreAssembly", "assembly"]) {
-  files.push(...Object.keys(resources[group]));
-}
+const files = runtimeFiles(source);
 rmSync("dist/_framework", { recursive: true, force: true });
-mkdirSync("dist/_framework", { recursive: true });
-for (const file of files) copyFileSync(`${source}/${file}`, `dist/_framework/${file}`);
+for (const [file, bytes] of files) {
+  const target = `dist/_framework/${file}`;
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, bytes);
+}
