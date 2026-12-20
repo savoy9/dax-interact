@@ -1,0 +1,66 @@
+# SpaceParts agent wiring: starter T1
+
+Run from the repository root with Git, Node 22.18+, npm and the .NET 9 SDK.
+Only package restore needs network access. No agent or Fabric credentials are
+needed for the smoke run.
+
+```powershell
+dotnet build -c Release
+Push-Location packages\dax-interact
+npm install --no-package-lock
+npm run build
+Pop-Location
+node benchmarks\agent-wiring-eval\run.mjs --dry-run
+```
+
+The runner writes `scorecard.json` (including each emitted DAX string) and
+`scorecard.md` under `benchmarks/agent-wiring-eval/scorecard` or `--out DIR`.
+It exits nonzero if either arm fails. Dry-run substitutes deterministic edits
+for the coding agent, **not** for the interaction manager, CLI, WASM, app or
+grader. Expect both arms to pass with five requests per step, four `.dax`
+files changed in A and zero in B. These are smoke results, not agent pass rates.
+
+## Agent trial
+
+Replace `--dry-run` with `--driver PATH` pointing to a trusted Node script.
+The runner invokes `node PATH A` then `node PATH B`, each in a fresh detached
+worktree with dependencies installed. Have the script run the same agent with
+equal budgets in its working directory, supplying only `task.md` and
+`quickstart.md`. Leave edits there and exit zero when done. Use a fresh agent
+context restricted to that directory: worktrees isolate files and history,
+not processes or permissions. The hidden tests are copied in only after the
+driver and ordinary checks finish. Temporary worktrees are removed on exit.
+
+Arm B also gets the built ESM package, the CLI on `PATH` and the full runtime
+under `public/dax/_framework`. Use the public URL in Vite and the package's
+adjacent assets under Vitest. The runner checks the original app commands
+(`tsc -b`, `vite build`, `vitest run`) and additionally runs `dax-interact
+check src/queries` in B. Schema-unavailable warnings are expected offline.
+
+The jsdom grader drives the controls and spies on the Rayfin `executeQuery`
+boundary. It compares every request against the original five templates with
+the expected target-specific filters, allowing both filter orders, plain
+or `KEEPFILTERS` arguments and the SDK's shared Trend variable. Unchanged
+targets may skip a request. This is a narrow behavioral check, not a general
+DAX equivalence proof, live numerical parity or verification of library usage.
+Review the agent's choice of APIs separately.
+
+## Unwired baseline
+
+The [MIT-licensed SpaceParts app](https://github.com/savoy9/AlexsPublicPowerBIStuff/tree/d1fd8f6429701818ecff305f8031a6c69427dba7/Rayfin%20Performance/SpaceParts/app)
+is the source of the Overview queries and report structure. The fixture keeps
+the Month, Key Accounts, Product Types, KPI and Trend slice, removes insertion
+markers and manager wiring, and replaces auth, live data and chart dependencies
+with native controls and fixed Rayfin-shaped display tables. No external checkout
+is used. To run this fixture alone, use the following commands; peers are
+explicit because npm 10 can fail resolving Vite's optional peer cycle.
+
+```powershell
+Push-Location benchmarks\agent-wiring-eval\fixtures\spaceparts
+npm install --legacy-peer-deps --no-package-lock
+npm run typecheck
+npm run build
+npm test
+Pop-Location
+node --test benchmarks\agent-wiring-eval\holdout\grade.test.mjs
+```
