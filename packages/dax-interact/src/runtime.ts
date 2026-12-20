@@ -99,6 +99,7 @@ interface SchemaEntry {
   promise: Promise<string>;
   controller: AbortController;
   hasReplacement(): boolean;
+  reported?: WeakSet<DaxClient>;
   consumers: Set<() => void>;
   readers: number;
   release(): void;
@@ -165,12 +166,20 @@ export class SharedSchemaProvider {
       if (this.pending.get(scope) === entry) this.pending.delete(scope);
       throw error;
     });
+    const entry = this.createEntry(scope, promise, controller);
+    this.pending.set(scope, entry);
+    return entry;
+  }
+
+  // Keep retained callbacks out of the loader's closure, which captures the initiating client.
+  private createEntry(scope: string, promise: Promise<string>, controller: AbortController): SchemaEntry {
     const entry: SchemaEntry = {
       promise, controller, consumers: new Set(), readers: 0,
       hasReplacement: () => this.pending.has(scope) || this.snapshots.has(scope),
-      release: () => { if (--entry.readers === 0) this.trim(); },
+      release: () => {
+        if (--entry.readers === 0 && this.snapshots.get(scope) === entry) this.trim();
+      },
     };
-    this.pending.set(scope, entry);
     return entry;
   }
 }
@@ -298,7 +307,7 @@ export class DaxClient {
     }
   }
 
-  private async ready<T>(timing: TimingMetrics, run: (bridge: Bridge) => T): Promise<T> {
+  private async withRuntime<T>(timing: TimingMetrics, run: (bridge: Bridge) => T): Promise<T> {
     for (;;) {
       this.checkOpen();
       if (this.options.sharedSchema) void this.hydrateInBackground();
@@ -310,8 +319,12 @@ export class DaxClient {
         if (entry?.controller.signal.aborted) {
           // Join a replacement, but never restart a discarded scope on our own (e.g. after sign-out).
           if (entry.hasReplacement()) continue;
-          notify(this.options.onSchemaError, entry.controller.signal.reason);
-          this.checkOpen();
+          entry.reported ??= new WeakSet();
+          if (!entry.reported.has(this)) {
+            entry.reported.add(this);
+            notify(this.options.onSchemaError, entry.controller.signal.reason);
+            this.checkOpen();
+          }
         }
         return run(this.bridge!);
       } finally {
@@ -376,7 +389,7 @@ export class DaxClient {
 
   async prepare(query: Query): Promise<PreparedQuery> {
     const start = now(), timing = metrics();
-    return this.ready(timing, bridge => {
+    return this.withRuntime(timing, bridge => {
       const entry = this.plan(bridge, template(query), timing, true);
       return this.finish({ ...entry.current!, handle: entry.handle }, timing, start);
     });
@@ -398,7 +411,7 @@ export class DaxClient {
         ...(request.explain && { explanation: { decisions: [], summary: "No active interaction; skipped the planner." } }),
         appliedStrategy: { usedSchema: false, boundParameters: Object.keys(base.parameters ?? {}), injectedSites: 0 } }, timing, start);
     }
-    return this.ready(timing, bridge => this.rewriteCore(bridge, typeof query === "number" ? query : base!, request, timing, start));
+    return this.withRuntime(timing, bridge => this.rewriteCore(bridge, typeof query === "number" ? query : base!, request, timing, start));
   }
 
   private rewriteCore(bridge: Bridge, query: InteractiveQuery | number, request: InteractionRequest, timing: TimingMetrics, start: number) {
@@ -424,7 +437,7 @@ export class DaxClient {
   }
 
   async analyzeQuery(query: Query, configDocument?: string): Promise<QueryAnalysis> {
-    return this.ready(metrics(), bridge => {
+    return this.withRuntime(metrics(), bridge => {
       const q = template(query);
       return decode<QueryAnalysis>(bridge.AnalyzeQuery(q.dax, configDocument ?? config(q), this.schema));
     });

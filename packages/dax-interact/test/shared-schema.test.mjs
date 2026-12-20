@@ -35,6 +35,13 @@ function label(visual) {
   return JSON.parse(visual.exportSchemaJson()).tables[1].name;
 }
 
+function holdBoot(t, visual) {
+  const gate = Promise.withResolvers();
+  const boot = visual.boot.bind(visual);
+  t.mock.method(visual, "boot", () => gate.promise.then(boot));
+  return gate.resolve;
+}
+
 test("shared hydration is lazy, joins across clients and reuses a positional snapshot", async t => {
   const provider = new SharedSchemaProvider();
   const a = connector("A", { positional: true }), b = connector("B");
@@ -94,22 +101,45 @@ test("explicit hydration retains the new snapshot while an older reader waits fo
   const first = connector("first"), second = connector("second");
   await client(t, provider, "A", first).hydrateInBackground();
   const a = client(t, provider, "A", first), b = client(t, provider, "B", second);
-  const gate = Promise.withResolvers();
-  const boot = a.boot.bind(a);
-  t.mock.method(a, "boot", () => gate.promise.then(boot));
+  const resume = holdBoot(t, a);
   const reading = a.rewrite(dax, request);
   try {
     await b.hydrateInBackground();
     assert.ok(b.exportSchemaJson());
     assert.equal(label(b), "second");
   } finally {
-    gate.resolve();
+    resume();
     assert.equal((await reading).status, "ok");
   }
   assert.equal(a.exportSchemaJson(), null);
   await b.hydrateInBackground();
   assert.equal(label(b), "second");
   assert.equal(second.calls.length, 4);
+});
+
+test("releasing an invalidated reader cannot trim the replacement it is about to join", async t => {
+  const provider = new SharedSchemaProvider(1);
+  const first = connector("first"), stale = connector("stale"), fresh = connector("fresh", { type: "Date" });
+  const warm = client(t, provider, "A", first), a = client(t, provider, "A", first);
+  const b = client(t, provider, "B", stale), peer = client(t, provider, "B", fresh);
+  await warm.hydrateInBackground();
+  const resumeA = holdBoot(t, a), resumeB = holdBoot(t, b);
+  const pinned = a.prepare(dax);
+  const rewriting = b.rewrite(dax, request);
+  try {
+    await Promise.resolve();
+    provider.invalidate("B");
+    await peer.hydrateInBackground();
+    await warm.hydrateInBackground(); // Promote A, making B the oldest snapshot.
+    resumeB();
+    assert.match((await rewriting).dax, /dt"2025/);
+    assert.equal(stale.calls.length, 4);
+    assert.equal(fresh.calls.length, 4);
+  } finally {
+    resumeA();
+    resumeB();
+    await Promise.all([pinned, rewriting]);
+  }
 });
 
 test("a stalled rewrite joins a peer's replacement flight immediately after invalidation", async t => {
@@ -140,17 +170,17 @@ test("a stalled rewrite joins a peer's replacement flight immediately after inva
   }
 });
 
-test("clearing a stalled rewrite reports invalidation without restarting the scope", async t => {
+test("clearing stalled engine calls reports invalidation once without restarting the scope", async t => {
   const provider = new SharedSchemaProvider();
   const source = connector("stale", { wait: () => new Promise(() => {}) });
   const errors = [];
   const chart = client(t, provider, scope, source, { onSchemaError: error => errors.push(error) });
   await chart.preload();
-  const rewriting = chart.rewrite(dax, request);
+  const waiting = Promise.all([chart.rewrite(dax, request), chart.analyzeQuery(dax)]);
   await Promise.resolve();
   provider.clear();
-  const result = await Promise.race([rewriting, new Promise(resolve => setImmediate(resolve))]);
-  assert.equal(result?.status, "degraded");
+  const results = await Promise.race([waiting, new Promise(resolve => setImmediate(resolve))]);
+  assert.equal(results?.[0].status, "degraded");
   assert.equal(errors.length, 1);
   assert.match(errors[0].message, /invalidated/);
   assert.equal(source.calls.length, 4);
