@@ -1,4 +1,4 @@
-import type { Binding, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
+import type { Binding, BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
 import { configJson, requestJson, schemaJson } from "./json.js";
 import { defaultRuntimeUrl } from "./runtime-url.js";
 
@@ -8,6 +8,7 @@ interface Bridge {
   ReleaseQuery(handle: number): boolean;
   Rewrite(dax: string, request: string, schema: string | null): string;
   AnalyzeQuery(dax: string, config: string | null, schema: string | null): string;
+  SuggestBindings(dax: string, config: string | null, schema: string | null): string;
   BuildSchemaFromInfoViews(tables: string, columns: string, relationships: string, measures: string,
     caseSensitive: boolean, collation: string | null): string;
 }
@@ -286,6 +287,13 @@ export class DaxClient {
     this.checkOpen();
     const q = template(query);
     return decode<QueryAnalysis>(bridge.AnalyzeQuery(q.dax, configDocument ?? config(q), this.schema));
+  }
+
+  async suggestBindings(query: Query): Promise<BindingSuggestions> {
+    const bridge = await this.ready(metrics());
+    this.checkOpen();
+    const q = template(query);
+    return decode<BindingSuggestions>(bridge.SuggestBindings(q.dax, config(q), this.schema));
   }
 
   release(handle: number): boolean {

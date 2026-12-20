@@ -30,6 +30,8 @@ public sealed record Binding(string Kind, Field? Column = null, JsonElement? Def
     internal Field[] Fields => Columns is { Length: > 0 } ? Columns : Column is null ? [] : [Column];
 }
 public sealed record QueryConfig(Dictionary<string, Binding>? Parameters = null);
+public sealed record BindingSuggestion(string Name, Binding Binding, string Evidence, SourceSpan[] Spans, string Reason);
+public sealed record BindingSuggestions(BindingSuggestion[] Suggestions, Diagnostic[] Diagnostics);
 public sealed record SortKey(string? Alias = null, Field? Column = null, string Direction = "asc");
 public sealed record Cursor(JsonElement[] Values, string StateHash);
 public sealed record InteractionRequest(Predicate[]? Filters = null, Predicate[]? Highlights = null,
@@ -62,6 +64,7 @@ public sealed record Benchmark(double PrepareMs, int Iterations, double P50Ms, d
 [JsonSerializable(typeof(ModelSchema))]
 [JsonSerializable(typeof(InteractionRequest))]
 [JsonSerializable(typeof(QueryConfig))]
+[JsonSerializable(typeof(BindingSuggestions))]
 [JsonSerializable(typeof(PreparedQuery))]
 [JsonSerializable(typeof(RewriteResult))]
 [JsonSerializable(typeof(CheckResult[]))]

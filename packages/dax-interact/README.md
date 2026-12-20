@@ -115,6 +115,23 @@ TypeScript infers table metadata such as `all.caption` and `highlighted.caption`
 - `dualQuery`: pass the `highlightDax` result as `highlightTable`. `highlightOnly`: `table` itself is the subset; supply a cached baseline with a nonempty `id` matching `expectedBaselineId`. Scope that ID to the query, model/data version, permissions, parameters, filters, sort and page, excluding the highlight. Do not use the rewrite's cursor `stateHash` as a baseline identity.
 - Separate results use `highlight` (default `name`) for the subset measure column and match the full ordered `groupingKeys` tuple by value and type (strings, finite numbers, booleans and `null`). Use `[]` for a single-row KPI. Subset-only groups are ignored. Duplicate keys, ambiguous mappings, missing columns, malformed rows and stale identities throw errors.
 
+## Suggest bindings at authoring time
+
+Use `client.suggestBindings(query)` or `suggestBindings(query, client)` with a DAX string or query definition. For example, with a client whose schema includes `Item[Color]`:
+
+```ts
+const dax = "EVALUATE TREATAS(@Colors, 'Item'[Color])";
+const { suggestions, diagnostics } = await client.suggestBindings(dax);
+// Show the author the proposed binding, evidence, reason, spans and diagnostics.
+const colors = suggestions.find(s => s.name === "Colors");
+if (colors && authorApproved(colors)) {
+  const query = { dax, parameters: { Colors: colors.binding } };
+  await client.prepare(query);
+}
+```
+
+`authorApproved` is your application's review step. Suggestions never register bindings or choose defaults, empty-selection behavior, replacement or scope. `filterValues` requires a direct single-column `TREATAS` constructor; `scalar` requires a direct comparison with a qualified column on either side. Spans refer to the original placeholders (one-based line/column, UTF-16 length). `schemaConfirmed` includes a known `column.dataType`; `syntaxOnly` omits it when the schema or type is unavailable. Missing or ambiguous columns and unsupported positions get no suggestion. Conflicting references or configuration yield diagnostics, never an override.
+
 ## Dev and build checks
 
 Use `analyzeQuery(query, client)` or `checkQueries({name: query}, client)` for in-memory diagnostics. The Node-only `checkFiles(files, options)` helper and Vite plugin throw on incompatible files and, in strict mode, warnings. Set `cli` to an executable path instead of loading WASM. Each `configs` entry accepts a binding config object or a JSON file path.

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileDaxFilters, resolveInteractionConfiguration } from "@microsoft/fabric-interaction-manager";
-import { DaxClient, defineInteractiveQuery, fromCachedSchema, fromFabric, checkQueries } from "dax-interact";
+import { DaxClient, defineInteractiveQuery, fromCachedSchema, fromFabric, checkQueries, suggestBindings } from "dax-interact";
 import { checkFiles, daxPlugin } from "dax-interact/build";
 import { queries, fields, set, account, source, request, schema, read, path } from "./fixtures.mjs";
 
@@ -13,6 +13,28 @@ const kpi = 'EVALUATE ROW("Sales", [Net sales EUR])';
 const parameterized = defineInteractiveQuery({
   dax: `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Account'[Account Type]))`,
   parameters: { Types: { kind: "filterValues", column: fields.type, default: ["Retail"], onEmpty: "useDefault" } },
+});
+
+test("binding suggestions cross WASM without changing the template or registering a binding", async () => {
+  const column = { table: "Item", column: "Color", dataType: "string" };
+  const client = new DaxClient({ schema: { tables: [{ name: "Item" }],
+    columns: [{ table: "Item", name: "Color", dataType: "string" }], measures: [], relationships: [] } });
+  const dax = "EVALUATE TREATAS(@Colors, 'Item'[Color])";
+  try {
+    const { suggestions, diagnostics } = await suggestBindings(dax, client);
+    assert.deepEqual(diagnostics, []);
+    assert.equal(suggestions.length, 1);
+    const [s] = suggestions;
+    assert.equal(s.name, "Colors");
+    assert.equal(s.evidence, "schemaConfirmed");
+    assert.deepEqual(s.spans, [{ line: 1, col: 18, length: 7 }]);
+    assert.deepEqual(s.binding, { kind: "filterValues", column });
+    const request = { parameters: { Colors: ["red"] } };
+    assert.equal((await client.rewrite(dax, request)).status, "refused");
+    const approved = { dax, parameters: { [s.name]: s.binding } };
+    assert.deepEqual(await client.suggestBindings(approved), { suggestions: [], diagnostics: [] });
+    assert.equal((await client.rewrite(approved, request)).dax, `EVALUATE TREATAS({ "red" }, 'Item'[Color])`);
+  } finally { client.dispose(); }
 });
 
 test("explanation is opt-in per call, including prepared rewrites and cold bypass", async () => {

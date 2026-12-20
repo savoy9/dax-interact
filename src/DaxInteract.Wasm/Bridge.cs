@@ -53,6 +53,10 @@ public static partial class Bridge
         Export(() => JsonSerializer.Serialize(QueryLinter.Check(dax, Config(configJson), Schema(schemaJson)), Json.QueryAnalysis));
 
     [JSExport]
+    public static string SuggestBindings(string dax, string? configJson, string? schemaJson) =>
+        Export(() => JsonSerializer.Serialize(QueryAnalyzer.SuggestBindings(dax, Config(configJson), Schema(schemaJson)), Json.BindingSuggestions));
+
+    [JSExport]
     public static string BuildSchemaFromInfoViews(string tablesJson, string columnsJson, string relationshipsJson,
         string measuresJson, bool caseSensitive, string? collation) => Export(() =>
     {
