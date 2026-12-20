@@ -45,6 +45,82 @@ Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDa
 
 The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Four parallel `INFO.VIEW` requests share one promise; the default timeout is 10 seconds. An unavailable schema yields `DAXR3001_SCHEMA_UNAVAILABLE` on engine calls. Retry hydration or use `DaxClient.fromCachedSchema(json, options)` with a prior `client.exportSchemaJson()` result (null before success). Scope caches by model, permissions and schema version. Supply model `caseSensitive` and `collation` in client options when known.
 
+## Filter a Fabric target
+
+Install `@microsoft/fabric-interaction-manager` 1.5 in the host. The optional
+`dax-interact/fabric` entry point reads `getTargetState` on registration and
+on each `subscribeTarget` notification. It uses `fromFabric` on the resolved
+semantic selections, not the compiled DAX arguments of Fabric's managed query
+factory. Fabric still decides which sources affect the target.
+
+```ts
+import { InteractionManager } from "@microsoft/fabric-interaction-manager";
+import { DaxClient } from "dax-interact";
+import { registerFabricTarget } from "dax-interact/fabric";
+
+const manager = new InteractionManager({
+  semanticModelId: "demo",
+  fields: { product: { table: "Product", column: "Name", dataType: "string" } },
+  components: { products: { kind: "slicer" }, trend: { kind: "visual", canHighlight: false } },
+});
+const target = {
+  manager, targetId: "trend", client: new DaxClient(),
+  query: `EVALUATE SUMMARIZECOLUMNS('Date'[Month], "Sales", [Sales])`,
+  execute: (dax: string) => connector.executeQuery({ query: dax }),
+};
+const unregister = registerFabricTarget(target, state => {
+  if (state.status === "loading") return;
+  if (state.rewrite?.diagnostics.length) console.warn(state.rewrite.diagnostics);
+  if (state.status === "ready") renderTrend(state.data);
+  if (state.status === "error") console.error(state.error);
+});
+
+// From separate UI events, after the initial load:
+const select = (value: string) => manager.replaceSourceSelection("products", [
+  { predicates: [{ type: "set", fieldId: "product", values: [{ kind: "value", value }] }] },
+]);
+select("Bike");                 // select
+select("Helmet");               // change
+manager.clearSource("products"); // clear
+// On teardown: unregister();
+```
+
+The host executes only `ok` or `degraded` rewrites. Inspect `state.rewrite`
+for diagnostics, including on `refused` (no execution). Active highlights,
+invalid selections and host failures produce `error`, never a fallback query.
+New selections and teardown suppress stale results and errors; they don't
+cancel a host request already in flight.
+
+Initial load and clear use the normal bypass when eligible. Otherwise
+`client.rewrite` reuses the client's prepared plan keyed by DAX and bindings;
+schema hydration invalidates it. Unregister before replacing the template
+or switching models, then register with the new query or model-scoped client.
+Only the subscription belongs to the target. Dispose the client once all
+users of that model are finished.
+
+### React
+
+With React 18 or 19, use the same `target` options **instead of** registering
+manually. Keep the manager, client, query definition and executor stable
+between renders. Replacing any of them or `targetId` starts a fresh load;
+unmounting unsubscribes automatically.
+
+```tsx
+import { useFabricTarget } from "dax-interact/react";
+
+function Trend() {
+  const state = useFabricTarget(target);
+  if (state.status === "loading") return <p>Loading...</p>;
+  if (state.status === "error") return <p>{String(state.error)}</p>;
+  return <>
+    {state.rewrite.diagnostics.map((d, i) => <p key={i}>{d.message}</p>)}
+    {state.status === "ready" && <TrendChart data={state.data} />}
+  </>;
+}
+```
+
+Neither React nor Interaction Manager is loaded by the base SDK.
+
 ## Dev and build checks
 
 Use `analyzeQuery(query, client)` or `checkQueries({name: query}, client)` for in-memory diagnostics. The Node-only `checkFiles(files, options)` helper and Vite plugin throw on incompatible files and, in strict mode, warnings. Set `cli` to an executable path instead of loading WASM. Each `configs` entry accepts a binding config object or a JSON file path.
