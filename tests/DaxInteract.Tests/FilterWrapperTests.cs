@@ -115,6 +115,24 @@ public partial class EngineTests
         Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
     }
 
+    [Fact]
+    public void UnusedScalarCannotTakeThePlaceOfTheProjectedFilterTarget()
+    {
+        var schema = DateModel with
+        {
+            Tables = [.. DateModel.Tables, new("U")],
+            Columns = [.. DateModel.Columns, new("U", "K", "String")]
+        };
+        var query = "DEFINE VAR unused = SUM('T'[X])\n" + ProjectedFilter;
+        var disconnected = new Predicate("set", new("U", "K"), Values: [J("\"x\"")]);
+        var result = DaxRewriter.Rewrite(query, new([disconnected]), schema);
+        Assert.Null(result.Dax);
+        Assert.Contains(result.Diagnostics, d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET");
+
+        var matching = Success(query, new([SinceJanuary]), schema);
+        Assert.Equal(DateKeys(ProjectedFilter).Where(d => d >= new DateOnly(2024, 1, 1)), DateKeys(matching.Dax!));
+    }
+
     // Evaluate the limited aggregate-wrapper forms used above, not arbitrary DAX.
     private static (DateOnly Date, int Sum)[] AggregateRows(string query)
     {
@@ -124,6 +142,7 @@ public partial class EngineTests
             .ToDictionary(v => v.Identifier.ValueText, v => v.Initializer);
         var rows = new[]
         {
+            (Date: new DateOnly(2023, 12, 31), K: "x", X: (int?)11),
             (Date: new DateOnly(2024, 1, 1), K: "x", X: (int?)2),
             (Date: new DateOnly(2024, 1, 1), K: "x", X: (int?)3),
             (Date: new DateOnly(2024, 1, 1), K: "y", X: (int?)9),

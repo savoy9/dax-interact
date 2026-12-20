@@ -253,6 +253,9 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
                             "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Extract the row selection inputs into query-level VARs.");
                 }
             }
+            // Filtering only a scalar or sort expression cannot narrow the enumerated output.
+            if (!forced && sites.Any(s => s.EnumeratedKey is not null && !targets.Contains(s)))
+                throw MissingTarget();
             if (targets.Length == 0 || !forced && plan.Analysis.Diagnostics.Any(d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET"))
                 throw MissingTarget();
             string expr = targets.Length > 1 || highlight || p.Kind != "set" || p.Values?.Length > 1 || p.Fields.Length > 1
