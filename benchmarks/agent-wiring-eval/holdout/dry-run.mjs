@@ -5,13 +5,15 @@ import { join } from "node:path";
 export function wire(app, arm) {
   const src = join(app, "src");
   if (arm === "A") {
-    for (const file of ["accounts", "kpis-budget", "product-types", "trend"]) {
+    for (const file of ["accounts", "kpis-budget", "product-types", "trend", "invoice-lines", "invoice-kpis"]) {
       const path = join(src, "queries", `${file}.dax`);
       const text = readFileSync(path, "utf8");
       const marker = "/*__FILTER_ARGUMENTS__*/";
-      writeFileSync(path, file === "kpis-budget"
-        ? text.replace(/\)\s*$/, `${marker})\n`)
-        : text.replace('"Sales"', `${marker} "Sales"`));
+      if (file === "invoice-lines")
+        writeFileSync(path, text.replace("CALCULATETABLE('Invoices')", `CALCULATETABLE('Invoices'${marker})`));
+      else if (file === "kpis-budget" || file === "invoice-kpis")
+        writeFileSync(path, text.replace(/\)\s*$/, `${marker})\n`));
+      else writeFileSync(path, text.replace('"Sales"', `${marker} "Sales"`));
     }
   }
   copyFileSync(new URL(`./${arm}.ts`, import.meta.url), join(src, "rewrite.ts"));
@@ -19,6 +21,6 @@ export function wire(app, arm) {
   const report = join(src, "report.ts");
   const source = readFileSync(report, "utf8");
   writeFileSync(report, `import { resolveQueries } from "./manager";\n` + source.replace(
-    "loadReport(_controls: Controls) {",
+    "loadReport(controls: Controls) {",
     "loadReport(controls: Controls) {\n  const queries = await resolveQueries(controls);"));
 }

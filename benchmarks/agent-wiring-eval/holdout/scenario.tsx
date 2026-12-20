@@ -7,31 +7,116 @@ import { executeQuery } from "./src/salesModel";
 
 vi.mock("./src/salesModel", { spy: true });
 
-test("SpaceParts Overview interactions", async () => {
-  const steps: { name: string; month: string; account: string; queries: string[] }[] = [];
-  const calls = vi.mocked(executeQuery).mock.calls;
-  const bar = () => screen.getByRole("button", { name: "Macrohard Systems" });
-  const month = () => screen.getByRole("combobox", { name: "Month" });
+type State = {
+  month?: string; systems?: string[]; productTypes?: string[]; account?: string; type?: string;
+  drill?: { field: "KeyAccount" | "Type"; value: string };
+};
 
-  async function step(name: string, selectedMonth: string, account: string, act: () => void) {
-    const start = calls.length;
+test("SpaceParts Overview and Detail interactions", async () => {
+  const steps: (State & { name: string; queries: string[] })[] = [];
+  const connector = vi.mocked(executeQuery);
+  const model = await vi.importActual<typeof import("./src/salesModel")>("./src/salesModel");
+  const requests: string[] = [];
+  // Make fresh loader results observable even though the offline model doesn't evaluate DAX.
+  const latest = new Map<string, number>();
+  connector.mockImplementation(async input => {
+    requests.push(input.query);
+    const result = await model.executeQuery(input);
+    if (result.status === "error") return result;
+    const rows = result.table.rows.map(([label, value]) => {
+      const updated = Number(value) + steps.length;
+      latest.set(`${result.requestId}:${label}`, updated);
+      return [label, updated];
+    });
+    return { ...result, table: { ...result.table, rows } };
+  });
+  const button = (name: string) => screen.getByRole("button", { name });
+  const click = (name: string) => () => fireEvent.click(button(name));
+  const month = () => screen.getByRole<HTMLSelectElement>("combobox", { name: "Month" });
+  const changeMonth = (value: string) => () => fireEvent.change(month(), { target: { value } });
+  const list = (name: string) => screen.getByRole<HTMLSelectElement>("listbox", { name });
+  const choose = (name: string, ...values: string[]) => () => {
+    const select = list(name);
+    for (const option of Array.from(select.options)) option.selected = values.includes(option.value);
+    fireEvent.change(select);
+  };
+  const selected = (name: string) => Array.from(list(name).selectedOptions, option => option.value);
+  const busy = () => screen.getByRole("main").getAttribute("aria-busy");
+  const output = (name: string, key: string) =>
+    expect(screen.getByLabelText(name).textContent).toBe(String(latest.get(key)));
+
+  async function step(name: string, state: State, act: () => void) {
+    const start = requests.length;
+    const { month: period = "", systems = [], productTypes = [], account = "", type = "", drill } = state;
     try {
       act();
-      await waitFor(() => expect(screen.getByRole("main").getAttribute("aria-busy")).toBe("false"),
-        { timeout: 15000 });
+      expect(busy(), name).toBe("true");
+      await waitFor(() => expect(busy(), name).toBe("false"), { timeout: 15000 });
       expect(screen.queryByRole("alert")?.textContent).toBeUndefined();
-      expect(month()).toHaveProperty("value", selectedMonth);
-      expect(bar().getAttribute("aria-pressed")).toBe(String(Boolean(account)));
+      if (drill) {
+        screen.getByRole("heading", { name: `Detail: ${drill.value}` });
+        expect(screen.queryByRole("combobox")).toBeNull();
+        screen.getByText(`INV-101: ${latest.get("Invoice:INV-101")}`);
+        screen.getByText(`INV-102: ${latest.get("Invoice:INV-102")}`);
+        output("Detail total", "Total:Sales");
+      } else {
+        expect(screen.queryByLabelText("Detail total")).toBeNull();
+        expect(month().value).toBe(period);
+        expect(selected("System")).toEqual(systems);
+        expect(selected("Product Type")).toEqual(productTypes);
+        for (const label of ["Macrohard Systems", "Orbit", "Engine", "Other"]) {
+          expect(button(label).getAttribute("aria-pressed")).toBe(String(label === account || label === type));
+        }
+        screen.getByText(`Orbit: ${latest.get("Key Account:Orbit")}`);
+        screen.getByText(`Engine: ${latest.get("Product Type:Engine")}`);
+        screen.getByText(`2022-06: ${latest.get("Trend:2022-06")}`);
+        output("Sales", "KPI:Sales");
+        output("Budget", "KPI:Budget");
+      }
     } finally {
-      steps.push({ name, month: selectedMonth, account, queries: calls.slice(start).map(([input]) => input.query) });
+      const queries = requests.slice(start);
+      steps.push({ name, month: period, systems, productTypes, account, type, drill, queries });
       writeFileSync("capture.json", JSON.stringify(steps));
     }
   }
 
-  await step("initial", "", "", () => render(<App />));
-  await step("month", "2022-06", "", () => fireEvent.change(month(), { target: { value: "2022-06" } }));
-  await step("combined", "2022-06", "Macrohard Systems", () => fireEvent.click(bar()));
-  await step("toggle off", "2022-06", "", () => fireEvent.click(bar()));
-  await step("reselect", "2022-06", "Macrohard Systems", () => fireEvent.click(bar()));
-  await step("reset", "", "", () => fireEvent.click(screen.getByRole("button", { name: "Reset" })));
+  const account = "Macrohard Systems";
+  const june = { month: "2022-06" };
+  await step("initial", {}, () => render(<App />));
+  await step("month", june, changeMonth(june.month));
+  await step("combined", { ...june, account }, click(account));
+  await step("toggle off", june, click(account));
+  await step("reselect", { ...june, account }, click(account));
+  await step("reset", {}, click("Reset"));
+
+  const systems = ["East", "West"];
+  const productTypes = ["Engine", "Other"];
+  await step("system", { systems: ["West"] }, choose("System", "West"));
+  await step("multiple systems", { systems }, choose("System", ...systems));
+  await step("clear systems", {}, choose("System"));
+  await step("product type", { productTypes: ["Other"] }, choose("Product Type", "Other"));
+  await step("multiple types", { productTypes }, choose("Product Type", ...productTypes));
+  await step("clear types", {}, choose("Product Type"));
+  await step("product bar", { type: "Other" }, click("Other"));
+  await step("toggle product off", {}, click("Other"));
+
+  const slicers = { ...june, systems, productTypes };
+  await step("restore systems", { systems }, choose("System", ...systems));
+  await step("both dimensions", { systems, productTypes }, choose("Product Type", ...productTypes));
+  await step("all slicers", slicers, changeMonth(june.month));
+  await step("account with slicers", { ...slicers, account }, click(account));
+  await step("drill product", { ...slicers, account, drill: { field: "Type", value: "Engine" } }, click("Detail: Engine"));
+  await step("back to account", { ...slicers, account }, click("Back to Overview"));
+  await step("drill other account", { ...slicers, account, drill: { field: "KeyAccount", value: "Orbit" } },
+    click("Detail: Orbit"));
+  await step("back from account", { ...slicers, account }, click("Back to Overview"));
+  const product = { ...slicers, type: "Engine" };
+  await step("switch to product bar", product, click("Engine"));
+  await step("clear month", { ...product, month: "" }, changeMonth(""));
+  const july = { ...product, month: "2022-07" };
+  await step("change month", july, changeMonth(july.month));
+  await step("drill account", { ...july, drill: { field: "KeyAccount", value: account } }, click(`Detail: ${account}`));
+  await step("reset detail", {}, click("Reset"));
+  await step("drill after reset", { drill: { field: "Type", value: "Other" } }, click("Detail: Other"));
+  await step("back after reset", {}, click("Back to Overview"));
 }, 60000);

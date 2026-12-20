@@ -1,53 +1,100 @@
 import { readFileSync } from "node:fs";
 
-// Compare tokens in the five small templates, not arbitrary DAX.
+// Compare tokens in the fixture templates, not arbitrary DAX.
 function compact(dax) {
   return (dax.match(/"(?:""|[^"])*"|'(?:''|[^'])*'|\[(?:\]\]|[^\]])*\]|[\p{L}_][\p{L}\p{M}\p{N}_]*|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|>=|<=|<>|==|&&|\|\||\/\/|--|\/\*|\*\/|\S/gu) ?? []).join(" ");
 }
 
-const templates = Object.fromEntries(["months", "accounts", "product-types", "kpis-budget", "trend"]
+const lists = ["months", "systems", "types"];
+const overview = [...lists, "accounts", "product-types", "kpis-budget", "trend"];
+const detail = ["invoice-lines", "invoice-kpis"];
+const templates = Object.fromEntries([...overview, ...detail]
   .map(id => [id, compact(readFileSync(new URL(`../fixtures/spaceparts/src/queries/${id}.dax`, import.meta.url), "utf8"))]));
 
-function expected(id, { month, account }) {
-  const filters = [];
-  if (month && ["accounts", "product-types", "kpis-budget"].includes(id))
-    filters.push(`TREATAS({"${month}"},'Date'[Year Month])`);
-  if (account && ["product-types", "kpis-budget", "trend"].includes(id))
-    filters.push(`TREATAS({"${account}"},'Customers'[Key Account Name])`);
-  const raw = templates[id];
-  if (!filters.length) return [raw];
-  const variants = [];
-  for (const order of [filters, [...filters].reverse()]) {
-    for (const args of [order, order.map(f => `KEEPFILTERS(${f})`)]) {
-      variants.push(compact(id === "kpis-budget"
-        ? `${raw.slice(0, -1)},${args.join(",")})`
-        : raw.replace('"Sales"', `${args.join(",")},"Sales"`)));
+// Inline the SDK's shared set variables, then compare whole argument lists independent
+// of source order. Keep the surrounding DAX intact so misplaced predicates still fail.
+const set = /TREATAS \( \{ ("[^"]*"(?: , "[^"]*")*) \} , '[^']+' \[[^\]]+\] \)/;
+const definition = new RegExp(`^VAR (__ix_f\\d+) = (${set.source}) `);
+const argumentsList = new RegExp(`${set.source}(?: , ${set.source})*`, "g");
+
+function normalize(query) {
+  let dax = compact(query);
+  if (dax.startsWith("DEFINE ")) {
+    dax = dax.slice("DEFINE ".length);
+    const variables = new Map();
+    while (dax.startsWith("VAR ")) {
+      const match = definition.exec(dax);
+      if (!match || variables.has(match[1])) return null;
+      variables.set(match[1], match[2]);
+      dax = dax.slice(match[0].length);
+    }
+    if (!variables.size) return null;
+    for (const [name, expression] of variables) {
+      const ref = `KEEPFILTERS ( ${name} )`;
+      if (!dax.includes(ref)) return null;
+      dax = dax.replaceAll(ref, expression);
     }
   }
-  // Selective injection can share the Account predicate across the two window VARs and main grouping.
-  if (id === "trend") {
-    const ref = "KEEPFILTERS(__ix_f1)";
-    variants.push(compact(`DEFINE VAR __ix_f1=${filters[0]} ` + raw
-      .replace(/\[Trend (?:start|end) month\]/g, measure => `CALCULATE(${measure},${ref})`)
-      .replace('"Sales"', `${ref},"Sales"`)));
+  return dax.replace(new RegExp(`KEEPFILTERS \\( (${set.source}) \\)`, "g"), "$1")
+    .replace(new RegExp(set.source, "g"), (term, values) =>
+      term.replace(values, values.split(" , ").sort().join(" , ")))
+    .replace(argumentsList, args => args.split(/ , (?=TREATAS )/).sort().join(" , "));
+}
+
+function expected(id, { month, systems, productTypes, account, type, drill }) {
+  const raw = templates[id];
+  if (lists.includes(id)) return [raw];
+  const filters = [];
+  function add(field, values) {
+    if (values?.length) filters.push(compact(`TREATAS({${[...values].sort().map(v => `"${v}"`).join(",")}},${field})`));
   }
-  return variants;
+  if (month && id !== "trend") add("'Date'[Year Month]", [month]);
+  add("'Regions'[System]", systems);
+  add("'Product Type'[Type]", productTypes);
+  const key = drill?.field === "KeyAccount" ? drill.value : account;
+  const product = drill?.field === "Type" ? drill.value : type;
+  if (key && id !== "accounts") add("'Customers'[Key Account Name]", [key]);
+  if (product && id !== "product-types") add("'Product Type'[Type]", [product]);
+  if (!filters.length) return [raw];
+  const args = filters.sort().join(" , ");
+  if (id === "kpis-budget" || id === "invoice-kpis")
+    return [`${raw.slice(0, -1)}, ${args} )`];
+  if (id === "invoice-lines") {
+    const rows = raw.replace("CALCULATETABLE ( 'Invoices' )", `CALCULATETABLE ( 'Invoices' , ${args} )`);
+    return [rows, rows.replace("SELECTCOLUMNS", "CALCULATETABLE ( SELECTCOLUMNS")
+      .replace(" ORDER BY", ` , ${args} ) ORDER BY`)];
+  }
+  const chart = raw.replace('"Sales"', `${args} , "Sales"`);
+  return id === "trend" ? [chart, chart.replace(/\[Trend (?:start|end) month\]/g,
+    measure => `CALCULATE ( ${measure} , ${args} )`)] : [chart];
 }
 
 export function grade(steps) {
+  return gradeTrace(steps).errors;
+}
+
+export function gradeTrace(steps) {
   const errors = [];
   let previous = {};
-  for (const step of steps) {
-    const allowed = Object.fromEntries(Object.keys(templates).map(id => [id, expected(id, step)]));
-    const missing = new Set(Object.keys(templates).filter(id => previous[id]?.[0] !== allowed[id][0]));
-    step.queries.forEach((query, index) => {
-      const dax = compact(query);
-      const target = Object.keys(allowed).find(id => allowed[id].includes(dax));
-      if (target) missing.delete(target);
-      else errors.push(`${step.name}: unexpected query ${index + 1} (check scope, placement and projections)`);
+  const trace = steps.map(step => {
+    const targets = step.drill ? detail : overview;
+    const allowed = Object.fromEntries(targets.map(id => [id, expected(id, step)]));
+    const missing = new Set(targets.filter(id => previous[id]?.[0] !== allowed[id][0]));
+    const seen = new Set();
+    const queryTargets = step.queries.map((query, index) => {
+      const dax = normalize(query);
+      const target = targets.find(id => allowed[id].includes(dax));
+      if (!target) errors.push(`${step.name}: unexpected query ${index + 1} (check scope, placement and projections)`);
+      else if (seen.has(target)) errors.push(`${step.name}: duplicate ${target} request`);
+      else {
+        seen.add(target);
+        missing.delete(target);
+      }
+      return target ?? null;
     });
     if (missing.size) errors.push(`${step.name}: missing ${[...missing].join(", ")}`);
     previous = allowed;
-  }
-  return errors;
+    return { ...step, page: step.drill ? "detail" : "overview", count: step.queries.length, queryTargets };
+  });
+  return { steps: trace, errors };
 }
