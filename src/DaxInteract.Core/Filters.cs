@@ -25,6 +25,27 @@ internal sealed record Filter(Predicate Predicate, string Expression, string? Co
 
 internal sealed class Filters(ModelIndex model)
 {
+    internal static string? TypeOf(ModelIndex model, Field field)
+    {
+        var type = model.Column(field)?.DataType;
+        return type?.ToLowerInvariant() switch
+        {
+            "date" or "datetime" or "date/time" or "string" or "int64" or "double" or "decimal" or
+                "boolean" or "number" or "currency" or "binary" => type,
+            _ => field.DataType
+        };
+    }
+
+    private static IEnumerable<string> Canonical(IEnumerable<string> items) => items.Distinct().Order(StringComparer.Ordinal);
+    private static bool CanUseEquality(string term) => term.Length > 0 && !char.IsWhiteSpace(term[^1]);
+
+    internal static string ReadString(JsonElement value)
+    {
+        // JsonElement defers decoding escaped UTF-16 until the string is read.
+        try { return value.GetString()!; }
+        catch (InvalidOperationException e) { throw new JsonException("Invalid JSON string.", e); }
+    }
+
     internal static string Literal(JsonElement value, string? type = null)
     {
         switch (value.ValueKind)
@@ -34,13 +55,13 @@ internal sealed class Filters(ModelIndex model)
             case JsonValueKind.False: return "FALSE()";
             case JsonValueKind.Number: return value.GetRawText();
             case JsonValueKind.String:
-                string s = value.GetString()!;
-                if (Names.Equal(type, "datetime") || Names.Equal(type, "date"))
+                string s = ReadString(value);
+                if (Names.Equal(type, "datetime") || Names.Equal(type, "date") || Names.Equal(type, "date/time"))
                 {
-                    if (!DateTime.TryParseExact(s, ["yyyy-MM-dd", "yyyy-MM-ddTHH:mm:ss"],
+                    if (!DateTime.TryParseExact(s, ["yyyy-MM-dd", "yyyy-MM-ddTHH:mm:ss", "yyyy-MM-ddTHH:mm:ss.FFF"],
                         CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
-                        throw new Refusal("Use ISO dates or second-precision local timestamps.");
-                    return date.ToString("'dt\"'yyyy-MM-dd'T'HH:mm:ss'\"'", CultureInfo.InvariantCulture);
+                        throw new Refusal("Use ISO dates or local timestamps with at most millisecond precision.");
+                    return date.ToString("'dt\"'yyyy-MM-dd'T'HH:mm:ss.FFF'\"'", CultureInfo.InvariantCulture);
                 }
                 return QuoteStringLiteral(s);
             default: throw new Refusal("Expected a scalar value.");
@@ -59,7 +80,7 @@ internal sealed class Filters(ModelIndex model)
         .Select(p => Compile(p)).OrderBy(f => f.Expression, StringComparer.Ordinal)
         .ThenBy(f => f.Predicate.Mode, StringComparer.Ordinal).ToArray();
 
-    internal Filter Compile(Predicate p)
+    internal Filter Compile(Predicate p, int[]? tupleOrder = null, string? bindingType = null)
     {
         if (p is null || p.Mode is not ("keepFilters" or "nonVisual" or "replace"))
             throw new Refusal("Missing predicate or invalid filter mode.");
@@ -67,16 +88,17 @@ internal sealed class Filters(ModelIndex model)
         if (fields.Length == 0 || fields.Any(f => f is null || string.IsNullOrWhiteSpace(f.Table) ||
             string.IsNullOrWhiteSpace(f.Column) || model.Schema is not null && model.Column(f) is null))
             throw new Refusal("Expected valid filter columns.", "DAXR1002_UNKNOWN_REFERENCE");
-        string columns = string.Join(", ", fields.Select(f => f.Dax));
+        var names = fields.Select(f => f.Dax);
+        string columns = string.Join(", ", p.Kind == "anyOf" ? Canonical(names) : names);
         string col = fields[0].Dax;
-        string? type = model.Column(fields[0])?.DataType;
+        string? type = TypeOf(model, fields[0]) ?? bindingType;
         string Scalar(JsonElement e) => Literal(e, type);
         string Row(JsonElement e)
         {
             if (fields.Length == 1 && e.ValueKind != JsonValueKind.Array) return Scalar(e);
             if (e.ValueKind != JsonValueKind.Array || e.GetArrayLength() != fields.Length)
                 throw new Refusal("Tuple width must match the number of columns.");
-            var values = fields.Select((f, i) => Literal(e[i], model.Column(f)?.DataType));
+            var values = fields.Select((f, i) => Literal(e[tupleOrder?[i] ?? i], TypeOf(model, f) ?? bindingType));
             return fields.Length == 1 ? values.First() : $"({string.Join(", ", values)})";
         }
 
@@ -111,48 +133,93 @@ internal sealed class Filters(ModelIndex model)
                 throw new Refusal("Ranking scope accepts only intersecting filters.");
             string candidates = fields.Length == 1 ? $"VALUES({columns})"
                 : $"SUMMARIZE({QuoteTableName(fields[0].Table)}, {columns})";
-            string ranking = $"TOPN({p.Count}, {candidates}, CALCULATE({p.OrderBy.Trim()}), {Direction(p.Direction)})";
+            string ties = p.BreakTies ? string.Concat(fields.Select(f => $", {f.Dax}, ASC")) : "";
+            string ranking = $"TOPN({p.Count}, {candidates}, CALCULATE({p.OrderBy.Trim()}), {Direction(p.Direction)}{ties})";
             if (incoming.Length > 0)
                 ranking = $"CALCULATETABLE({ranking}, {string.Join(", ", incoming.Select(f => f.Apply(f.Expression)))})";
             return new(p, $"CALCULATETABLE({ranking}, REMOVEFILTERS())");
         }
+        if (p.Kind == "anyOf" && p.Alternatives is { Length: > 0 } alternatives)
+        {
+            if (fields.Any(f => !Names.Equal(f.Table, fields[0].Table)))
+                throw new Refusal("Disjunctive filters require columns from one table.");
+            string Branch(Predicate[] branch)
+            {
+                if (branch is not { Length: > 0 }) throw new Refusal("Empty selection.");
+                return "(" + string.Join(" && ", Canonical(branch.Select(term =>
+                {
+                    if (term?.Column is not { } field || !fields.Any(f => f.Matches(field)) ||
+                        term.Mode != "keepFilters" || term.Parameter is not null)
+                        throw new Refusal("Invalid selection comparison.");
+                    return $"({Condition(term, field.Dax, TypeOf(model, field) ?? bindingType)})";
+                }))) + ")";
+            }
+            return new(p, $"FILTER(ALL({columns}), {string.Join(" || ", Canonical(alternatives.Select(Branch)))})");
+        }
         if (fields.Length != 1) throw new Refusal("Expected exactly one filter column.");
-        string condition;
+        if (p.Kind == "text" && p.Terms is { Length: > 1 })
+            p = p with { Terms = Canonical(p.Terms).ToArray() };
+        if (p is { Kind: "text", Operator: "equals", CaseSensitive: false, Negated: false } &&
+            model.Schema is { CaseSensitive: false })
+        {
+            string? term = p.Terms switch
+            {
+                [var single] when !string.IsNullOrEmpty(single) => single,
+                null when p.Value is { ValueKind: JsonValueKind.String } value => ReadString(value),
+                _ => null
+            };
+            if (term is not null && CanUseEquality(term)) return new(p, $"TREATAS({{ {QuoteStringLiteral(term)} }}, {col})");
+        }
+        return new(p, $"FILTER(ALL({col}), {Condition(p, col, type)})");
+    }
+
+    private string Condition(Predicate p, string col, string? type)
+    {
+        string Scalar(JsonElement e) => Literal(e, type);
+        string present = $"NOT(ISBLANK({col}))";
         switch (p.Kind)
         {
+            case "set" when p.Values is { } set && p.Operator is null or "in" or "notIn":
+                string membership = set.Length == 0 ? "FALSE()" : $"{col} IN {{ {string.Join(", ", Canonical(set.Select(Scalar)))} }}";
+                return p.Operator == "notIn" ? $"NOT({membership})" : membership;
             case "range" when p.Lower.HasValue || p.Upper.HasValue:
-                List<string> terms = [];
+                List<string> terms = [present];
                 if (p.Lower is { } lower) terms.Add($"{col} {(p.IncludeLower ? ">=" : ">")} {Scalar(lower)}");
                 if (p.Upper is { } upper) terms.Add($"{col} {(p.IncludeUpper ? "<=" : "<")} {Scalar(upper)}");
-                condition = string.Join(" && ", terms);
-                break;
+                return string.Join(" && ", terms);
             case "blank" when p.Operator is "isBlank" or "isNotBlank":
-                condition = (p.Operator == "isBlank" ? "" : "NOT ") + $"ISBLANK({col})";
-                break;
+                return (p.Operator == "isBlank" ? "" : "NOT ") + $"ISBLANK({col})";
+            case "text" when p.Terms is { Length: > 0 } && p.Match is "any" or "all":
+                var matches = Canonical(p.Terms).Select(s => Compare(s ?? throw new Refusal("Expected text.")));
+                string positive = $"{present} && ({string.Join(p.Match == "any" ? " || " : " && ", matches)})";
+                return p.Negated ? $"NOT({positive})" : positive;
             case "text" when p.Value is { ValueKind: JsonValueKind.String } text:
-                string s = text.GetString()!;
-                string quoted = QuoteStringLiteral(s);
-                if (p.Operator == "equals" && !p.CaseSensitive && model.Schema is { CaseSensitive: false })
-                    return new(p, $"TREATAS({{ {quoted} }}, {col})");
-                string escaped = QuoteStringLiteral(s.Replace("~", "~~").Replace("*", "~*").Replace("?", "~?"));
-                string Equal(string left) => p.CaseSensitive ? $"EXACT({left}, {quoted})"
-                    : model.Schema is { CaseSensitive: false } ? $"{left} = {quoted}"
-                    : $"EXACT(UPPER({left}), UPPER({quoted}))";
-                condition = p.Operator switch
-                {
-                    "equals" => Equal(col),
-                    "startsWith" => Equal($"LEFT({col}, LEN({quoted}))"),
-                    "contains" when p.CaseSensitive => $"CONTAINSSTRINGEXACT({col}, {quoted})",
-                    "contains" => $"CONTAINSSTRING({col}, {escaped})",
-                    _ => throw new Refusal("Unsupported text comparison.")
-                };
-                break;
-            case "datePart" when p.Part is "year" or "quarter" or "month" or "day" or "weekday" or "hour" or "minute" or "second"
-                && p.Value is { ValueKind: JsonValueKind.Number } part:
-                condition = $"{p.Part.ToUpperInvariant()}({col}) = {Literal(part)}";
-                break;
+                return $"{present} && {Compare(ReadString(text))}";
+            case "datePart" when p.Part is "year" or "semester" or "quarter" or "month" or "day" or "weekday" or "hour" or "minute" or "second":
+                string part = p.Part == "semester" ? $"INT((MONTH({col}) - 1) / 6) + 1" : $"{p.Part.ToUpperInvariant()}({col})";
+                if (p.Values is { } parts && parts.All(e => e.ValueKind == JsonValueKind.Number))
+                    return parts.Length == 0 ? "FALSE()" : $"{present} && ({part}) IN {{ {string.Join(", ", Canonical(parts.Select(e => Literal(e))))} }}";
+                if (p.Value is not { ValueKind: JsonValueKind.Number } number) throw new Refusal("Expected a date part.");
+                return $"{present} && {part} = {Literal(number)}";
             default: throw new Refusal($"Unsupported or incomplete {p.Kind} predicate.");
         }
-        return new(p, $"FILTER(ALL({col}), {condition})");
+
+        string Compare(string s)
+        {
+            string quoted = QuoteStringLiteral(s);
+            string escaped = QuoteStringLiteral(s.Replace("~", "~~").Replace("*", "~*").Replace("?", "~?"));
+            string Equal(string left) => p.CaseSensitive ? $"EXACT({left}, {quoted})"
+                : model.Schema is { CaseSensitive: false } && CanUseEquality(s) ? $"{left} = {quoted}"
+                : $"EXACT(UPPER({left}), UPPER({quoted}))";
+            return p.Operator switch
+            {
+                "equals" => Equal(col),
+                "startsWith" when !p.CaseSensitive && !CanUseEquality(s) => $"SEARCH({escaped}, {col}, 1, 0) == 1",
+                "startsWith" => Equal($"LEFT({col}, LEN({quoted}))"),
+                "contains" when p.CaseSensitive => $"CONTAINSSTRINGEXACT({col}, {quoted})",
+                "contains" => $"CONTAINSSTRING({col}, {escaped})",
+                _ => throw new Refusal("Unsupported text comparison.")
+            };
+        }
     }
 }

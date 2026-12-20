@@ -18,6 +18,32 @@ $cli = 'src\DaxInteract.Cli\bin\Release\net9.0\dax-interact.exe'
 
 The local feed contains the unmodified MIT-licensed [Semanticus.Dax 0.15.0 release](https://github.com/tenfingerseddy/dax-parser/releases/tag/v0.15.0) by Kane Snyder and its SHA256SUMS. Other packages use `azure-default`; change that source to an accessible NuGet mirror outside this environment. Core targets net8.0 with AOT and trim analyzers. Publishing the net9.0 CLI with `dotnet publish src\DaxInteract.Cli -c Release -r win-x64 -p:PublishAot=true` requires the Visual Studio C++ desktop workload.
 
+## Browser WASM and TypeScript
+
+See the [ESM package guide](packages/dax-interact/README.md) for deployment, Fabric integration, schema hydration and build checks. Build the solution in Release first to include CLI parity in the Node tests. The .NET 9 WebAssembly SDK restores the browser runtime from NuGet; the managed assemblies are fully trimmed, without native relinking or AOT. No global `wasm-tools` installation is needed.
+
+```powershell
+Set-Location packages\dax-interact
+npm ci
+npm run typecheck
+npm run build
+npm test
+npm run bench
+```
+
+On Windows with Node 22.24.0 and SDK 9.0.321, a local-file cold `preload()` took 139.0 ms, excluding network transfer and first query preparation. The runtime and managed assets totaled 5,337,092 bytes raw, 2,079,386 gzip and 1,705,720 Brotli (compressed per file). After 200 warm-ups on a separate query, each fixture ran a first block of 100 prepared cross-filter calls, then six blocks of 100 with rotating fixture order. Wall-clock p95s include JS/JSON interop and output validation:
+
+| SpaceParts fixture | First block p95 (ms) | Steady p95 (ms) |
+| --- | ---: | ---: |
+| 02-pbi-style | 4.927 | 2.093 |
+| 03-round-1 | 2.478 | 1.351 |
+| 04-round-2 | 2.418 | 1.347 |
+| invoice-kpis | 1.165 | 0.728 |
+| invoice-lines | 2.425 | 1.562 |
+| nonvisual-grain | 2.107 | 1.675 |
+
+The steady-state 2 ms target was missed on `02-pbi-style`. These are measurements, not guarantees; run the benchmark on your target hardware.
+
 ## Integration
 
 ```csharp

@@ -20,13 +20,23 @@ public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Rel
         {
             if (payload.ValueKind == JsonValueKind.Object)
             {
-                if (payload.TryGetProperty("table", out var table)) payload = table;
-                if (payload.ValueKind == JsonValueKind.Object) payload = payload.GetProperty("rows");
+                if (payload.TryReadProperty("table", out var table)) payload = table;
+                if (payload.ValueKind == JsonValueKind.Object && payload.TryReadProperty("rows", out var rows)) payload = rows;
             }
+            if (payload.ValueKind != JsonValueKind.Array) throw new JsonException("Expected INFO.VIEW rows.");
             foreach (var row in payload.EnumerateArray())
-                yield return row.EnumerateObject().Where(p => p.Value.ValueKind != JsonValueKind.Null)
-                    .ToDictionary(p => p.Name[(p.Name.LastIndexOf('[') + 1)..].TrimEnd(']'),
-                        p => p.Value.ToString(), Names.Comparer);
+            {
+                if (row.ValueKind != JsonValueKind.Object) throw new JsonException("Expected an INFO.VIEW row object.");
+                Dictionary<string, string> values;
+                try
+                {
+                    values = row.EnumerateObject().Where(p => p.Value.ValueKind != JsonValueKind.Null)
+                        .ToDictionary(p => p.Name[(p.Name.LastIndexOf('[') + 1)..].TrimEnd(']'),
+                            p => p.Value.ToString(), Names.Comparer);
+                }
+                catch (InvalidOperationException e) { throw new JsonException("Invalid INFO.VIEW row encoding.", e); }
+                yield return values;
+            }
         }
 
         static bool Flag(Dictionary<string, string> row, string name, bool fallback = false) =>
@@ -37,7 +47,7 @@ public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Rel
                 _ => bool.Parse(value)
             } : fallback;
 
-        return new(
+        var schema = new ModelSchema(
             Rows(tables).Select(r => new ModelTable(r["Name"], Flag(r, "IsHidden"),
                 Flag(r, "IsCalculationGroup", r.ContainsKey("CalculationGroupPrecedence")))).ToArray(),
             Rows(columns).Select(r => new ModelColumn(r["Table"], r["Name"], r.GetValueOrDefault("DataType"),
@@ -47,6 +57,9 @@ public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Rel
                 r.GetValueOrDefault("CrossFilteringBehavior") ?? r.GetValueOrDefault("CrossFilterBehavior", "oneDirection"),
                 Flag(r, "IsActive", true))).ToArray(),
             Rows(measures).Select(r => new ModelMeasure(r["Table"], r["Name"])).ToArray(), caseSensitive, collation);
+        // Reject inconsistent view snapshots before a client caches them.
+        _ = new ModelIndex(schema);
+        return schema;
     }
 }
 

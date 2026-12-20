@@ -14,9 +14,9 @@ internal sealed partial class Writer
         {
             JsonValueKind.Null or JsonValueKind.Undefined => true,
             JsonValueKind.Array => value.Value.GetArrayLength() == 0,
-            JsonValueKind.Object => value.Value.TryGetProperty("kind", out var kind) &&
-                kind.ValueKind == JsonValueKind.String && kind.GetString() == "set" &&
-                value.Value.TryGetProperty("values", out var values) && values.ValueKind == JsonValueKind.Array &&
+            JsonValueKind.Object => value.Value.TryReadProperty("kind", out var kind) &&
+                kind.ValueKind == JsonValueKind.String && Filters.ReadString(kind) == "set" &&
+                value.Value.TryReadProperty("values", out var values) && values.ValueKind == JsonValueKind.Array &&
                 values.GetArrayLength() == 0,
             _ => false
         };
@@ -119,13 +119,21 @@ internal sealed partial class Writer
             var name = group.Key;
             var binding = plan.Bindings[name];
             var fields = binding.Fields;
+            int[]? TupleOrder(Predicate p)
+            {
+                if (binding.Kind == "scalar" || p.Kind != "set" || fields.Length < 2 ||
+                    fields.Length != p.Fields.Length) return null;
+                var order = fields.Select(field => Array.FindIndex(p.Fields, field.Matches)).ToArray();
+                return !order.Contains(-1) && order.Distinct().Count() == fields.Length ? order : null;
+            }
             bool Matches(Filter filter)
             {
                 var p = filter.Predicate;
                 if (p.Parameter is not null) return Names.Equal(p.Parameter, name);
                 if (binding.Kind == "scalar") return false;
                 if (fields.Length == 0) return binding.Kind == "filterSlot";
-                return fields.Length == p.Fields.Length && fields.Zip(p.Fields).All(pair => pair.First.Matches(pair.Second));
+                return fields.Length == p.Fields.Length && (fields.Zip(p.Fields).All(pair => pair.First.Matches(pair.Second))
+                    || TupleOrder(p) is not null);
             }
             var matches = remaining.Where(Matches).ToList();
             remaining.RemoveAll(Matches);
@@ -148,16 +156,30 @@ internal sealed partial class Writer
                     matches.Add(compiler.Compile(new("set", Columns: fields, Values: value.EnumerateArray().ToArray())));
                 else if (value.ValueKind == JsonValueKind.Object)
                 {
-                    try
-                    {
-                        matches.Add(compiler.Compile(value.Deserialize(DaxJsonContext.Default.Predicate)!));
-                    }
+                    Predicate predicate;
+                    try { predicate = value.Deserialize(DaxJsonContext.Default.Predicate)!; }
                     catch (JsonException) { throw new Refusal($"Invalid predicate for @{name}.", node: group.First()); }
+                    matches.Add(compiler.Compile(predicate));
                 }
                 else throw new Refusal($"Expected a predicate or a list of values for @{name}.", node: group.First());
             }
             if (matches.Any(f => f.Predicate.Mode == "replace") && Empty(binding.Default))
                 throw new Refusal("Replacement requires a configured default.", node: group.First());
+            for (int i = 0; i < matches.Count; i++)
+            {
+                var p = matches[i].Predicate;
+                if (fields is [{ DataType: { } hint }] && p.Fields is [{ DataType: null } target] && target.Matches(fields[0]))
+                {
+                    matches[i] = new Filters(plan.Model).Compile(p, bindingType: hint);
+                    continue;
+                }
+                if (TupleOrder(p) is not { } order) continue;
+                var aligned = fields.Select((field, index) => field with
+                {
+                    DataType = field.DataType ?? p.Fields[order[index]].DataType
+                }).ToArray();
+                matches[i] = new Filters(plan.Model).Compile(p with { Columns = aligned, GroupOnKeys = null }, order);
+            }
             if (matches.Any(f => fields.Length > 0 && (fields.Length != f.Predicate.Fields.Length ||
                 fields.Zip(f.Predicate.Fields).Any(pair => !pair.First.Matches(pair.Second)))))
                 throw new Refusal("Parameter columns do not match predicate.", node: group.First());
@@ -167,7 +189,7 @@ internal sealed partial class Writer
                 {
                     if (matches.Count != 0 || supplied is null)
                         throw new Refusal($"Expected a scalar for @{name}.", "DAXR2020_UNBOUND_REQUIRED_PARAMETER", node);
-                    Replace(node, Filters.Literal(supplied.Value, fields.Length == 1 ? plan.Model.Column(fields[0])?.DataType : null));
+                    Replace(node, Filters.Literal(supplied.Value, fields.Length == 1 ? Filters.TypeOf(plan.Model, fields[0]) : null));
                     continue;
                 }
                 ExpressionSyntax target = node;
@@ -247,6 +269,7 @@ internal sealed partial class Writer
                 else retained = true;
             }
         }
+        if (declarations.Count == 0) return remaining.ToArray();
         foreach (var v in plan.Tree.Root.DescendantNodes().OfType<VariableExpressionSyntax>().Where(v => !Plan.InDefinition(v)))
             if (v.Declarations.All(d => declarations.Contains(d.Span.Start)))
                 edits.Add((v.Return.ReturnKeyword.Span.Start, v.Return.ReturnKeyword.Span.End, ""));

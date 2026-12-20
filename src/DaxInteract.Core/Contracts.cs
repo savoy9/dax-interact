@@ -4,7 +4,7 @@ using static Semanticus.Dax.Syntax.DaxSyntaxFacts;
 
 namespace DaxInteract.Core;
 
-public sealed record Field(string Table, string Column)
+public sealed record Field(string Table, string Column, string? DataType = null)
 {
     internal string Dax => QuoteTableName(Table) + QuoteBracketedName(Column);
     internal bool Matches(Field other) => Names.Equal(Table, other.Table) && Names.Equal(Column, other.Column);
@@ -13,9 +13,11 @@ public sealed record Field(string Table, string Column)
 public sealed record Predicate(string Kind, Field? Column = null, string? Operator = null,
     JsonElement[]? Values = null, Field[]? Columns = null, JsonElement? Value = null,
     JsonElement? Lower = null, JsonElement? Upper = null, bool IncludeLower = true, bool IncludeUpper = true,
-    bool CaseSensitive = false, string? Part = null, int Count = 0, string Direction = "desc",
+    bool CaseSensitive = false, string? Part = null, long Count = 0, string Direction = "desc",
     string? OrderBy = null, Field[]? RankingFields = null, Predicate[]? IncomingFilters = null,
-    Field[]? GroupOnKeys = null, string Mode = "keepFilters", string? Parameter = null)
+    Field[]? GroupOnKeys = null, string Mode = "keepFilters", string? Parameter = null,
+    Predicate[][]? Alternatives = null, string[]? Terms = null, string Match = "any",
+    bool Negated = false, bool BreakTies = false)
 {
     internal Field[] Fields => GroupOnKeys is { Length: > 0 } ? GroupOnKeys :
         RankingFields is { Length: > 0 } ? RankingFields :
@@ -59,6 +61,23 @@ public sealed record Benchmark(double PrepareMs, int Iterations, double P50Ms, d
 [JsonSerializable(typeof(Benchmark))]
 [JsonSerializable(typeof(JsonElement))]
 public partial class DaxJsonContext : JsonSerializerContext;
+
+internal static class JsonProperties
+{
+    internal static bool TryReadProperty(this JsonElement element, string name, out JsonElement value)
+    {
+        // TryGetProperty can skip decoding keys of a different length. Validate all
+        // names regardless of lookup order, preserving last-property-wins semantics.
+        value = default;
+        try
+        {
+            foreach (var property in element.EnumerateObject())
+                if (property.Name == name) value = property.Value;
+            return value.ValueKind != JsonValueKind.Undefined;
+        }
+        catch (InvalidOperationException e) { throw new JsonException("Invalid JSON property name.", e); }
+    }
+}
 
 internal static class Names
 {

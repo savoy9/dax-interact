@@ -1,0 +1,389 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { compileDaxFilters, resolveInteractionConfiguration } from "@microsoft/fabric-interaction-manager";
+import { DaxClient, defineInteractiveQuery, fromCachedSchema, fromFabric, checkQueries } from "dax-interact";
+import { checkFiles, daxPlugin } from "dax-interact/build";
+import { queries, fields, set, account, source, request, schema, read, path } from "./fixtures.mjs";
+
+const kpi = 'EVALUATE ROW("Sales", [Net sales EUR])';
+const parameterized = defineInteractiveQuery({
+  dax: `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Account'[Account Type]))`,
+  parameters: { Types: { kind: "filterValues", column: fields.type, default: ["Retail"], onEmpty: "useDefault" } },
+});
+
+test("cold bypass cannot touch WASM, even for build-expanded defaults", async () => {
+  const seen = [];
+  const client = new DaxClient({ runtimeUrl: "file:///missing.js", onMetrics: m => seen.push(m) });
+  for (const dax of Object.values(queries)) {
+    const result = await client.rewrite(dax, { filters: [], highlights: [] });
+    assert.equal(result.dax, dax);
+    assert.equal(result.metrics.wasmBootMs, 0);
+    assert.equal(result.metrics.prepareMs, 0);
+  }
+  assert.equal((await client.rewrite({ ...parameterized, defaultDax: kpi })).dax, kpi);
+  const annotated = `-- @dax-interact: filter-target\nEVALUATE ROW("Email", "a@b")`;
+  assert.equal((await client.rewrite(annotated)).dax, annotated);
+  assert.equal(seen.length, 8);
+});
+
+test("SpaceParts: Fabric filter, paired highlights, handle reuse, disposal and telemetry", async () => {
+  const observed = [];
+  const client = new DaxClient({ schema, onMetrics: m => observed.push(m) });
+  const configuration = resolveInteractionConfiguration({
+    semanticModelId: "demo", fields, components: { slicer: { kind: "slicer" } },
+  });
+  const state = { revision: 1, filters: [account] };
+  assert.ok(compileDaxFilters(configuration, state).baseline.length);
+  const highlight = fromFabric(fields, { revision: 2, filters: [], highlight: account });
+  const checks = await checkQueries(queries, client);
+  assert.equal(checks.length, 6);
+  for (const { path, analysis } of checks) {
+    assert.equal(analysis.tier, "Canonical");
+    const dax = queries[path];
+    const { handle } = await client.prepare(dax);
+    assert.equal((await client.prepare(dax)).handle, handle);
+    const filtered = await client.rewrite(dax, request);
+    assert.equal(filtered.status, "ok", JSON.stringify(filtered.diagnostics));
+    assert.match(filtered.dax, /KEEPFILTERS\(/);
+    assert.match(filtered.dax, /TREATAS\(\{ "Key Account" \}, 'Account'\[Account Type\]/);
+    assert.equal(filtered.metrics.prepareMs, 0);
+    const paired = await client.rewrite(handle, { ...highlight, highlightMode: "singleQuery" });
+    assert.match(paired.dax, /"__hl_Sales"/);
+    assert.equal(paired.highlightDax, undefined);
+    assert.equal(client.release(handle), true);
+    assert.equal(client.release(handle), false);
+    await assert.rejects(client.rewrite(handle), /released/);
+  }
+  assert.equal(observed.length, 24);
+  for (const m of observed) {
+    assert.deepEqual(Object.keys(m), ["wasmBootMs", "schemaWaitMs", "prepareMs", "rewriteMs", "totalMs"]);
+    assert.ok(Object.values(m).every(n => n >= 0));
+  }
+  client.dispose();
+  await assert.rejects(client.prepare(kpi), /disposed/);
+});
+
+test("Fabric preserves identity keys, tuple order, AND/OR, exclusions, blank, range, dates and ranking scope", async () => {
+  const client = new DaxClient({ schema });
+  async function emit(contribution, catalog = fields) {
+    const result = await client.rewrite(kpi, fromFabric(catalog, { filters: [contribution], revision: 0 }));
+    assert.equal(result.status, "ok", JSON.stringify(result.diagnostics));
+    return result.dax;
+  }
+  const keyed = { ...fields, type: { ...fields.type, groupOnKeys: ["key"] } };
+  assert.match(await emit(source(set("type", "A"), set("key", 5)), keyed), /TREATAS\(\{ 5 \}, 'Account'\[Key\]/);
+  assert.match(await emit({ ...account, selections: [
+    { predicates: [set("type", "A"), set("key", 1)] }, { predicates: [set("key", 2), set("type", "B")] },
+  ] }), /\(1, "A"\), \(2, "B"\)/);
+  assert.match(await emit(source({ ...set("type", null, "A"), excluded: true })), /EXCEPT.*BLANK\(\)/s);
+  assert.match(await emit(source(set("type"))), /FALSE\(\)/);
+  const range = { type: "range", fieldId: "key", min: { kind: "value", value: 2, inclusive: false } };
+  const text = { type: "text", fieldId: "type", terms: ["A", "B"], operator: "contains", match: "all", caseSensitive: true, negated: true };
+  const disjunction = await emit({ ...account, selections: [
+    { predicates: [text, range] }, { predicates: [{ type: "blank", fieldId: "key", operator: "isBlank" }] },
+  ] });
+  assert.match(disjunction, /NOT\(NOT\(ISBLANK.*CONTAINSSTRINGEXACT.*&&.*CONTAINSSTRINGEXACT/s);
+  assert.match(disjunction, /> 2/);
+  assert.match(disjunction, /\|\|/);
+  assert.match(await emit(source({ type: "datePart", fieldId: "month", part: "semester", values: [1, 2] })), /INT\(\(MONTH.*IN \{ 1, 2 \}/s);
+  assert.match(await emit(source(set("month", "2025-05-01T00:00:00.123"))), /dt"2025-05-01T00:00:00.123"/);
+  const rank = { type: "topN", fieldId: "key", count: 3, direction: "bottom", orderByFieldId: "sales" };
+  assert.match(await emit({ ...source(rank), sourceId: "rank", incomingFilters: [account] }), /TOPN\(3.*Net sales EUR\]\), ASC, 'Account'\[Key\], ASC.*Key Account.*REMOVEFILTERS/s);
+  assert.match(await emit(source({ ...rank, orderByFieldId: "key", aggregation: "sum" })), /CALCULATE\(SUM\('Account'\[Key\]\)\)/);
+  client.dispose();
+});
+
+test("sort aligns TOPN and ORDER BY, refuses capped cursor and pages uncapped invoices", async () => {
+  const client = new DaxClient({ schema });
+  const dax = queries["invoice-lines.dax"];
+  const sort = JSON.parse(read("sort.json"));
+  const first = await client.rewrite(dax, sort);
+  assert.match(first.dax, /TOPN\([\s\S]*\[Invoice line sales EUR\], DESC, 'Invoices'\[Ingestion Row Id\], ASC/);
+  assert.match(first.dax, /ORDER BY \[Sales\] DESC, \[RowId\] ASC/);
+  const page = stateHash => ({ ...sort, startAt: { stateHash, values: [50, 42] } });
+  const capped = await client.rewrite(dax, page(first.stateHash));
+  assert.ok(capped.diagnostics.some(d => d.code === "DAXR2032_CAPPED_CURSOR"));
+  const uncapped = dax.replace(/TOPN\([\s\S]*?\n    \),/, "CALCULATETABLE('Invoices'),");
+  const start = await client.rewrite(uncapped, sort);
+  assert.match((await client.rewrite(uncapped, page(start.stateHash))).dax, /START AT 50, 42/);
+  client.dispose();
+});
+
+test("defaults are replaceable, empty input restores defaults or elides the filter", async () => {
+  const client = new DaxClient({ schema });
+  assert.match((await client.rewrite(parameterized)).dax, /"Retail"/);
+  const result = await client.rewrite(parameterized, fromFabric(fields, account.selections[0]));
+  assert.match(result.dax, /"Key Account"/);
+  assert.doesNotMatch(result.dax, /Retail/);
+  assert.match((await client.rewrite(parameterized, { parameters: { Types: [] } })).dax, /"Retail"/);
+  const empty = await client.rewrite({ ...parameterized, parameters: { Types: { kind: "filterValues", column: fields.type, onEmpty: "elide" } } });
+  assert.doesNotMatch(empty.dax, /TREATAS|@Types/);
+  const slots = defineInteractiveQuery({
+    dax: 'EVALUATE CALCULATETABLE(ROW("Count", @Count), @Types, @Remaining)',
+    parameters: {
+      Count: { kind: "scalar", default: 5 },
+      Types: { kind: "filterTable", column: fields.type },
+      Remaining: { kind: "filterSlot" },
+    },
+  });
+  const combined = await client.rewrite(slots, { parameters: { Count: 7 },
+    filters: [...request.filters, { kind: "range", column: fields.key, lower: 2 }] });
+  assert.match(combined.dax, /"Count", 7.*Key Account.*\[Key\] >= 2/s);
+  client.dispose();
+});
+
+test("early interactions await four background views; a cache needs no connector", async () => {
+  const calls = [];
+  const client = new DaxClient({ executeQuery: async dax => {
+    calls.push(dax);
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const rows = schema[dax.split(".")[2].slice(0, -2).toLowerCase()];
+    const names = [...new Set(rows.flatMap(Object.keys))];
+    return { table: { columns: names.map(name => ({ name: `[${name}]` })), rows: rows.map(row => names.map(name => row[name])) } };
+  } });
+  const { handle } = await client.prepare(kpi);
+  const hydration = client.hydrateInBackground();
+  assert.equal(client.hydrateInBackground(), hydration);
+  const result = await client.rewrite(handle, request);
+  assert.equal(calls.length, 4);
+  assert.ok(result.metrics.schemaWaitMs > 0);
+  assert.equal((await client.prepare(kpi)).handle, handle);
+  assert.equal(result.status, "ok", JSON.stringify(result.diagnostics));
+  const cached = fromCachedSchema(client.exportSchemaJson());
+  await cached.hydrateInBackground();
+  assert.equal((await cached.rewrite(kpi, request)).metrics.schemaWaitMs, 0);
+  assert.deepEqual(JSON.parse(cached.exportSchemaJson()), JSON.parse(client.exportSchemaJson()));
+  cached.dispose();
+  client.dispose();
+});
+
+test("unauthorized and stalled views degrade to syntax-only rewrites", async () => {
+  for (const executeQuery of [async () => { throw new Error("403"); }, () => new Promise(() => {})]) {
+    const client = new DaxClient({ executeQuery, timeoutMs: 10 });
+    void client.hydrateInBackground();
+    const result = await client.rewrite(parameterized, request);
+    assert.equal(result.status, "degraded");
+    assert.match(result.dax, /"Key Account"/);
+    assert.ok(result.diagnostics.some(d => d.code === "DAXR3001_SCHEMA_UNAVAILABLE"));
+    client.dispose();
+  }
+});
+
+test("build checks support strict warnings and CLI parity", async () => {
+  const files = [path("04-round-2.dax")];
+  const options = { schema: path("schema.json") };
+  const results = await checkFiles(files, options);
+  assert.equal(results[0].analysis.tier, "Canonical");
+  await assert.rejects(checkFiles(files, { strict: true }), /DAXR3001/);
+  const cli = fileURLToPath(new URL(`../../../src/DaxInteract.Cli/bin/Release/net9.0/dax-interact${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
+  if (existsSync(cli)) assert.deepEqual(await checkFiles(files, { ...options, cli }), results);
+  const directory = mkdtempSync(join(tmpdir(), "dax-check-"));
+  const file = join(directory, "query.dax"), config = join(directory, "bindings.json");
+  const bindings = { parameters: parameterized.parameters };
+  writeFileSync(file, parameterized.dax);
+  writeFileSync(config, JSON.stringify(bindings));
+  try {
+    await assert.rejects(checkFiles([file], options), /Incompatible/);
+    for (const input of [bindings, config]) {
+      const configured = { ...options, configs: { [file]: input } };
+      const checked = await checkFiles([file], configured);
+      await daxPlugin([file], configured).buildStart();
+      if (existsSync(cli)) assert.deepEqual(await checkFiles([file], { ...configured, cli }), checked);
+    }
+    writeFileSync(config, JSON.stringify({ ...bindings, onEmty: "error" }));
+    await assert.rejects(checkFiles([file], { ...options, configs: { [file]: config } }), /DAXR1004/);
+  } finally {
+    unlinkSync(config);
+    unlinkSync(file);
+    rmdirSync(directory);
+  }
+});
+
+test("one-shot bridge agrees with prepared output and release invalidates the Core handle", async () => {
+  const { dotnet } = await import("dax-interact/_framework/dotnet.js");
+  const runtime = await dotnet.create();
+  const bridge = (await runtime.getAssemblyExports("DaxInteract.Wasm.dll")).DaxInteract.Wasm.Bridge;
+  const json = JSON.stringify(request), metadata = JSON.stringify(schema);
+  const { handle } = JSON.parse(bridge.PrepareQuery(kpi, null, metadata));
+  const oneShot = JSON.parse(bridge.Rewrite(kpi, json, metadata));
+  assert.equal(oneShot.status, "ok");
+  assert.equal(JSON.parse(bridge.RewritePrepared(handle, json)).dax, oneShot.dax);
+  for (const raw of [
+    bridge.PrepareQuery(kpi, "{", null), bridge.AnalyzeQuery(kpi, null, "{}"),
+    bridge.RewritePrepared(handle, '{"filters":"wrong"}'), bridge.Rewrite(kpi, "{", null),
+    bridge.RewritePrepared(handle, JSON.stringify({ filters: [{ ...request.filters[0], values: ["\ud800"] }] })),
+    bridge.Rewrite(parameterized.dax, JSON.stringify({ config: { parameters: parameterized.parameters },
+      parameters: { Types: { kind: "\ud800" } } }), null),
+    bridge.BuildSchemaFromInfoViews('[{"\\ud800":1}]', "[]", "[]", "[]", false, null),
+    bridge.BuildSchemaFromInfoViews('[{"Name":"\\ud800"}]', "[]", "[]", "[]", false, null),
+    bridge.BuildSchemaFromInfoViews("[]", "null", "[]", "[]", false, null),
+  ]) {
+    const result = JSON.parse(raw);
+    assert.equal(result.status, "refused");
+    assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+  }
+  assert.ok(bridge.ReleaseQuery(handle));
+  assert.equal(JSON.parse(bridge.RewritePrepared(handle, json)).diagnostics[0].code, "DAXR1003_HANDLE");
+});
+
+test("malformed escaped property names produce structured refusals across WASM exports", async () => {
+  const { dotnet } = await import("dax-interact/_framework/dotnet.js");
+  const runtime = await dotnet.create();
+  const bridge = (await runtime.getAssemblyExports("DaxInteract.Wasm.dll")).DaxInteract.Wasm.Bridge;
+  const { dax, parameters } = parameterized;
+  const { handle } = JSON.parse(bridge.PrepareQuery(dax, JSON.stringify({ parameters }), null));
+  function refused(raw) {
+    const result = JSON.parse(raw);
+    assert.equal(result.status, "refused");
+    assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+  }
+  for (const bad of [{ "\ud800": 1 }, { kind: "set", "\ud800": 1 }, { "\ud800": 1, kind: "set" }]) {
+    const config = JSON.stringify({ parameters: { Types: { ...parameters.Types, default: bad } } });
+    refused(bridge.PrepareQuery(dax, config, null));
+    refused(bridge.AnalyzeQuery(dax, config, null));
+    refused(bridge.Rewrite(dax, JSON.stringify({ config: { parameters }, parameters: { Types: bad } }), null));
+    refused(bridge.RewritePrepared(handle, JSON.stringify({ parameters: { Types: bad } })));
+  }
+  for (const payload of [{ "\ud800": 1 }, { table: { "\ud800": 1 } }])
+    refused(bridge.BuildSchemaFromInfoViews(JSON.stringify(payload), "[]", "[]", "[]", false, null));
+  assert.ok(bridge.ReleaseQuery(handle));
+});
+
+test("Fabric rejects invalid values, grouped identities, duplicate sources and ranking scopes", () => {
+  const rank = { type: "topN", fieldId: "key", count: 4, orderByFieldId: "sales" };
+  const ranked = { ...source(rank), sourceId: "rank" };
+  const adapt = (item, catalog = fields) => fromFabric(catalog, { filters: [item], revision: 1 });
+  for (const value of [NaN, Infinity, -Infinity, new Date()]) {
+    assert.throws(() => adapt(source(set("key", value))), /finite|Date/);
+    assert.throws(() => adapt(source({ type: "range", fieldId: "key", min: { kind: "value", value } })), /finite|Date/);
+  }
+  assert.throws(() => fromFabric(fields, { filters: [], highlight: ranked }), /highlight/);
+  assert.throws(() => adapt({ ...ranked, incomingFilters: [source(rank)] }), /rankingScope/);
+  assert.throws(() => adapt({ ...account, incomingFilters: [ranked] }), /only valid/);
+  assert.throws(() => adapt(source({ ...rank, count: 2 ** 53 })), /safe integer/);
+  assert.throws(() => adapt(source({ ...rank, aggregation: "sum" })), /measure/);
+  assert.throws(() => adapt(source({ ...rank, orderByFieldId: "type", aggregation: "sum" })), /numeric/);
+  assert.throws(() => adapt(source(set("key", 1), set("alias", 2)), {
+    ...fields, alias: { ...fields.key, table: "ACCOUNT", column: "KEY" },
+  }), /distinct/);
+  assert.throws(() => fromFabric(fields, { filters: [account], highlight: account }), /Duplicate/);
+  assert.throws(() => adapt({ ...ranked, incomingFilters: [account, account] }), /Duplicate/);
+  const grouped = { ...fields, type: { ...fields.type, groupOnKeys: ["key"] } };
+  assert.throws(() => adapt(source(set("type", "A"), set("alias", "A"), set("key", 1)), {
+    ...grouped, alias: { ...fields.type, table: "ACCOUNT", column: "account type" },
+  }), /distinct/);
+  assert.throws(() => adapt(source(set("type", "A", "B")), grouped), /group-on/);
+  assert.throws(() => adapt(source({ ...rank, fieldId: "type" }), grouped), /group-on/);
+  assert.throws(() => adapt(source(set("key", "7"))), /number/);
+  assert.throws(() => adapt(source({ type: "range", fieldId: "type" })), /range/);
+  assert.throws(() => adapt(source({ type: "datePart", fieldId: "month", part: "month", values: [13] })), /date-part/);
+  assert.throws(() => adapt(source(set("month", "2026-02-30T00:00:00"))), /Invalid/);
+});
+
+test("single-column binding applies a date hint to untyped selections without schema", async () => {
+  const client = new DaxClient();
+  const column = { table: "Invoices", column: "Billing Date" };
+  const query = { dax: `EVALUATE CALCULATETABLE(ROW("N", 1), @Dates)`,
+    parameters: { Dates: { kind: "filterSlot", column: { ...column, dataType: "date" } } } };
+  const run = lower => client.rewrite(query, { filters: [{ kind: "range", column, lower }] });
+  assert.match((await run("2025-01-01")).dax, /dt"2025-01-01T00:00:00"/);
+  assert.equal((await run("not-a-date")).status, "refused");
+  client.dispose();
+});
+
+test("direct SDK projection refuses non-finite numbers and unsafe ranking counts before serialization", async () => {
+  const client = new DaxClient({ schema });
+  const rank = count => ({ kind: "topN", count, rankingFields: [fields.key], orderBy: "[Net sales EUR]" });
+  const requests = [
+    { filters: [{ kind: "set", column: fields.key, values: [NaN] }] },
+    { filters: [{ kind: "range", column: fields.key, lower: -Infinity, upper: 10 }] },
+    { parameters: { Types: [[Infinity]] } },
+    { startAt: { stateHash: "old", values: [NaN] } },
+    ...[0, -1, 1.1, 2 ** 53, Infinity].map(count => ({ filters: [rank(count)] })),
+  ];
+  for (const input of requests) {
+    const result = await client.rewrite(kpi, input);
+    assert.equal(result.status, "refused");
+    assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+  }
+  await assert.rejects(client.prepare({ ...parameterized, parameters: {
+    Types: { ...parameterized.parameters.Types, default: [NaN] },
+  } }), /finite number/);
+  client.dispose();
+});
+
+test("safe-integer ranking and reversed Fabric tuples reach the configured binding", async () => {
+  const client = new DaxClient({ schema });
+  const rank = { type: "topN", fieldId: "key", count: Number.MAX_SAFE_INTEGER, orderByFieldId: "sales" };
+  const result = await client.rewrite(kpi, fromFabric(fields, source(rank).selections[0]));
+  assert.match(result.dax, /TOPN\(9007199254740991,/);
+  const query = {
+    dax: `EVALUATE CALCULATETABLE(ROW("N", 1), TREATAS(@Pair, 'Account'[Account Type], 'Account'[Key]))`,
+    parameters: { Pair: { kind: "filterValues", columns: [fields.type, fields.key], default: [["old", 0]] } },
+  };
+  const interaction = fromFabric(fields, source(set("key", 9), set("type", "new")).selections[0]);
+  const tuple = await client.rewrite(query, interaction);
+  assert.match(tuple.dax, /\("new", 9\)/);
+  assert.doesNotMatch(tuple.dax, /old/);
+  const reversed = fromFabric(fields, source(set("type", "new"), set("key", 9)).selections[0]);
+  assert.equal((await client.rewrite(kpi, interaction)).stateHash, (await client.rewrite(kpi, reversed)).stateHash);
+  client.dispose();
+});
+
+test("request projection drops structural extras and never overrides DAX or bypasses required bindings", async () => {
+  const client = new DaxClient({ schema: { ...schema, extra: true, columns: schema.columns.map(c => ({ ...c, extra: true })) } });
+  const config = { dax: "wrong", defaultDax: "also wrong", extra: true };
+  assert.equal((await client.rewrite(kpi, { config })).dax, kpi);
+  const column = { ...fields.type, kind: "column", groupOnKeys: ["key"] };
+  const binding = { ...parameterized.parameters.Types, column, extra: true };
+  const result = await client.rewrite(parameterized.dax, { config: { ...config, parameters: { Types: binding } },
+    filters: [{ ...request.filters[0], column, columns: undefined, extra: 1 }], extra: 2 });
+  assert.match(result.dax, /"Key Account"/);
+  const sort = { orderBy: [{ alias: "Sales", extra: true }], startAt: { values: [1], stateHash: "old", extra: true } };
+  assert.equal((await client.rewrite(queries["invoice-lines.dax"], sort)).status, "ok");
+  const required = { ...parameterized, defaultDax: kpi, parameters: { Types: { ...binding, onEmpty: "error" } } };
+  assert.equal((await client.rewrite(required)).status, "refused");
+  assert.equal((await client.rewrite({ ...required, parameters: { Types: { ...binding, default: [] } } })).status, "refused");
+  assert.equal((await client.rewrite({ dax: 'EVALUATE ROW("N", @N)', defaultDax: kpi,
+    parameters: { N: { kind: "scalar" } } })).status, "refused");
+  for (const p of [null, { kind: "unknown" }, { kind: "range", lower: 1 }])
+    assert.equal((await client.rewrite(kpi, { filters: [p] })).status, "refused");
+  assert.match((await client.rewrite({ ...parameterized, defaultDax: "EVALUATE @Missing" })).dax, /Retail/);
+  client.dispose();
+});
+
+test("LRU promotion retains hot plans, explicit handles survive eviction and dispose wins races", async () => {
+  const client = new DaxClient({ schema });
+  const { handle } = await client.prepare(kpi);
+  const hot = kpi + " // hot";
+  await client.rewrite(hot, request);
+  for (let i = 0; i < 254; i++) await client.rewrite(`${kpi} // ${i}`, request);
+  await client.rewrite(hot, request);
+  await client.rewrite(kpi + " // overflow", request);
+  assert.equal((await client.rewrite(hot, request)).metrics.prepareMs, 0);
+  assert.match((await client.rewrite(handle, request)).dax, /Key Account/);
+  assert.equal((await client.prepare(kpi)).handle, handle);
+  assert.ok(client.release(handle));
+  const pending = [client.prepare(kpi), client.rewrite(kpi, request)];
+  await Promise.resolve();
+  await Promise.resolve();
+  client.dispose();
+  for (const operation of pending) await assert.rejects(operation, /disposed/);
+});
+
+test("observer exceptions cannot prevent invalid schema fallback or successful rewrites", async t => {
+  const log = t.mock.method(console, "error", () => {});
+  const observer = () => { throw new Error("observer"); };
+  const client = new DaxClient({ executeQuery: async () => ({ table: [{}] }), onMetrics: observer, onSchemaError: observer });
+  await client.hydrateInBackground();
+  assert.equal(client.exportSchemaJson(), null);
+  const result = await client.rewrite(parameterized, request);
+  assert.ok(result.diagnostics.some(d => d.code === "DAXR3001_SCHEMA_UNAVAILABLE"));
+  assert.match(result.dax, /Key Account/);
+  assert.equal(log.mock.callCount(), 2);
+  client.dispose();
+});
