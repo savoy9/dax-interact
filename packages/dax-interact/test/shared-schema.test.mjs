@@ -42,6 +42,141 @@ function holdBoot(t, visual) {
   return gate.resolve;
 }
 
+test("per-client refresh updates cached plans and preserves the last snapshot on failure", async t => {
+  const seed = client(t, new SharedSchemaProvider(), scope, connector("text"));
+  await seed.hydrateInBackground();
+  const errors = [];
+  const gate = Promise.withResolvers();
+  let fail = false;
+  const source = connector("date", { type: "Date", wait: () => {
+    if (fail) throw new Error("403");
+    return gate.promise;
+  } });
+  const chart = DaxClient.fromCachedSchema(seed.exportSchemaJson(), {
+    executeQuery: source.executeQuery, onSchemaError: error => errors.push(error),
+  });
+  t.after(() => chart.dispose());
+  const { handle } = await chart.prepare(dax);
+  assert.doesNotMatch((await chart.rewrite(handle, request)).dax, /dt"/);
+  assert.equal(source.calls.length, 0);
+  const refresh = chart.hydrateInBackground();
+  assert.equal(chart.hydrateInBackground(), refresh);
+  const reading = chart.rewrite(handle, request);
+  try {
+    const result = await Promise.race([reading, new Promise(resolve => setImmediate(resolve))]);
+    assert.equal(result?.status, "ok", "cached rewrite blocked by background refresh");
+    assert.doesNotMatch(result.dax, /dt"/);
+  } finally {
+    gate.resolve();
+    await Promise.all([refresh, reading]);
+  }
+  assert.equal(source.calls.length, 4);
+  assert.equal(label(chart), "date");
+  assert.match((await chart.rewrite(handle, request)).dax, /dt"2025/);
+  fail = true;
+  await chart.hydrateInBackground();
+  assert.equal(source.calls.length, 8);
+  assert.deepEqual(errors.map(error => error.message), ["403"]);
+  assert.equal(label(chart), "date");
+  assert.match((await chart.rewrite(handle, request)).dax, /dt"2025/);
+});
+
+test("a connector reentering per-client hydration joins the current load", async t => {
+  let nested;
+  const source = connector("fresh", { wait: () => {
+    if (source.calls.length === 1) nested = chart.hydrateInBackground();
+  } });
+  const chart = new DaxClient({ executeQuery: source.executeQuery });
+  t.after(() => chart.dispose());
+  const first = chart.hydrateInBackground();
+  await first;
+  assert.equal(nested, first);
+  assert.equal(source.calls.length, 4);
+  assert.equal(label(chart), "fresh");
+});
+
+test("a per-client error observer can immediately retry the failed load", async t => {
+  let retry;
+  const source = connector("retry", { wait: () => {
+    if (source.calls.length <= 4) throw new Error("transient");
+  } });
+  const chart = new DaxClient({
+    executeQuery: source.executeQuery,
+    onSchemaError: () => { retry ??= chart.hydrateInBackground(); },
+  });
+  t.after(() => chart.dispose());
+  await chart.hydrateInBackground();
+  await retry;
+  assert.equal(source.calls.length, 8);
+  assert.equal(label(chart), "retry");
+});
+
+test("concurrent explicit hydrations can evict a snapshot without reporting an error", async t => {
+  const provider = new SharedSchemaProvider(1);
+  const errors = [];
+  const charts = ["A", "B"].map(key => client(t, provider, key, connector(key), {
+    onSchemaError: error => errors.push(error),
+  }));
+  await Promise.all(charts.map(chart => chart.hydrateInBackground()));
+  assert.deepEqual(errors, []);
+  assert.equal(charts.filter(chart => chart.exportSchemaJson()).length, 1);
+});
+
+test("engine-only waiters check for a replacement after boot before reporting invalidation", async t => {
+  const provider = new SharedSchemaProvider();
+  const errors = [];
+  const chart = client(t, provider, scope, connector("stale"), { onSchemaError: error => errors.push(error) });
+  const peer = client(t, provider, scope, connector("fresh", { type: "Date" }));
+  const resume = holdBoot(t, chart);
+  const reading = chart.rewrite(dax, request);
+  try {
+    await Promise.resolve();
+    provider.invalidate(scope);
+    await new Promise(resolve => setImmediate(resolve));
+    await peer.hydrateInBackground();
+  } finally {
+    resume();
+  }
+  assert.match((await reading).dax, /dt"2025/);
+  assert.deepEqual(errors, []);
+});
+
+test("invalidated explicit and engine waiters report once per live client without restarting", async t => {
+  const provider = new SharedSchemaProvider();
+  const source = connector("stale", { wait: () => new Promise(() => {}) });
+  const errors = [];
+  const visual = name => client(t, provider, scope, source, {
+    onSchemaError: error => errors.push([name, error.message]),
+  });
+  const chart = visual("chart"), peer = visual("peer"), disposed = visual("disposed");
+  await chart.preload();
+  const waiting = Promise.all([chart.hydrateInBackground(), chart.rewrite(dax, request),
+    peer.hydrateInBackground(), peer.hydrateInBackground(), disposed.hydrateInBackground()]);
+  await Promise.resolve();
+  disposed.dispose();
+  provider.invalidate(scope);
+  const results = await Promise.race([waiting, new Promise(resolve => setImmediate(resolve))]);
+  assert.equal(results?.[1].status, "degraded");
+  assert.deepEqual(errors.map(([name]) => name).sort(), ["chart", "peer"]);
+  for (const [, message] of errors) assert.match(message, /invalidated/);
+  assert.equal(source.calls.length, 4);
+  assert.equal(peer.exportSchemaJson(), null);
+});
+
+test("synchronous clear during view dispatch stops subsequent requests and runtime boot", async t => {
+  const provider = new SharedSchemaProvider();
+  const source = connector("stale", { wait: () => provider.clear() });
+  const errors = [];
+  const chart = client(t, provider, scope, source, { onSchemaError: error => errors.push(error) });
+  const boot = t.mock.method(chart, "boot", async () => {});
+  await chart.hydrateInBackground();
+  assert.deepEqual(source.calls, ["EVALUATE INFO.VIEW.TABLES()"]);
+  assert.equal(boot.mock.callCount(), 0);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /invalidated/);
+  assert.equal(chart.exportSchemaJson(), null);
+});
+
 test("shared hydration is lazy, joins across clients and reuses a positional snapshot", async t => {
   const provider = new SharedSchemaProvider();
   const a = connector("A", { positional: true }), b = connector("B");
@@ -192,7 +327,9 @@ test("invalidate and clear discard pending generations without disturbing their 
     const provider = new SharedSchemaProvider();
     const gate = Promise.withResolvers();
     const stale = connector("stale", { wait: () => gate.promise }), fresh = connector("fresh");
-    const chart = client(t, provider, scope, stale), peer = client(t, provider, scope, fresh);
+    const errors = [];
+    const options = { onSchemaError: error => errors.push(error) };
+    const chart = client(t, provider, scope, stale, options), peer = client(t, provider, scope, fresh, options);
     const first = Promise.all([chart.hydrateInBackground(), peer.hydrateInBackground()]);
     await Promise.resolve();
     assert.equal(stale.calls.length, 4);
@@ -200,6 +337,7 @@ test("invalidate and clear discard pending generations without disturbing their 
     await peer.hydrateInBackground();
     gate.resolve();
     await first;
+    assert.deepEqual(errors, []);
     assert.equal(chart.exportSchemaJson(), null);
     assert.equal(label(peer), "fresh");
     await chart.hydrateInBackground();

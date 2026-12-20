@@ -120,8 +120,12 @@ export class SharedSchemaProvider {
     const entry = this.pending.get(scope) ?? this.snapshots.get(scope);
     if (!entry) return;
     this.pending.delete(scope);
-    this.snapshots.delete(scope);
     entry.controller.abort(new Error("Schema hydration invalidated."));
+    this.discard(scope, entry);
+  }
+
+  private discard(scope: string, entry: SchemaEntry) {
+    this.snapshots.delete(scope);
     for (const discard of entry.consumers) discard();
     entry.consumers.clear();
   }
@@ -136,7 +140,7 @@ export class SharedSchemaProvider {
     let excess = this.snapshots.size - this.maxEntries;
     for (const [scope, entry] of this.snapshots) {
       if (excess-- <= 0) break;
-      if (!entry.readers) this.invalidate(scope);
+      if (!entry.readers) this.discard(scope, entry);
     }
   }
 
@@ -201,7 +205,7 @@ export interface ClientOptions {
 export class DaxClient {
   private bridge?: Bridge;
   private schema: string | null;
-  private hydration?: Promise<void>;
+  private hydration?: { promise: Promise<void>; explicit: boolean };
   private sharedEntry?: SchemaEntry;
   private disposed = false;
   private readonly plans = new Map<string, Registration>();
@@ -245,25 +249,53 @@ export class DaxClient {
   }
 
   hydrateInBackground(): Promise<void> {
+    return this.startHydration(true);
+  }
+
+  private startHydration(explicit: boolean): Promise<void> {
     this.checkOpen();
-    if (this.hydration) return this.hydration;
+    if (this.hydration) {
+      this.hydration.explicit ||= explicit;
+      return this.hydration.promise;
+    }
     const shared = this.options.sharedSchema;
     if (shared) {
       this.sharedEntry = shared.provider[acquire](shared.scope, signal => this.hydrate(signal));
       this.sharedEntry.consumers.add(this.discardSchema);
+      if (this.schema) return Promise.resolve();
+    } else if (this.schema && !this.options.executeQuery) {
+      return Promise.resolve();
     }
-    if (this.schema) return Promise.resolve();
-    const hydration = (this.sharedEntry?.promise ?? this.hydrate()).then(schema => {
+    const entry = this.sharedEntry;
+    // Publish the per-client flight before invoking a potentially reentrant connector.
+    const loading = entry?.promise ?? Promise.resolve().then(() => {
+      this.checkOpen();
+      return this.hydrate();
+    });
+    const promise = loading.then(schema => {
       if (!this.disposed && this.hydration === hydration) this.replaceSchema(schema);
     }, error => {
       if (this.disposed || this.hydration !== hydration) return;
-      this.discardSchema();
-      // Core emits DAXR3001_SCHEMA_UNAVAILABLE whenever the schema is absent.
+      if (entry) this.discardSchema();
+      else this.hydration = undefined;
       notify(this.options.onSchemaError, error);
     }).finally(() => {
       if (this.hydration === hydration) this.hydration = undefined;
+      // Engine-only callers still have a chance to join a replacement after boot.
+      if (hydration.explicit && !this.disposed && entry?.controller.signal.aborted && !entry.hasReplacement()) {
+        this.reportInvalidation(entry);
+      }
     });
-    return this.hydration = hydration;
+    const hydration = { promise, explicit };
+    this.hydration = hydration;
+    return promise;
+  }
+
+  private reportInvalidation(entry: SchemaEntry) {
+    entry.reported ??= new WeakSet();
+    if (entry.reported.has(this)) return;
+    entry.reported.add(this);
+    notify(this.options.onSchemaError, entry.controller.signal.reason);
   }
 
   private readonly discardSchema = () => {
@@ -292,12 +324,14 @@ export class DaxClient {
     });
     try {
       const views = ["TABLES", "COLUMNS", "RELATIONSHIPS", "MEASURES"].map(async view => {
+        signal?.throwIfAborted();
         const { table } = await executeQuery(`EVALUATE INFO.VIEW.${view}()`);
         const rows = infoRows(table);
         if (view === "TABLES" && !rows.length) throw new Error("INFO.VIEW returned no tables.");
         return JSON.stringify(rows);
       });
-      const [data] = await Promise.race([Promise.all([Promise.all(views), this.boot()]), interrupted]);
+      const boot = signal?.aborted ? undefined : this.boot();
+      const [data] = await Promise.race([Promise.all([Promise.all(views), boot]), interrupted]);
       const schema = this.bridge!.BuildSchemaFromInfoViews(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null);
       decode<ModelSchema>(schema);
       return schema;
@@ -310,7 +344,7 @@ export class DaxClient {
   private async withRuntime<T>(timing: TimingMetrics, run: (bridge: Bridge) => T): Promise<T> {
     for (;;) {
       this.checkOpen();
-      if (this.options.sharedSchema) void this.hydrateInBackground();
+      if (this.options.sharedSchema) void this.startHydration(false);
       const entry = this.sharedEntry;
       if (entry) entry.readers++;
       try {
@@ -319,12 +353,8 @@ export class DaxClient {
         if (entry?.controller.signal.aborted) {
           // Join a replacement, but never restart a discarded scope on our own (e.g. after sign-out).
           if (entry.hasReplacement()) continue;
-          entry.reported ??= new WeakSet();
-          if (!entry.reported.has(this)) {
-            entry.reported.add(this);
-            notify(this.options.onSchemaError, entry.controller.signal.reason);
-            this.checkOpen();
-          }
+          this.reportInvalidation(entry);
+          this.checkOpen();
         }
         return run(this.bridge!);
       } finally {
@@ -336,7 +366,7 @@ export class DaxClient {
   private async waitForRuntime(timing: TimingMetrics) {
     const start = now();
     const boot = this.bridge ? undefined : this.boot().then(() => { timing.wasmBootMs = now() - start; });
-    const wait = this.hydration?.then(() => { timing.schemaWaitMs += now() - start; });
+    const wait = this.schema ? undefined : this.hydration?.promise.then(() => { timing.schemaWaitMs += now() - start; });
     await Promise.all([boot, wait]);
   }
 
