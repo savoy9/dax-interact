@@ -42,7 +42,7 @@ test("SpaceParts Overview and Detail interactions", async () => {
   };
   const selected = (name: string) => Array.from(list(name).selectedOptions, option => option.value);
   const busy = () => screen.getByRole("main").getAttribute("aria-busy");
-  const rows = (pattern: RegExp) => screen.getAllByText(pattern).map(row => row.textContent);
+  const rows = (pattern: RegExp) => screen.queryAllByText(pattern).map(row => row.textContent);
   const output = (name: string, key: string) =>
     expect(screen.getByLabelText(name).textContent).toBe(String(latest.get(key)));
 
@@ -54,12 +54,15 @@ test("SpaceParts Overview and Detail interactions", async () => {
       expect(busy(), name).toBe("true");
       await waitFor(() => expect(busy(), name).toBe("false"), { timeout: 15000 });
       expect(screen.queryByRole("alert")?.textContent).toBeUndefined();
+      expect(rows(/^INV-\d+: /)).toEqual(drill
+        ? ["INV-101", "INV-102"].map(id => `${id}: ${latest.get(`Invoice:${id}`)}`)
+        : []);
+      expect(rows(/^2022-\d\d: /)).toEqual(drill
+        ? []
+        : ["2022-06", "2022-07"].map(month => `${month}: ${latest.get(`Trend:${month}`)}`));
       if (drill) {
         screen.getByRole("heading", { name: `Detail: ${drill.value}` });
         expect(screen.queryByRole("combobox")).toBeNull();
-        expect(rows(/^INV-\d+: /)).toEqual(
-          ["INV-101", "INV-102"].map(id => `${id}: ${latest.get(`Invoice:${id}`)}`),
-        );
         output("Detail total", "Total:Sales");
       } else {
         expect(screen.queryByLabelText("Detail total")).toBeNull();
@@ -72,13 +75,12 @@ test("SpaceParts Overview and Detail interactions", async () => {
         ] as const) {
           for (const label of labels) {
             const bar = button(label);
+            const value = latest.get(`${group}:${label}`);
             expect(bar.getAttribute("aria-pressed")).toBe(String(label === active));
-            expect(bar.textContent?.trim()).toBe(`${label}: ${latest.get(`${group}:${label}`)}`);
+            expect(bar.textContent?.trim()).toBe(`${label}: ${value}`);
+            expect(bar.querySelector("meter")?.value).toBe(value);
           }
         }
-        expect(rows(/^2022-\d\d: /)).toEqual(
-          ["2022-06", "2022-07"].map(month => `${month}: ${latest.get(`Trend:${month}`)}`),
-        );
         output("Sales", "KPI:Sales");
         output("Budget", "KPI:Budget");
       }
