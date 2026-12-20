@@ -253,6 +253,9 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
                             "DAXR2004_AMBIGUOUS_FILTER_TARGET", target.Node, "Extract the row selection inputs into query-level VARs.");
                 }
             }
+            // Filtering only a scalar or sort expression cannot narrow the enumerated output.
+            if (!forced && sites.Any(s => s.EnumeratedKey is not null && !targets.Contains(s)))
+                throw MissingTarget();
             if (targets.Length == 0 || !forced && plan.Analysis.Diagnostics.Any(d => d.Code == "DAXR2004_AMBIGUOUS_FILTER_TARGET"))
                 throw MissingTarget();
             string expr = targets.Length > 1 || highlight || p.Kind != "set" || p.Values?.Length > 1 || p.Fields.Length > 1
@@ -272,7 +275,7 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
                     continue;
                 }
                 applied = true;
-                AddApplication(applications, target, p, appliedFilter);
+                AddApplication(applications, target, p, target.EnumeratedKey is null ? appliedFilter : expr);
             }
             if (!applied)
             {
@@ -285,6 +288,8 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
 
     private void AddApplication(Dictionary<Site, List<string>> applications, Site target, Predicate predicate, string text)
     {
+        if (target.EnumeratedKey is { } key && (predicate.Fields is not [var field] || !key.Matches(field)))
+            throw MissingTarget();
         if (target.Kind is "SUMMARIZECOLUMNS" or "ADDMISSINGITEMS" && predicate.Mode == "keepFilters")
             IntersectCluster((Call)target.Node, predicate.Fields);
         if (!applications.TryGetValue(target, out var args)) applications[target] = args = [];
@@ -296,6 +301,16 @@ internal sealed partial class Writer(Plan plan, InteractionRequest request)
         foreach (var (site, args) in applications)
         {
             Injected++;
+            if (site.EnumeratedKey is not null)
+            {
+                // ALL clears outer context. INTERSECT keeps the lineage of its first argument.
+                foreach (var filter in args)
+                {
+                    Insert(site.Node.Span.Start, "INTERSECT(");
+                    Insert(site.Node.Span.End, ", " + filter + ")");
+                }
+                continue;
+            }
             string text = string.Join(", ", args);
             if (site.Node is Call call && site.Kind is "SUMMARIZECOLUMNS" or "CALCULATETABLE" or "ADDMISSINGITEMS")
             {
