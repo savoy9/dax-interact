@@ -1,6 +1,6 @@
 # dax-interact
 
-ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. The adapter accepts `@microsoft/fabric-interaction-manager` 1.5.0 types without importing the manager at runtime.
+ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. The adapter targets the optional `@microsoft/fabric-interaction-manager` ^1.5.0 peer without importing it at runtime.
 
 ## Browser setup
 
@@ -37,7 +37,9 @@ await connector.executeQuery({ query: result.dax });
 
 `rewrite` accepts a DAX string, a query definition or a prepared handle. With no active interactions, parameters, sort or cursor, a plain query bypasses WASM completely. For templates, generate `defaultDax` at build time with `client.rewrite(templateWithoutDefaultDax)` and keep it synchronized with the template. Never supply untrusted DAX. A bypass does not lint or produce a cursor hash.
 
-`prepare(query)` returns `{handle, analysis, metrics}`. Reuse `rewrite(handle, request)` to force the engine path, including for the first page. Pass the returned `stateHash` with `startAt.values` for inclusive paging. A capped `TOPN` supports dynamic ordering but refuses a matching cursor; use an uncapped template for `START AT`. Release registrations with `client.release(handle)` or `client.dispose()` on teardown. The client retains the latest 256 registrations; a successful hydration refreshes syntax-only plans lazily. Boot and schema waits can overlap, so the timing components need not sum to `totalMs`.
+`prepare(query)` returns `{handle, analysis, metrics}`. Reuse `rewrite(handle, request)` to force the engine path, including for the first page. Pass the returned `stateHash` with `startAt.values` for inclusive paging. A capped `TOPN` supports dynamic ordering but refuses a matching cursor; use an uncapped template for `START AT`. Release registrations with `client.release(handle)` or `client.dispose()` on teardown. The client keeps 256 active plans in LRU order. Explicit handles retain their templates until released, so eviction and schema changes trigger lazy re-preparation. Boot and schema waits can overlap, so the timing components need not sum to `totalMs`.
+
+Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDax` always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
 
 `fromFabric(fields, selection)` also accepts a single `SemanticSelection`. Multiple selections in a contribution are ORed, predicates within a selection are ANDed, and separate sources intersect. Positive exact selections use identity keys and preserve tuple correlations. Other same-table alternatives use `anyOf`; an active empty Fabric set matches no rows, unlike a cleared source. Top N retains the incoming ranking scope and an ascending entity tie-breaker. Pass normalized model dates or timezone-free timestamps with up to millisecond precision. `singleQuery` emits paired `__hl_` measures; for `dualQuery` execute `highlightDax` separately.
 
@@ -45,17 +47,15 @@ The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}
 
 ## Dev and build checks
 
-Use `analyzeQuery(query, client)` or `checkQueries({name: query}, client)` for in-memory diagnostics. The Node-only helper throws on incompatible files and, in strict mode, warnings. It accepts a `cli` executable path instead of loading WASM.
+Use `analyzeQuery(query, client)` or `checkQueries({name: query}, client)` for in-memory diagnostics. The Node-only `checkFiles(files, options)` helper and Vite plugin throw on incompatible files and, in strict mode, warnings. Set `cli` to an executable path instead of loading WASM. Each `configs` entry accepts a binding config object or a JSON file path.
 
 ```ts
-import { checkFiles } from "dax-interact/build";
+import { daxPlugin } from "dax-interact/build";
 
 export default {
-  plugins: [{
-    name: "check-dax",
-    async buildStart() {
-      await checkFiles(["src/queries/sales.dax"], { schema: "model-schema.json", strict: true });
-    },
-  }],
+  plugins: [daxPlugin(["src/queries/sales.dax"], {
+    schema: "model-schema.json", strict: true,
+    configs: { "src/queries/sales.dax": "sales-bindings.json" },
+  })],
 };
 ```

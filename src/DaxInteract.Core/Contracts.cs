@@ -13,7 +13,7 @@ public sealed record Field(string Table, string Column, string? DataType = null)
 public sealed record Predicate(string Kind, Field? Column = null, string? Operator = null,
     JsonElement[]? Values = null, Field[]? Columns = null, JsonElement? Value = null,
     JsonElement? Lower = null, JsonElement? Upper = null, bool IncludeLower = true, bool IncludeUpper = true,
-    bool CaseSensitive = false, string? Part = null, int Count = 0, string Direction = "desc",
+    bool CaseSensitive = false, string? Part = null, long Count = 0, string Direction = "desc",
     string? OrderBy = null, Field[]? RankingFields = null, Predicate[]? IncomingFilters = null,
     Field[]? GroupOnKeys = null, string Mode = "keepFilters", string? Parameter = null,
     Predicate[][]? Alternatives = null, string[]? Terms = null, string Match = "any",

@@ -10,6 +10,85 @@ public partial class EngineTests
     private static readonly Field Billing = new("Invoices", "Billing Date");
     private static readonly Predicate DateFilter = new("set", Month, Values: [J("\"2026-01\"")]);
 
+    [Theory]
+    [InlineData("Date/Time")]
+    [InlineData("unknown")]
+    [InlineData(null)]
+    public void DateHintsSurviveInfoViewAndSyntaxOnlyFallback(string? type)
+    {
+        var date = Billing with { DataType = "datetime" };
+        var schema = Schema with { Columns = Schema.Columns.Select(c =>
+            c.Table == date.Table && c.Name == date.Column ? c with { DataType = type } : c).ToArray() };
+        var value = J("\"2026-01-01\"");
+        Assert.Contains("dt\"2026-01-01T00:00:00\"", Success(Kpi, new([new("set", date, Values: [value])]), schema).Dax);
+        var request = new InteractionRequest(Config: new(new() { ["When"] = new("scalar", date, value) }));
+        Assert.Contains("dt\"2026-01-01T00:00:00\"", DaxRewriter.Rewrite("EVALUATE ROW(\"D\", @When)", request).Dax);
+    }
+
+    [Fact]
+    public void TupleBindingAlignsSelectedValuesWithDeclaredColumns()
+    {
+        const string dax = "EVALUATE CALCULATETABLE(ROW(\"A\", 1), TREATAS(@Pairs, 'Account'[Account Type], 'Account'[Key]))";
+        var binding = new Binding("filterValues", Columns: [Type, new("Account", "Key")], Default: J("[[\"old\",0]]"));
+        var tuple = new Predicate("set", Columns: [new("account", "KEY"), Type], Operator: "tupleSet",
+            Values: [J("[7,\"new\"]"), J("[9,\"other\"]")]);
+        var result = Success(dax, new([tuple], Config: new(new() { ["Pairs"] = binding })));
+        Assert.Contains("{ (\"new\", 7), (\"other\", 9) }", result.Dax);
+        Assert.DoesNotContain("old", result.Dax);
+    }
+
+    [Fact]
+    public void CommutativeFiltersPreserveCursorState()
+    {
+        var text = new Predicate("text", Type, "equals", Terms: ["Two", "One", "Two"]);
+        var date = new Predicate("datePart", Billing, Part: "month", Values: [J("2"), J("1"), J("2")]);
+        var blank = new Predicate("blank", Type, "isBlank");
+        var either = new Predicate("anyOf", Columns: [Type], Alternatives: [[text], [blank], [text]]);
+        var sorted = text with { Terms = ["One", "Two"] };
+        var a = Success(Kpi, new([text, date, either]));
+        var b = Success(Kpi, new([sorted, date with { Values = [J("1"), J("2")] },
+            either with { Alternatives = [[blank], [sorted]] }]));
+        Assert.Equal(a.Dax, b.Dax);
+        Assert.Equal(a.StateHash, b.StateHash);
+    }
+
+    [Theory]
+    [InlineData("filterTable")]
+    [InlineData("filterSlot")]
+    public void TupleBindingsPreserveDateHintsWithoutSchema(string kind)
+    {
+        const string dax = "EVALUATE CALCULATETABLE(ROW(\"A\", 1), @Pairs)";
+        var binding = new Binding(kind, Columns: [Billing with { DataType = "datetime" }, Type], OnEmpty: "error");
+        var tuple = new Predicate("set", Columns: [Type, Billing], Operator: "tupleSet", Values: [J("[\"A\",\"2026-01-01\"]")]);
+        var result = DaxRewriter.Rewrite(dax, new([tuple], Config: new(new() { ["Pairs"] = binding })));
+        Assert.Contains("(dt\"2026-01-01T00:00:00\", \"A\")", result.Dax);
+    }
+
+    [Fact]
+    public void SyntaxOnlyCursorPreservesDateHint()
+    {
+        const string dax = "EVALUATE VALUES('Invoices'[Billing Date])";
+        var request = new InteractionRequest(OrderBy: [new(Column: Billing with { DataType = "date" })]);
+        var first = DaxRewriter.Rewrite(dax, request);
+        var next = DaxRewriter.Rewrite(dax, request with { StartAt = new([J("\"2026-01-01\"")], first.StateHash!) });
+        Assert.Contains("START AT dt\"2026-01-01T00:00:00\"", next.Dax);
+    }
+
+    [Fact]
+    public void BlankDatesAndWhitespaceDoNotUseLooseEquality()
+    {
+        var result = Success(Kpi, new([
+            new("datePart", Billing, Part: "hour", Value: J("0")),
+            new("text", Type, "equals", Value: J("\"\"")),
+            new("text", Type, "equals", Terms: ["A "]),
+            new("text", Type, "startsWith", Terms: ["A* "])
+        ]));
+        Assert.Contains("NOT(ISBLANK('Invoices'[Billing Date])) && HOUR(", result.Dax);
+        Assert.DoesNotContain("TREATAS(", result.Dax);
+        Assert.Contains("EXACT(UPPER(", result.Dax);
+        Assert.Contains("SEARCH(\"A~* \", 'Account'[Account Type], 1, 0) == 1", result.Dax);
+    }
+
     [Fact]
     public void AddMissingItemsFiltersBothStagesWithoutWrapping()
     {

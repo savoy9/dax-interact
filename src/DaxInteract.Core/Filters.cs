@@ -25,6 +25,27 @@ internal sealed record Filter(Predicate Predicate, string Expression, string? Co
 
 internal sealed class Filters(ModelIndex model)
 {
+    internal static string? TypeOf(ModelIndex model, Field field)
+    {
+        var type = model.Column(field)?.DataType;
+        return type?.ToLowerInvariant() switch
+        {
+            "date" or "datetime" or "date/time" or "string" or "int64" or "double" or "decimal" or
+                "boolean" or "number" or "currency" or "binary" => type,
+            _ => field.DataType
+        };
+    }
+
+    private static IEnumerable<string> Canonical(IEnumerable<string> items) => items.Distinct().Order(StringComparer.Ordinal);
+    private static bool CanUseEquality(string term) => term.Length > 0 && !char.IsWhiteSpace(term[^1]);
+
+    private static string ReadString(JsonElement value)
+    {
+        // JsonElement defers decoding escaped UTF-16 until the string is read.
+        try { return value.GetString()!; }
+        catch (InvalidOperationException e) { throw new JsonException("Invalid JSON string.", e); }
+    }
+
     internal static string Literal(JsonElement value, string? type = null)
     {
         switch (value.ValueKind)
@@ -34,8 +55,8 @@ internal sealed class Filters(ModelIndex model)
             case JsonValueKind.False: return "FALSE()";
             case JsonValueKind.Number: return value.GetRawText();
             case JsonValueKind.String:
-                string s = value.GetString()!;
-                if (Names.Equal(type, "datetime") || Names.Equal(type, "date"))
+                string s = ReadString(value);
+                if (Names.Equal(type, "datetime") || Names.Equal(type, "date") || Names.Equal(type, "date/time"))
                 {
                     if (!DateTime.TryParseExact(s, ["yyyy-MM-dd", "yyyy-MM-ddTHH:mm:ss", "yyyy-MM-ddTHH:mm:ss.FFF"],
                         CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
@@ -59,7 +80,7 @@ internal sealed class Filters(ModelIndex model)
         .Select(p => Compile(p)).OrderBy(f => f.Expression, StringComparer.Ordinal)
         .ThenBy(f => f.Predicate.Mode, StringComparer.Ordinal).ToArray();
 
-    internal Filter Compile(Predicate p)
+    internal Filter Compile(Predicate p, int[]? tupleOrder = null)
     {
         if (p is null || p.Mode is not ("keepFilters" or "nonVisual" or "replace"))
             throw new Refusal("Missing predicate or invalid filter mode.");
@@ -67,17 +88,17 @@ internal sealed class Filters(ModelIndex model)
         if (fields.Length == 0 || fields.Any(f => f is null || string.IsNullOrWhiteSpace(f.Table) ||
             string.IsNullOrWhiteSpace(f.Column) || model.Schema is not null && model.Column(f) is null))
             throw new Refusal("Expected valid filter columns.", "DAXR1002_UNKNOWN_REFERENCE");
-        string columns = string.Join(", ", fields.Select(f => f.Dax));
+        var names = fields.Select(f => f.Dax);
+        string columns = string.Join(", ", p.Kind == "anyOf" ? Canonical(names) : names);
         string col = fields[0].Dax;
-        string? TypeOf(Field field) => model.Column(field)?.DataType ?? field.DataType;
-        string? type = TypeOf(fields[0]);
+        string? type = TypeOf(model, fields[0]);
         string Scalar(JsonElement e) => Literal(e, type);
         string Row(JsonElement e)
         {
             if (fields.Length == 1 && e.ValueKind != JsonValueKind.Array) return Scalar(e);
             if (e.ValueKind != JsonValueKind.Array || e.GetArrayLength() != fields.Length)
                 throw new Refusal("Tuple width must match the number of columns.");
-            var values = fields.Select((f, i) => Literal(e[i], TypeOf(f)));
+            var values = fields.Select((f, i) => Literal(e[tupleOrder?[i] ?? i], TypeOf(model, f)));
             return fields.Length == 1 ? values.First() : $"({string.Join(", ", values)})";
         }
 
@@ -125,27 +146,29 @@ internal sealed class Filters(ModelIndex model)
             string Branch(Predicate[] branch)
             {
                 if (branch is not { Length: > 0 }) throw new Refusal("Empty selection.");
-                return "(" + string.Join(" && ", branch.Select(term =>
+                return "(" + string.Join(" && ", Canonical(branch.Select(term =>
                 {
                     if (term?.Column is not { } field || !fields.Any(f => f.Matches(field)) ||
                         term.Mode != "keepFilters" || term.Parameter is not null)
                         throw new Refusal("Invalid selection comparison.");
-                    return $"({Condition(term, field.Dax, TypeOf(field))})";
-                })) + ")";
+                    return $"({Condition(term, field.Dax, TypeOf(model, field))})";
+                }))) + ")";
             }
-            return new(p, $"FILTER(ALL({columns}), {string.Join(" || ", alternatives.Select(Branch))})");
+            return new(p, $"FILTER(ALL({columns}), {string.Join(" || ", Canonical(alternatives.Select(Branch)))})");
         }
         if (fields.Length != 1) throw new Refusal("Expected exactly one filter column.");
+        if (p.Kind == "text" && p.Terms is { Length: > 1 })
+            p = p with { Terms = Canonical(p.Terms).ToArray() };
         if (p is { Kind: "text", Operator: "equals", CaseSensitive: false, Negated: false } &&
             model.Schema is { CaseSensitive: false })
         {
             string? term = p.Terms switch
             {
                 [var single] when !string.IsNullOrEmpty(single) => single,
-                null when p.Value is { ValueKind: JsonValueKind.String } value => value.GetString(),
+                null when p.Value is { ValueKind: JsonValueKind.String } value => ReadString(value),
                 _ => null
             };
-            if (term is not null) return new(p, $"TREATAS({{ {QuoteStringLiteral(term)} }}, {col})");
+            if (term is not null && CanUseEquality(term)) return new(p, $"TREATAS({{ {QuoteStringLiteral(term)} }}, {col})");
         }
         return new(p, $"FILTER(ALL({col}), {Condition(p, col, type)})");
     }
@@ -157,7 +180,7 @@ internal sealed class Filters(ModelIndex model)
         switch (p.Kind)
         {
             case "set" when p.Values is { } set && p.Operator is null or "in" or "notIn":
-                string membership = set.Length == 0 ? "FALSE()" : $"{col} IN {{ {string.Join(", ", set.Select(Scalar))} }}";
+                string membership = set.Length == 0 ? "FALSE()" : $"{col} IN {{ {string.Join(", ", Canonical(set.Select(Scalar)))} }}";
                 return p.Operator == "notIn" ? $"NOT({membership})" : membership;
             case "range" when p.Lower.HasValue || p.Upper.HasValue:
                 List<string> terms = [present];
@@ -167,17 +190,17 @@ internal sealed class Filters(ModelIndex model)
             case "blank" when p.Operator is "isBlank" or "isNotBlank":
                 return (p.Operator == "isBlank" ? "" : "NOT ") + $"ISBLANK({col})";
             case "text" when p.Terms is { Length: > 0 } && p.Match is "any" or "all":
-                var matches = p.Terms.Select(s => Compare(s ?? throw new Refusal("Expected text.")));
+                var matches = Canonical(p.Terms).Select(s => Compare(s ?? throw new Refusal("Expected text.")));
                 string positive = $"{present} && ({string.Join(p.Match == "any" ? " || " : " && ", matches)})";
                 return p.Negated ? $"NOT({positive})" : positive;
             case "text" when p.Value is { ValueKind: JsonValueKind.String } text:
-                return Compare(text.GetString()!);
+                return $"{present} && {Compare(ReadString(text))}";
             case "datePart" when p.Part is "year" or "semester" or "quarter" or "month" or "day" or "weekday" or "hour" or "minute" or "second":
                 string part = p.Part == "semester" ? $"INT((MONTH({col}) - 1) / 6) + 1" : $"{p.Part.ToUpperInvariant()}({col})";
                 if (p.Values is { } parts && parts.All(e => e.ValueKind == JsonValueKind.Number))
-                    return parts.Length == 0 ? "FALSE()" : $"{present} && ({part}) IN {{ {string.Join(", ", parts.Select(e => Literal(e)))} }}";
+                    return parts.Length == 0 ? "FALSE()" : $"{present} && ({part}) IN {{ {string.Join(", ", Canonical(parts.Select(e => Literal(e))))} }}";
                 if (p.Value is not { ValueKind: JsonValueKind.Number } number) throw new Refusal("Expected a date part.");
-                return $"{part} = {Literal(number)}";
+                return $"{present} && {part} = {Literal(number)}";
             default: throw new Refusal($"Unsupported or incomplete {p.Kind} predicate.");
         }
 
@@ -186,11 +209,12 @@ internal sealed class Filters(ModelIndex model)
             string quoted = QuoteStringLiteral(s);
             string escaped = QuoteStringLiteral(s.Replace("~", "~~").Replace("*", "~*").Replace("?", "~?"));
             string Equal(string left) => p.CaseSensitive ? $"EXACT({left}, {quoted})"
-                : model.Schema is { CaseSensitive: false } ? $"{left} = {quoted}"
+                : model.Schema is { CaseSensitive: false } && CanUseEquality(s) ? $"{left} = {quoted}"
                 : $"EXACT(UPPER({left}), UPPER({quoted}))";
             return p.Operator switch
             {
                 "equals" => Equal(col),
+                "startsWith" when !p.CaseSensitive && !CanUseEquality(s) => $"SEARCH({escaped}, {col}, 1, 0) == 1",
                 "startsWith" => Equal($"LEFT({col}, LEN({quoted}))"),
                 "contains" when p.CaseSensitive => $"CONTAINSSTRINGEXACT({col}, {quoted})",
                 "contains" => $"CONTAINSSTRING({col}, {escaped})",

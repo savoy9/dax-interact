@@ -23,10 +23,14 @@ public sealed record ModelSchema(ModelTable[] Tables, ModelColumn[] Columns, Rel
                 if (payload.TryGetProperty("table", out var table)) payload = table;
                 if (payload.ValueKind == JsonValueKind.Object) payload = payload.GetProperty("rows");
             }
+            if (payload.ValueKind != JsonValueKind.Array) throw new JsonException("Expected INFO.VIEW rows.");
             foreach (var row in payload.EnumerateArray())
+            {
+                if (row.ValueKind != JsonValueKind.Object) throw new JsonException("Expected an INFO.VIEW row object.");
                 yield return row.EnumerateObject().Where(p => p.Value.ValueKind != JsonValueKind.Null)
                     .ToDictionary(p => p.Name[(p.Name.LastIndexOf('[') + 1)..].TrimEnd(']'),
                         p => p.Value.ToString(), Names.Comparer);
+            }
         }
 
         static bool Flag(Dictionary<string, string> row, string name, bool fallback = false) =>

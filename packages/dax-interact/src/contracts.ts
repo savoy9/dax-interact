@@ -16,7 +16,7 @@ export interface Field { table: string; column: string; dataType?: string }
 export type Scalar = string | number | boolean | null;
 export type Values = readonly (Scalar | readonly Scalar[])[];
 type Direction = "asc" | "desc";
-type Target = { column: Field } | { columns: readonly Field[] };
+type Target = { column: Field; columns?: never } | { columns: readonly Field[]; column?: never };
 type DatePart = "year" | "semester" | "quarter" | "month" | "day" | "weekday" | "hour" | "minute" | "second";
 export type Predicate = {
   mode?: "keepFilters" | "replace" | "nonVisual";
@@ -27,8 +27,8 @@ export type Predicate = {
   | { kind: "range"; column: Field; lower?: Scalar; upper?: Scalar; includeLower?: boolean; includeUpper?: boolean }
   | { kind: "blank"; column: Field; operator: "isBlank" | "isNotBlank" }
   | ({ kind: "text"; column: Field; operator: "equals" | "contains" | "startsWith"; caseSensitive?: boolean }
-      & ({ value: string } | { terms: readonly string[]; match: "any" | "all"; negated?: boolean }))
-  | ({ kind: "datePart"; column: Field; part: DatePart } & ({ value: number } | { values: readonly number[] }))
+      & ({ value: string; terms?: never } | { terms: readonly string[]; match: "any" | "all"; negated?: boolean; value?: never }))
+  | ({ kind: "datePart"; column: Field; part: DatePart } & ({ value: number; values?: never } | { values: readonly number[]; value?: never }))
   | { kind: "topN"; rankingFields: readonly Field[]; count: number; direction?: Direction; orderBy: string;
       incomingFilters?: readonly Predicate[]; breakTies?: boolean }
   | { kind: "anyOf"; columns: readonly Field[]; alternatives: readonly (readonly Predicate[])[] }
@@ -42,7 +42,7 @@ export type Binding = { onEmpty?: "elide" | "useDefault" | "error" } & (
 export interface QueryConfig { parameters?: Record<string, Binding> }
 export interface InteractiveQuery extends QueryConfig { dax: string; defaultDax?: string }
 export function defineInteractiveQuery<const Q extends InteractiveQuery>(query: Q): Q { return query; }
-export type SortKey = ({ alias: string } | { column: Field }) & { direction?: Direction };
+export type SortKey = ({ alias: string; column?: never } | { column: Field; alias?: never }) & { direction?: Direction };
 export interface Cursor { values: readonly Scalar[]; stateHash: string }
 export interface InteractionRequest {
   filters?: readonly Predicate[]; highlights?: readonly Predicate[];

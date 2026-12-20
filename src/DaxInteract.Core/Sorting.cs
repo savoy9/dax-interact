@@ -194,7 +194,7 @@ internal sealed partial class Writer
         }
     }
 
-    private string? TypeOf(Field? field) => field is null ? null : plan.Model.Column(field)?.DataType;
+    private string? TypeOf(Field? field) => field is null ? null : Filters.TypeOf(plan.Model, field);
 
     private Field? FieldOf(ExpressionSyntax expression)
     {

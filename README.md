@@ -31,18 +31,18 @@ npm test
 npm run bench
 ```
 
-On Windows with Node 22.24.0 and SDK 9.0.321, a local-file cold `preload()` took 123.5 ms, excluding network transfer and first query preparation. The runtime and managed assets totaled 5,327,364 bytes raw, 2,075,203 gzip and 1,702,160 Brotli (compressed per file). A sample of 200 prepared cross-filter calls per fixture after 50 warm-ups each, including JS/JSON interop and output validation, yielded these wall-clock p95s:
+On Windows with Node 22.24.0 and SDK 9.0.321, a local-file cold `preload()` took 139.0 ms, excluding network transfer and first query preparation. The runtime and managed assets totaled 5,337,092 bytes raw, 2,079,386 gzip and 1,705,720 Brotli (compressed per file). After 200 warm-ups on a separate query, each fixture ran a first block of 100 prepared cross-filter calls, then six blocks of 100 with rotating fixture order. Wall-clock p95s include JS/JSON interop and output validation:
 
-| SpaceParts fixture | p95 (ms) |
-| --- | ---: |
-| 02-pbi-style | 3.731 |
-| 03-round-1 | 1.877 |
-| 04-round-2 | 1.887 |
-| invoice-kpis | 1.253 |
-| invoice-lines | 1.952 |
-| nonvisual-grain | 1.753 |
+| SpaceParts fixture | First block p95 (ms) | Steady p95 (ms) |
+| --- | ---: | ---: |
+| 02-pbi-style | 4.927 | 2.093 |
+| 03-round-1 | 2.478 | 1.351 |
+| 04-round-2 | 2.418 | 1.347 |
+| invoice-kpis | 1.165 | 0.728 |
+| invoice-lines | 2.425 | 1.562 |
+| nonvisual-grain | 2.107 | 1.675 |
 
-The 2 ms target was missed on `02-pbi-style`. These are measurements, not guarantees; run the benchmark on your target hardware.
+The steady-state 2 ms target was missed on `02-pbi-style`. These are measurements, not guarantees; run the benchmark on your target hardware.
 
 ## Integration
 

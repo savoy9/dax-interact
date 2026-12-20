@@ -16,7 +16,10 @@
     "bench": "node test/bench.mjs"
   },
   "peerDependencies": {
-    "@microsoft/fabric-interaction-manager": "1.5.0"
+    "@microsoft/fabric-interaction-manager": "^1.5.0"
+  },
+  "peerDependenciesMeta": {
+    "@microsoft/fabric-interaction-manager": { "optional": true }
   },
   "devDependencies": {
     "@microsoft/fabric-interaction-manager": "1.5.0",
