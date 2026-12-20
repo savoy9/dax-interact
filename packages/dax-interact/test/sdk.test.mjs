@@ -67,20 +67,42 @@ test("SpaceParts: Fabric filter, paired highlights, handle reuse, disposal and t
   await assert.rejects(client.prepare(kpi), /disposed/);
 });
 
+const dateModel = {
+  tables: [{ name: "T" }], measures: [], relationships: [],
+  columns: ["D", "K", "X"].map((name, i) => ({ table: "T", name, dataType: ["Date", "String", "Double"][i] })),
+};
+const sinceJanuary = { kind: "range", column: { table: "T", column: "D", dataType: "Date" }, lower: "2024-01-01" };
+
+test("GROUPBY filters the summary variable before CURRENTGROUP consumes its alias", async () => {
+  const dax = `DEFINE
+  VAR G = SUMMARIZECOLUMNS('T'[D], 'T'[K], "V", SUM('T'[X]))
+EVALUATE
+  GROUPBY(G, 'T'[D], "N", SUMX(CURRENTGROUP(), IF([V] > 0, 1, 0)))`;
+  for (const schema of [undefined, dateModel]) {
+    const client = new DaxClient({ schema });
+    try {
+      const analysis = await client.analyzeQuery(dax);
+      assert.equal(analysis.tier, "Canonical");
+      assert.equal(analysis.capabilities.crossFilter, true);
+      const rewritten = await client.rewrite(dax, { filters: [sinceJanuary] });
+      assert.equal(rewritten.status, schema ? "ok" : "degraded");
+      assert.ok(rewritten.dax.includes(`'T'[D] >= dt"2024-01-01T00:00:00"`));
+      assert.ok(rewritten.dax.endsWith(`VAR G = SUMMARIZECOLUMNS('T'[D], 'T'[K], KEEPFILTERS(__ix_f1), "V", SUM('T'[X]))
+EVALUATE
+  GROUPBY(G, 'T'[D], "N", SUMX(CURRENTGROUP(), IF([V] > 0, 1, 0)))`));
+    } finally { client.dispose(); }
+  }
+});
+
 test("FILTER preserves the result alias and intersects ALL keys before SELECTCOLUMNS", async () => {
-  const model = {
-    tables: [{ name: "T" }], measures: [], relationships: [],
-    columns: ["D", "K", "X"].map((name, i) => ({ table: "T", name, dataType: ["Date", "String", "Double"][i] })),
-  };
-  const range = { kind: "range", column: { table: "T", column: "D", dataType: "Date" }, lower: "2024-01-01" };
   const result = `EVALUATE FILTER(CALCULATETABLE(SUMMARIZECOLUMNS('T'[D], "V", SUM('T'[X])), 'T'[K]="x"), NOT ISBLANK([V]))`;
   const projection = `EVALUATE SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= TODAY()), "Day", 'T'[D])`;
-  for (const schema of [undefined, model]) {
+  for (const schema of [undefined, dateModel]) {
     const client = new DaxClient({ schema });
     try {
       for (const dax of [result, projection]) {
         assert.equal((await client.analyzeQuery(dax)).tier, "Canonical");
-        const rewritten = await client.rewrite(dax, { filters: [range] });
+        const rewritten = await client.rewrite(dax, { filters: [sinceJanuary] });
         assert.equal(rewritten.status, schema ? "ok" : "degraded");
         assert.ok(rewritten.dax.includes(`'T'[D] >= dt"2024-01-01T00:00:00"`));
         assert.ok(rewritten.dax.endsWith(dax === result

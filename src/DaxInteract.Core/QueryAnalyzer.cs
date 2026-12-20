@@ -133,7 +133,7 @@ internal sealed class Plan
                         diagnostics.Add(Report("DAXR3010_FILTER_RESET", $"{c.FunctionName} can clear interactions.",
                             "Check the intended filter scope.", c.Span, "warning"));
                         break;
-                    case Call c when c.Function() is "SELECTCOLUMNS" or "ADDCOLUMNS" or "ROW" or "SUMMARIZECOLUMNS" or "SUMMARIZE" or "DATATABLE":
+                    case Call c when c.Function() is "SELECTCOLUMNS" or "ADDCOLUMNS" or "ROW" or "SUMMARIZECOLUMNS" or "SUMMARIZE" or "GROUPBY" or "DATATABLE":
                         foreach (var p in c.Projections()) locals.Add(p.Alias);
                         break;
                     case Call c when c.Function() == "GENERATESERIES": locals.Add("Value"); break;
@@ -478,7 +478,7 @@ internal sealed class Plan
         e is IdentifierNameSyntax id && Model.Schema?.Tables.Any(t => Names.Equal(t.Name, id.ValueText)) == true ||
         e is Call fn && (IsFilterModifier(fn) || fn.Function() is "CALCULATETABLE" or "ADDCOLUMNS" or "SELECTCOLUMNS"
             or "CROSSJOIN" or "EXCEPT" or "INTERSECT" or "FIRSTDATE" or "LASTDATE" or "FIRSTNONBLANK" or "LASTNONBLANK"
-            or "SUMMARIZECOLUMNS" or "SUMMARIZE" or "ROW" or "TOPN" or "FILTER" or "TREATAS"
+            or "SUMMARIZECOLUMNS" or "SUMMARIZE" or "GROUPBY" or "ROW" or "TOPN" or "FILTER" or "TREATAS"
             or "ADDMISSINGITEMS" or "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" or "UNION" or "VALUES" or "DISTINCT"
             or "GENERATESERIES" or "CALENDAR" or "CALENDARAUTO" or "DATATABLE");
     }
@@ -749,6 +749,17 @@ internal sealed class Plan
                 args is [Call calculation, var predicate] && IsFilteredAggregate(calculation, predicate):
                 Visit(calculation, output, hint, trackTop);
                 return;
+            case "GROUPBY":
+                // CURRENTGROUP consumes the materialized rows. Only the input summary can filter
+                // keys lost in this aggregation, and its projections are not the query output.
+                if (output && Unwrap(args[0]) is IdentifierNameSyntax && ResolveInput(args[0]) is Call summary &&
+                    summary.Function() == "SUMMARIZECOLUMNS" && IsGroupedSummary(summary, args))
+                {
+                    Visit(args[0], false, hint, trackTop);
+                    if (Sites.Any(s => s.Node.Span == summary.Span)) return;
+                }
+                Ambiguous(c);
+                return;
             case "CALCULATETABLE":
                 foreach (var filter in args.Skip(1)) VisitTableDependencies(filter);
                 Sites.Add(new(c, kind, Evaluates(args[0]), Tables(args[0]), hint == "target"));
@@ -828,6 +839,37 @@ internal sealed class Plan
         var field = new Field(key.QualifierName, key.ObjectName);
         return field.Matches(new(column.QualifierName, column.ObjectName)) && IsColumnBound(bound, field.Table, field.Column)
             ? new(all, "ALL", false, [field.Table], forced, field) : null;
+    }
+
+    private bool IsGroupedSummary(Call summary, ExpressionSyntax[] args)
+    {
+        var keys = summary.Args().TakeWhile(a => !a.IsLabel()).OfType<QualifiedNameSyntax>().ToArray();
+        bool HasKey(QualifiedNameSyntax key) => keys.Any(k =>
+            Names.Equal(k.QualifierName, key.QualifierName) && Names.Equal(k.ObjectName, key.ObjectName));
+        var aliases = new HashSet<string>(Names.Comparer);
+        foreach (var projection in summary.Projections())
+            if (!aliases.Add(projection.Alias) || keys.Any(k => Names.Equal(k.ObjectName, projection.Alias))) return false;
+
+        int i = 1;
+        for (; i < args.Length && !args[i].IsLabel(); i++)
+            if (args[i] is not QualifiedNameSyntax key || !HasKey(key)) return false;
+
+        for (; i < args.Length; i += 2)
+        {
+            if (!args[i].IsLabel() || i + 1 >= args.Length || Unwrap(args[i + 1]) is not Call iterator ||
+                !Aggregate(iterator.Function()) || iterator.ArgumentList.Arguments.Count != 2 ||
+                iterator.Args() is not [Call group, var row] ||
+                group.Function() != "CURRENTGROUP" || group.ArgumentList.Arguments.Count != 0 ||
+                Evaluates(row) || ReadsFilterContext(row)) return false;
+            foreach (var node in row.DescendantNodes().Prepend(row))
+            {
+                if (node is IdentifierNameSyntax or QuotedNameSyntax && node.Parent is not (Call or QualifiedNameSyntax)) return false;
+                if (node is QualifiedNameSyntax field && !HasKey(field)) return false;
+                if (node is BracketedNameSyntax name && name.Parent is not QualifiedNameSyntax &&
+                    !aliases.Contains(name.ValueText)) return false;
+            }
+        }
+        return true;
     }
 
     private bool IsFilteredAggregate(Call calculation, ExpressionSyntax predicate)
@@ -1111,7 +1153,7 @@ internal sealed class Plan
                     input = args[0];
                     break;
                 case "NATURALLEFTOUTERJOIN" or "NATURALINNERJOIN" when args.Length == 2:
-                case "SUMMARIZECOLUMNS" or "SUMMARIZE" or "ROW": yield return call; yield break;
+                case "SUMMARIZECOLUMNS" or "SUMMARIZE" or "GROUPBY" or "ROW": yield return call; yield break;
                 default: yield break;
             }
         }
