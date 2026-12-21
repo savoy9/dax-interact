@@ -1,0 +1,168 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DaxClient } from "dax-interact";
+import { path, read, schema } from "./fixtures.mjs";
+
+function cli(status, ...args) {
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), ...args],
+    { encoding: "utf8" });
+  assert.equal(child.status, status, child.stderr || child.stdout);
+  return child;
+}
+
+test("check keeps relative directory prefixes and follows platform extension matching", t => {
+  const root = mkdtempSync("dax-cli-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "nested"));
+  const files = ["first.dax", join("nested", "second.dax"), join("nested", "third.DAX")];
+  for (const name of files) writeFileSync(join(root, name), 'EVALUATE ROW("A", 1)');
+  const expected = process.platform === "win32" ? files : files.slice(0, 2);
+  for (const prefix of [`./${root}/`, `.${sep}${root}`]) {
+    const results = JSON.parse(cli(0, "check", prefix, "--json").stdout);
+    const base = prefix.endsWith("/") ? prefix : prefix + sep;
+    assert.deepEqual(results.map(r => r.path), expected.map(name => base + name));
+  }
+});
+
+test("check follows each directory alias without following ancestor cycles", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-alias-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "queries");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "query.dax"), 'EVALUATE ROW("A", 1)');
+  symlinkSync(dir, join(root, "other"), "junction");
+  symlinkSync(root, join(dir, "back"), "junction");
+  const results = JSON.parse(cli(0, "check", root, "--json").stdout);
+  assert.deepEqual(results.map(r => r.path), ["other", "queries"].map(name => join(root, name, "query.dax")));
+});
+
+test("check includes linked query files under their visible names", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-link-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const target = join(root, "input.txt"), alias = join(root, "visible.dax");
+  writeFileSync(target, "EVALUATE @Missing");
+  try { symlinkSync(target, alias, "file"); }
+  catch (error) {
+    if (process.platform === "win32" && error.code === "EPERM") return t.skip("File links require Windows developer mode.");
+    throw error;
+  }
+  if (process.platform !== "win32") symlinkSync("loop.dax", join(root, "loop.dax"));
+  assert.deepEqual(JSON.parse(cli(1, "check", root, "--json").stdout).map(row => row.path), [alias]);
+});
+
+test("check skips unavailable symlink targets but still checks accessible queries",
+  { skip: process.platform === "win32" }, t => {
+    const root = mkdtempSync(join(tmpdir(), "dax-unavailable-"));
+    const queries = join(root, "queries"), denied = join(root, "denied");
+    mkdirSync(queries);
+    mkdirSync(denied);
+    t.after(() => {
+      chmodSync(denied, 0o700);
+      rmSync(root, { recursive: true, force: true });
+    });
+    const file = join(queries, "query.dax");
+    writeFileSync(file, 'EVALUATE ROW("A", 1)');
+    symlinkSync(join(file, "child.dax"), join(queries, "unavailable.dax"));
+    if (process.getuid() !== 0) {
+      writeFileSync(join(denied, "private.dax"), "EVALUATE @Missing");
+      symlinkSync(join(denied, "private.dax"), join(queries, "private.dax"));
+      chmodSync(denied, 0);
+      cli(2, "check", denied);
+    }
+    const args = ["check", queries, "--json"];
+    const expected = JSON.parse(cli(0, "check", file, "--json").stdout);
+    if (process.env.DAX_INTERACT_CLI) {
+      const native = spawnSync(process.env.DAX_INTERACT_CLI, args, { encoding: "utf8" });
+      assert.equal(native.status, 0, native.stderr);
+      assert.deepEqual(JSON.parse(native.stdout), expected);
+    }
+    assert.deepEqual(JSON.parse(cli(0, ...args).stdout), expected);
+  });
+
+test("check recurses in order, enforces strict warnings and distinguishes input failures", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-cli-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  cli(2, "check", root);
+  const file = join(root, "test.dax");
+  writeFileSync(file, 'EVALUATE ROW("A", 1)');
+  assert.match(cli(1, "check", file, "--strict").stderr, /DAXR3001/);
+  const results = JSON.parse(cli(0, "check", path("."), "--schema", path("schema.json"), "--json").stdout);
+  assert.equal(results.length, 6);
+  assert.deepEqual(results.map(r => r.path), results.map(r => r.path).sort());
+  assert.ok(results.every(r => r.analysis.tier === "Canonical"));
+  cli(2, "check", root, "--config", path("empty-config.json"));
+  cli(2, "check", file, "--json", "--json");
+  cli(2, "rewrite", file, "--request", path("schema.json"));
+  cli(2, "rewrite", file, "--request", file);
+  cli(2, "bench", file, "--request", path("request.json"), "--iterations", "0");
+  writeFileSync(file, "EVALUATE @Missing");
+  cli(1, "check", file);
+  const refused = JSON.parse(cli(1, "rewrite", file, "--request", path("request.json"), "--json").stdout);
+  assert.equal(refused.status, "refused");
+  assert.equal("dax" in refused, false);
+  const diagnostic = refused.diagnostics.find(d => d.code === "DAXR2020_UNBOUND_REQUIRED_PARAMETER");
+  assert.equal(diagnostic.severity, "error");
+  assert.deepEqual(diagnostic.span, { line: 1, col: 10, length: 8 });
+  assert.ok(diagnostic.fixHint.length);
+  assert.match(cli(1, "bench", file, "--request", path("request.json")).stderr, /DAXR/);
+});
+
+test("separate and inline bindings preserve numeric tokens across the CLI boundary", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-config-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "query.dax"), config = join(root, "config.json"), request = join(root, "request.json");
+  writeFileSync(file, 'EVALUATE ROW("Value", @N)');
+  const bindings = '{"parameters":{"N":{"kind":"scalar"}}}';
+  writeFileSync(config, bindings);
+  writeFileSync(request, '{"parameters":{"N":9007199254740993}}');
+  const args = [file, "--request", request, "--config", config];
+  assert.match(cli(0, "rewrite", ...args).stdout, /9007199254740993/);
+  writeFileSync(request, `{"config":${bindings},"parameters":{"N":1}}`);
+  cli(2, "rewrite", ...args);
+  cli(0, "bench", file, "--request", request, "--iterations", "1");
+});
+
+test("rewrite and bench reject invalid overwritten request and config members", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-duplicates-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "query.dax"), request = join(root, "request.json"), config = join(root, "config.json");
+  writeFileSync(file, 'EVALUATE ROW("N", 1)');
+  for (const [raw, settings] of [
+    [String.raw`{"parameters":{"N":"\ud800","N":"ok"}}`],
+    ['{"filters":false,"filters":[]}'],
+    ['{"config":{"parameters":1},"config":{}}'],
+    ["{}", String.raw`{"parameters":{"N":{"kind":"scalar","default":"\ud800","default":"ok"}}}`],
+  ]) {
+    writeFileSync(request, raw);
+    if (settings) writeFileSync(config, settings);
+    for (const command of ["rewrite", "bench"]) {
+      const args = [command, file, "--request", request, ...(settings ? ["--config", config] : [])];
+      const result = cli(2, ...args);
+      assert.equal(result.stdout, "");
+      if (process.env.DAX_INTERACT_CLI) {
+        const native = spawnSync(process.env.DAX_INTERACT_CLI, args, { encoding: "utf8" });
+        assert.equal(native.status, result.status, native.stderr);
+        assert.equal(native.stdout, result.stdout);
+      }
+    }
+  }
+});
+
+test("rewrite JSON agrees with the SDK and bench measures prepared queries", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const args = [path("invoice-lines.dax"), "--request", path("sort.json"), "--schema", path("schema.json"),
+    "--config", path("empty-config.json")];
+  const { metrics, ...result } = JSON.parse(cli(0, "rewrite", ...args, "--json").stdout);
+  const { metrics: sdkMetrics, ...expected } = await client.rewrite(read("invoice-lines.dax"), JSON.parse(read("sort.json")));
+  assert.deepEqual(result, expected);
+  assert.deepEqual(Object.keys(metrics).sort(), ["prepareMs", "rewriteMs", "totalMs"]);
+  const stats = JSON.parse(cli(0, "bench", ...args, "--iterations", "3").stdout);
+  assert.equal(stats.iterations, 3);
+  assert.ok(stats.prepareMs >= 0 && stats.p95Ms >= stats.p50Ms && stats.meanMs > 0);
+});

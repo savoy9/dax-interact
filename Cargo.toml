@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/dax-interact-core", "crates/dax-interact-cli"]
+members = ["crates/dax-interact-core", "crates/dax-interact-cli", "crates/dax-interact-wasm"]
 
 [workspace.package]
 version = "0.1.0"

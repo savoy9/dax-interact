@@ -26,14 +26,6 @@ jobs:
             8.0.x
             9.0.x
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Install .NET wasm-tools workload
-        run: dotnet workload install wasm-tools
-
       - name: Run .NET tests
         run: dotnet test tests/DaxInteract.Tests -c Release
 
@@ -43,13 +35,36 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang zlib1g-dev
           dotnet publish src/DaxInteract.Cli -c Release -r linux-x64 -p:PublishAot=true -o ./artifacts/cli-aot
 
+  sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install matching wasm-bindgen CLI
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Build native reference for SDK subprocess tests
+        run: cargo build --release --locked -p dax-interact-cli
       - name: Build, typecheck, and test JS package
         working-directory: packages/dax-interact
+        env:
+          DAX_INTERACT_CLI: ${{ github.workspace }}/target/release/dax-interact
         run: |
           npm install
           npm run build
           npm run typecheck
           npm test
+      - name: Verify Vite 6 and 7 consumers
+        working-directory: packages/dax-interact
+        run: |
+          for version in 6 7; do
+            npm install --no-save "vite@$version"
+            npm run test:vite
+          done
 
   rust:
     runs-on: ubuntu-latest

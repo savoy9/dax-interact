@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { fromFabric } from "dax-interact";
 
-const root = new URL("../../../tests/DaxInteract.Tests/Fixtures/", import.meta.url);
+const root = new URL("../../../crates/dax-interact-core/tests/fixtures/", import.meta.url);
 export const path = name => fileURLToPath(new URL(name, root));
 export const read = name => readFileSync(path(name), "utf8");
 export const schema = JSON.parse(read("schema.json"));

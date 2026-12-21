@@ -1,12 +1,13 @@
 import { DaxClient } from "dax-interact";
 
-export async function rewrite(options) {
-  const client = new DaxClient(options);
+export async function rewrite() {
+  const client = new DaxClient();
   try {
-    return await client.rewrite({
+    const prepared = await client.prepare({
       dax: 'EVALUATE ROW("Count", @Count)',
       parameters: { Count: { kind: "scalar" } },
-    }, { parameters: { Count: 7 } });
+    });
+    return await prepared.rewrite({ parameters: { Count: 7 } });
   } finally {
     client.dispose();
   }

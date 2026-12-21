@@ -28,10 +28,11 @@ const cached = { appliedStrategy: { highlightMode: "highlightOnly" }, table: sub
   cachedBaseline: { id: "page-1", table: baseline }, expectedBaselineId: "page-1" };
 const normalize = input => normalizeHighlightResult({ ...options, ...input });
 
-test("TypeScript consumers retain baseline metadata on both visual tables", () => {
+test("TypeScript consumers retain prepared-query and visual table contracts", () => {
   execFileSync(process.execPath, [fileURLToPath(import.meta.resolve("typescript/bin/tsc")),
     "--noEmit", "--strict", "--skipLibCheck", "--module", "NodeNext",
-    fileURLToPath(new URL("./highlights.types.ts", import.meta.url))], { stdio: "inherit" });
+    fileURLToPath(new URL("./highlights.types.ts", import.meta.url)),
+    fileURLToPath(new URL("./prepared.types.ts", import.meta.url))], { stdio: "inherit" });
 });
 
 test("singleQuery keeps declared __hl_ keys and measures but removes their paired projections", () => {
