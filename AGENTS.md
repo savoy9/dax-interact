@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`dax-interact` is a standalone, model-aware DAX AST query rewriter, composer, and dev-time linter built on `Semanticus.Dax`. It ships a NativeAOT-compatible C# core (`DaxInteract.Core`), CLI (`DaxInteract.Cli`), Browser WASM bridge (`DaxInteract.Wasm`), and TypeScript ESM package (`packages/dax-interact`). It does not execute DAX queries and is not an authorization boundary.
+`dax-interact` is a model-aware DAX query rewriter, composer, and dev-time linter. The Rust workspace contains `dax-interact-core` (built on `dax-core`), `dax-interact-cli` (native), and `dax-interact-wasm` (wasm-bindgen). The TypeScript SDK and Node CLI in `packages/dax-interact` use that WASM bridge. It does not execute DAX queries and is not an authorization boundary.
 
 ## Agent skills
 
@@ -18,10 +18,10 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `doc
 
 ## Package feed guardrail
 
-Local corporate developer machines often block public npm and configure private NuGet feeds in user-level configuration. Repository-committed `NuGet.Config` and `.npmrc` files must **never** contain corporate or internal feed URLs. Keep repository package configuration limited to `./nupkgs` (for vendored local packages such as `Semanticus.Dax`) and standard public/default package resolution, letting each developer's user-level NuGet/npm config supply any private mirror.
+Keep Cargo and npm sources public in the repository, including lockfiles. Configure private mirrors only in user-level settings.
 
 ## Build & test quick reference
 
-- .NET solution: `dotnet build -c Release` and `dotnet test -c Release`
-- TypeScript / WASM package (`packages/dax-interact`): `npm install`, `npm run build` (generates WASM types), `npm run typecheck`, `npm test`
-- Do not modify `NuGet.Config`, `.github/**`, public CLI flags/exit codes, or C#↔TS JSON IR contracts without human review (see holdout rules in `docs/agents/triage-labels.md`).
+- Rust stable: `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo build --release --locked -p dax-interact-cli`.
+- SDK (Node 22.3+, Chrome): follow `README.md` for the WASM target, matching wasm-bindgen CLI and `DAX_INTERACT_CLI` path. In `packages/dax-interact`, run `npm install`, `npm run build` (generates WASM types), `npm run typecheck`, `npm test`.
+- Check `docs/agents/triage-labels.md` for mandatory human review before changing CI, feeds, contracts, tests, CLI behavior or dependencies.

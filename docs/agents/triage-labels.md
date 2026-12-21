@@ -36,8 +36,8 @@ When transitioning out of `needs-triage`, remove `needs-triage` and apply the de
 Pull requests touching any of the following surfaces are **human-only holdouts** — they require human review and must **never** receive `automerge:approved`. Issues whose implementation requires modifying these surfaces should be triaged to `ready-for-human` rather than `ready-for-agent`:
 
 - **CI, workflows, and repo automation**: `.github/**`
-- **Package sources and feed config**: `NuGet.Config`, `.npmrc`, or other package source configuration
-- **Breaking C# ↔ TS wire contracts**: breaking changes to the canonical JSON Interaction IR, `DaxJsonContext` DTOs, `[JSExport]` boundary, or TypeScript SDK contract
+- **Package sources and feed config**: Cargo registries, git dependency sources, `.cargo/config.toml`, `.npmrc`, or other package source configuration
+- **Breaking Rust ↔ TypeScript contracts**: breaking changes to the canonical JSON Interaction IR, diagnostic codes/severities/spans/fix hints, wasm-bindgen exports, or the SDK API and `src/contracts.ts` in `packages/dax-interact`
 - **Test deletions**: removing existing test files or test cases without an explicit human-approved replacement
-- **Public CLI interface**: adding, removing, or changing public CLI flags, subcommands, or exit codes in `DaxInteract.Cli`
-- **Major dependency bumps**: major-version upgrades to NuGet (including `Semanticus.Dax`) or npm dependencies
+- **Public CLI interface**: adding, removing, or changing public flags, subcommands, JSON output or exit codes in the native Rust CLI or Node `bin`
+- **Major dependency bumps**: major-version upgrades to Cargo (including `dax-core` and wasm-bindgen) or npm dependencies

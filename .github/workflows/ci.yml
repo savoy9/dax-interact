@@ -13,28 +13,6 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: |
-            8.0.x
-            9.0.x
-
-      - name: Run .NET tests
-        run: dotnet test tests/DaxInteract.Tests -c Release
-
-      - name: Verify CLI NativeAOT and trim compatibility
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang zlib1g-dev
-          dotnet publish src/DaxInteract.Cli -c Release -r linux-x64 -p:PublishAot=true -o ./artifacts/cli-aot
-
   sdk:
     runs-on: ubuntu-latest
     steps:
