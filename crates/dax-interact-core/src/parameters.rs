@@ -136,7 +136,7 @@ impl Writer<'_, '_> {
                         None,
                         None,
                     )?);
-                } else if v.is_object() {
+                } else if v.is_object() && contracts::raw_number(v).is_none() {
                     if contracts::validate_contract(v, "predicate").is_err() {
                         return Err(
                             Refusal::new(format!("Invalid predicate for @{name}.")).at(first)

@@ -202,16 +202,58 @@ pub fn span_slice<'a>(source: &'a str, span: &Value) -> &'a str {
     let line = span["line"].as_u64().expect("line") as usize;
     let col = span["col"].as_u64().expect("col") as usize;
     let len = span["length"].as_u64().expect("length") as usize;
-    let text = source.split('\n').nth(line - 1).expect("line exists");
-    let start: usize = text
-        .char_indices()
-        .nth(col - 1)
-        .map_or(text.len(), |(i, _)| i);
-    let end: usize = text
-        .char_indices()
-        .nth(col - 1 + len)
-        .map_or(text.len(), |(i, _)| i);
-    &text[start..end]
+    assert!(line >= 1 && col >= 1, "1-based line/col expected: {span}");
+
+    // Find byte start of 1-based `line`, matching dax_core::LineIndex (\r\n, \n, or bare \r).
+    let mut line_start = 0usize;
+    let mut cur_line = 1usize;
+    let bytes = source.as_bytes();
+    while cur_line < line {
+        let mut i = line_start;
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            i += 1;
+        }
+        assert!(i < bytes.len(), "line {line} out of bounds in source");
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            line_start = i + 2;
+        } else {
+            line_start = i + 1;
+        }
+        cur_line += 1;
+    }
+
+    // Advance (col - 1) UTF-16 code units from line_start.
+    let mut start = line_start;
+    let mut utf16 = 0usize;
+    for (idx, ch) in source[line_start..].char_indices() {
+        if utf16 == col - 1 {
+            start = line_start + idx;
+            break;
+        }
+        assert!(
+            ch != '\n' && ch != '\r',
+            "col {col} exceeded line {line} boundary"
+        );
+        utf16 += ch.len_utf16();
+        assert!(utf16 < col, "col {col} landed inside a surrogate pair");
+        start = line_start + idx + ch.len_utf8();
+    }
+    assert_eq!(utf16, col - 1, "col {col} out of bounds on line {line}");
+
+    // Advance `len` UTF-16 code units across the full source (including multiline spans).
+    let mut end = start;
+    let mut taken = 0usize;
+    for (idx, ch) in source[start..].char_indices() {
+        if taken == len {
+            end = start + idx;
+            break;
+        }
+        taken += ch.len_utf16();
+        assert!(taken <= len, "length {len} landed inside a surrogate pair");
+        end = start + idx + ch.len_utf8();
+    }
+    assert_eq!(taken, len, "length {len} exceeded source length");
+    &source[start..end]
 }
 
 pub fn parse_query_ok(dax: &str) -> ParseArena {

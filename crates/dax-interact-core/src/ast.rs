@@ -65,7 +65,11 @@ impl Ast {
                 let id = node(i);
                 let kind = tree.nodes[i].kind;
                 if let Some(decl) = tree.declaration(id) {
-                    if let Some(tok) = decl.name.token() {
+                    if let Some(tok) = decl.name.token().or_else(|| {
+                        decl.name
+                            .node()
+                            .and_then(|n| tree.descendant_tokens(n, false).next())
+                    }) {
                         names.insert(i, tree.tokens[tok.index()].value_text(&dax).into_owned());
                     }
                 } else if matches!(

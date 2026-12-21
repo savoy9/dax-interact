@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use dax_interact_core::rewrite;
 use serde_json::{Value, json};
 
 fn items_schema() -> Value {
@@ -374,4 +375,92 @@ fn ambiguous_metadata_cannot_confirm_a_column() {
         assert!(review["suggestions"].as_array().unwrap().is_empty());
         assert!(has_diag(&review, "DAXR2024_BINDING_UNRESOLVED"));
     }
+}
+
+#[test]
+fn define_table_shadows_model_table_quoted_and_unquoted() {
+    let mut schema = items_schema();
+    schema["tables"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "name": "O'Brien" }));
+    schema["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "table": "O'Brien", "name": "Cost", "dataType": "double" }));
+
+    for dax in [
+        "DEFINE TABLE Item = DATATABLE(\"Cost\", DOUBLE, {{1}}) EVALUATE FILTER(Item, 'Item'[Cost] > @Limit)",
+        "DEFINE TABLE 'Item' = DATATABLE(\"Cost\", DOUBLE, {{1}}) EVALUATE FILTER('Item', 'Item'[Cost] > @Limit)",
+        "DEFINE TABLE 'O''Brien' = DATATABLE(\"Cost\", DOUBLE, {{1}}) EVALUATE FILTER('O''Brien', 'O''Brien'[Cost] > @Limit)",
+    ] {
+        let review = run_suggest(dax, None, Some(&schema));
+        assert!(
+            review["suggestions"].as_array().unwrap().is_empty(),
+            "expected DEFINE TABLE shadowing to suppress schema confirmation for:\n{dax}\ngot: {review}"
+        );
+        assert!(
+            has_diag(&review, "DAXR2024_BINDING_UNRESOLVED"),
+            "expected DAXR2024_BINDING_UNRESOLVED for:\n{dax}\ngot: {review}"
+        );
+    }
+}
+
+#[test]
+fn source_spans_use_utf16_columns_and_lengths_across_emoji_crlf_and_multiline() {
+    let items = items_schema();
+
+    // 1. Supplementary-plane emoji (2 UTF-16 code units) shifts subsequent column offsets.
+    let emoji_dax = "EVALUATE ROW(\"😀\", @N)";
+    let emoji_review = run_suggest(emoji_dax, None, Some(&items));
+    let emoji_diag = diagnostics(&emoji_review)
+        .iter()
+        .find(|d| d["code"] == "DAXR2024_BINDING_UNRESOLVED")
+        .expect("unresolved binding diagnostic");
+    let emoji_span = &emoji_diag["span"];
+    assert_eq!(json!({ "line": 1, "col": 20, "length": 2 }), *emoji_span);
+    assert_eq!("@N", span_slice(emoji_dax, emoji_span));
+
+    // 2. CRLF line endings combined with supplementary-plane emoji on line 2.
+    let crlf_dax = "EVALUATE\r\nROW(\"😀\", @N)";
+    let crlf_review = run_suggest(crlf_dax, None, Some(&items));
+    let crlf_diag = diagnostics(&crlf_review)
+        .iter()
+        .find(|d| d["code"] == "DAXR2024_BINDING_UNRESOLVED")
+        .expect("unresolved binding diagnostic");
+    let crlf_span = &crlf_diag["span"];
+    assert_eq!(json!({ "line": 2, "col": 11, "length": 2 }), *crlf_span);
+    assert_eq!("@N", span_slice(crlf_dax, crlf_span));
+
+    // 3. Multiline expression span with CRLF and supplementary-plane emoji via explain trace.
+    let multiline_dax =
+        "EVALUATE\r\nSUMMARIZECOLUMNS(\r\n    'Item'[Color],\r\n    \"😀\", COUNTROWS('Item')\r\n)";
+    let explained = parse_json(&rewrite(
+        multiline_dax,
+        &json!({
+            "explain": true,
+            "filters": [{ "kind": "set", "column": { "table": "Item", "column": "Color" }, "values": ["Red"] }]
+        })
+        .to_string(),
+        Some(&items.to_string()),
+    ));
+    assert_eq!("ok", explained["status"], "{explained}");
+    let inject_step = explained["explanation"]["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["role"] == "aggregation")
+        .expect("aggregation decision");
+    let expected_expr =
+        "SUMMARIZECOLUMNS(\r\n    'Item'[Color],\r\n    \"😀\", COUNTROWS('Item')\r\n)";
+    let expected_span = json!({
+        "line": 2,
+        "col": 1,
+        "length": expected_expr.encode_utf16().count()
+    });
+    assert_eq!(expected_span, inject_step["span"]);
+    assert_eq!(
+        expected_expr,
+        span_slice(multiline_dax, &inject_step["span"])
+    );
 }

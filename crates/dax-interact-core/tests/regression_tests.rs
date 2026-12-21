@@ -2,7 +2,10 @@ mod common;
 
 use common::*;
 use dax_core::NodeKind;
-use dax_interact_core::{build_schema_from_info_views, prepare_query, rewrite};
+use dax_interact_core::{
+    DEFAULT_MAX_PREPARED_QUERIES, PreparedQueryRegistry, build_schema_from_info_views,
+    prepare_query, rewrite, suggest_bindings,
+};
 use serde_json::{Value, json};
 use std::thread;
 
@@ -843,13 +846,41 @@ fn bounded_registry_and_concurrent_rewrites() {
     let null_dax = parse_json(&prepare_query(None, None, None));
     assert_eq!("refused", null_dax["status"]);
 
-    let old = run_prepare(KPI, None, None)["handle"].as_i64().unwrap() as i32;
-    for _ in 0..256 {
-        let _ = run_prepare(KPI, None, None);
+    // Verify 256-entry eviction cap on an isolated registry so parallel tests are never disrupted.
+    let isolated = PreparedQueryRegistry::default();
+    let old = parse_json(&isolated.prepare_query(Some(KPI), None, None))["handle"]
+        .as_i64()
+        .unwrap() as i32;
+    for _ in 0..DEFAULT_MAX_PREPARED_QUERIES {
+        let _ = isolated.prepare_query(Some(KPI), None, None);
     }
+    let evicted = parse_json(&isolated.rewrite_prepared(old, &account_request().to_string()));
+    assert_eq!("refused", evicted["status"]);
+    assert!(has_diag(&evicted, "DAXR1003_HANDLE"));
+
+    // Verify configurable max_entries on a custom registry instance.
+    let small = PreparedQueryRegistry::new(2);
+    let schema_json = schema_value().to_string();
+    let h1 = parse_json(&small.prepare_query(Some(KPI), None, Some(&schema_json)))["handle"]
+        .as_i64()
+        .unwrap() as i32;
+    let h2 = parse_json(&small.prepare_query(Some(KPI), None, Some(&schema_json)))["handle"]
+        .as_i64()
+        .unwrap() as i32;
+    let h3 = parse_json(&small.prepare_query(Some(KPI), None, Some(&schema_json)))["handle"]
+        .as_i64()
+        .unwrap() as i32;
     assert_eq!(
         "refused",
-        run_rewrite_prepared(old, &account_request())["status"]
+        parse_json(&small.rewrite_prepared(h1, "{}"))["status"]
+    );
+    assert_eq!(
+        "ok",
+        parse_json(&small.rewrite_prepared(h2, "{}"))["status"]
+    );
+    assert_eq!(
+        "ok",
+        parse_json(&small.rewrite_prepared(h3, "{}"))["status"]
     );
 
     let current = run_prepare(KPI, None, Some(&schema_value()))["handle"]
@@ -863,6 +894,10 @@ fn bounded_registry_and_concurrent_rewrites() {
     );
     assert!(run_release(current));
 
+    // Share a single prepared handle across concurrent worker threads and release cross-thread.
+    let shared = run_prepare(KPI, None, Some(&schema_value()))["handle"]
+        .as_i64()
+        .unwrap() as i32;
     let expected = success(KPI, &account_request(), None)["dax"]
         .as_str()
         .unwrap()
@@ -871,25 +906,27 @@ fn bounded_registry_and_concurrent_rewrites() {
         .map(|i| {
             let expected = expected.clone();
             thread::spawn(move || {
-                let s = schema_value();
-                let h = run_prepare(KPI, None, Some(&s))["handle"].as_i64().unwrap() as i32;
                 let req = if i % 2 == 0 {
                     account_request()
                 } else {
                     json!({})
                 };
-                let got = run_rewrite_prepared(h, &req)["dax"]
+                let got = run_rewrite_prepared(shared, &req)["dax"]
                     .as_str()
                     .unwrap()
                     .to_owned();
                 assert_eq!(if i % 2 == 0 { expected } else { KPI.to_owned() }, got);
-                assert!(run_release(h));
             })
         })
         .collect();
     for t in handles {
         t.join().unwrap();
     }
+    let released = thread::spawn(move || run_release(shared)).join().unwrap();
+    assert!(released);
+    let after_release = run_rewrite_prepared(shared, &account_request());
+    assert_eq!("refused", after_release["status"]);
+    assert!(has_diag(&after_release, "DAXR1003_HANDLE"));
 }
 
 #[test]
@@ -1203,4 +1240,182 @@ fn reverse_one_to_one_path_can_supply_backing_key() {
             "missing active relationship to {target}"
         );
     }
+}
+
+#[test]
+fn non_ascii_identifiers_match_ordinal_ignore_case() {
+    let schema = json!({
+        "tables": [{ "name": "Maße" }, { "name": "Masse" }],
+        "columns": [
+            { "table": "Maße", "name": "Größe", "dataType": "int64" },
+            { "table": "Masse", "name": "Grosse", "dataType": "int64" },
+            { "table": "Maße", "name": "ÄÖÜ", "dataType": "string" }
+        ],
+        "measures": [],
+        "relationships": []
+    });
+
+    // `Maße` and `Masse` remain distinct (no `ß` -> `SS` expansion), while `MAßE` matches `Maße`
+    // and `äöü` matches `ÄÖÜ` as in .NET `StringComparer.OrdinalIgnoreCase`.
+    let dax = "EVALUATE SUMMARIZECOLUMNS('Maße'[Größe])";
+    let cross_table_filter = parse_json(&rewrite(
+        dax,
+        &json!({
+            "filters": [{
+                "kind": "set",
+                "column": { "table": "Masse", "column": "Grosse" },
+                "values": [10]
+            }]
+        })
+        .to_string(),
+        Some(&schema.to_string()),
+    ));
+    // Because `Masse` is distinct from `Maße` with no relationship, filtering `Masse` has no
+    // reachable target on `'Maße'` and is refused with DAXR2004 (whereas `ß` -> `SS` would conflate them).
+    assert_eq!(
+        "refused", cross_table_filter["status"],
+        "{cross_table_filter}"
+    );
+    assert!(has_diag(
+        &cross_table_filter,
+        "DAXR2004_AMBIGUOUS_FILTER_TARGET"
+    ));
+
+    let same_table_folded = parse_json(&rewrite(
+        dax,
+        &json!({
+            "filters": [{
+                "kind": "set",
+                "column": { "table": "MAßE", "column": "äöü" },
+                "values": ["A"]
+            }]
+        })
+        .to_string(),
+        Some(&schema.to_string()),
+    ));
+    assert_eq!("ok", same_table_folded["status"], "{same_table_folded}");
+    assert_eq!(1, same_table_folded["appliedStrategy"]["injectedSites"]);
+
+    // Schema lookup in `suggest_bindings` keeps `Maße` distinct from `Masse` and folds 1:1 Unicode pairs.
+    let suggest_distinct = parse_json(&suggest_bindings(
+        "EVALUATE FILTER('Masse', 'Masse'[Größe] > @Limit)",
+        None,
+        Some(&schema.to_string()),
+    ));
+    assert!(
+        suggest_distinct["suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(has_diag(&suggest_distinct, "DAXR2024_BINDING_UNRESOLVED"));
+
+    let suggest_folded = parse_json(&suggest_bindings(
+        "EVALUATE TREATAS(@Vals, 'MAßE'[äöü])",
+        None,
+        Some(&schema.to_string()),
+    ));
+    assert_eq!(1, suggest_folded["suggestions"].as_array().unwrap().len());
+    assert_eq!(
+        "schemaConfirmed",
+        suggest_folded["suggestions"][0]["evidence"]
+    );
+}
+
+#[test]
+fn raw_json_numeric_tokens_preserve_exponent_form() {
+    let query = "EVALUATE SUMMARIZECOLUMNS('Account'[Account Type], \"Sales\", [Net sales EUR])";
+    let request = r#"{
+        "filters": [{
+            "kind": "range",
+            "column": { "table": "Invoices", "column": "Net Invoice Value" },
+            "lower": 1E3,
+            "upper": 2.5E+4,
+            "includeLower": false,
+            "includeUpper": true
+        }]
+    }"#;
+    let result = parse_json(&rewrite(query, request, Some(&schema_value().to_string())));
+    assert_eq!("ok", result["status"], "{result}");
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains("'Invoices'[Net Invoice Value] > 1E3"),
+        "expected raw 1E3 token, got:\n{dax}"
+    );
+    assert!(
+        dax.contains("'Invoices'[Net Invoice Value] <= 2.5E+4"),
+        "expected raw 2.5E+4 token, got:\n{dax}"
+    );
+    assert!(
+        !dax.contains("1e+3"),
+        "must not normalize 1E3 to 1e+3:\n{dax}"
+    );
+    // Exact stateHash parity with .NET DaxInteract.Core on raw JSON `1E3` / `2.5E+4`.
+    assert_eq!(
+        "CAE72E31D8F44C7E7A1EA87D26A021B41AEC709B238E2D2B55D8E9BDECF09A4C",
+        result["stateHash"]
+    );
+
+    // Set predicate with exponent token.
+    let set_req = r#"{
+        "filters": [{
+            "kind": "set",
+            "column": { "table": "Invoices", "column": "Net Invoice Value" },
+            "values": [1E3, 1e3]
+        }]
+    }"#;
+    let set_res = parse_json(&rewrite(query, set_req, Some(&schema_value().to_string())));
+    assert_eq!("ok", set_res["status"], "{set_res}");
+    assert!(
+        set_res["dax"]
+            .as_str()
+            .unwrap()
+            .contains("TREATAS({ 1E3, 1e3 }, 'Invoices'[Net Invoice Value])"),
+        "{}",
+        set_res["dax"]
+    );
+    assert_eq!(
+        "071ED7CA481E6299DA3FDC313E4A35624984EF4069FDCF670BDBA8C5F7A920F8",
+        set_res["stateHash"]
+    );
+
+    // Scalar parameter and datePart raw numeric tokens.
+    let scalar_req = r#"{
+        "config": { "parameters": { "N": { "kind": "scalar" } } },
+        "parameters": { "N": 1E3 }
+    }"#;
+    let scalar = parse_json(&rewrite(r#"EVALUATE ROW("X", @N)"#, scalar_req, None));
+    assert_eq!("degraded", scalar["status"], "{scalar}");
+    assert_eq!(r#"EVALUATE ROW("X", 1E3)"#, scalar["dax"]);
+
+    let date_part_req = r#"{
+        "filters": [{
+            "kind": "datePart",
+            "column": { "table": "Invoices", "column": "Billing Date" },
+            "part": "year",
+            "value": 2E3
+        }]
+    }"#;
+    let dp = parse_json(&rewrite(
+        query,
+        date_part_req,
+        Some(&schema_value().to_string()),
+    ));
+    assert_eq!("ok", dp["status"], "{dp}");
+    assert!(
+        dp["dax"]
+            .as_str()
+            .unwrap()
+            .contains("YEAR('Invoices'[Billing Date]) = 2E3"),
+        "{}",
+        dp["dax"]
+    );
+
+    // Anti-spoofing: a user-supplied JSON object with the internal sentinel key is rejected as a scalar.
+    let spoof_req = r#"{
+        "config": { "parameters": { "N": { "kind": "scalar" } } },
+        "parameters": { "N": { "\u0000dax_raw_number": "1E3" } }
+    }"#;
+    let spoof = parse_json(&rewrite(r#"EVALUATE ROW("X", @N)"#, spoof_req, None));
+    assert_eq!("refused", spoof["status"], "{spoof}");
 }

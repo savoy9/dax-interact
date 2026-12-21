@@ -18,13 +18,28 @@ use indexmap::IndexMap;
 use model::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 use writer::*;
 
+/// Matches .NET `StringComparer.OrdinalIgnoreCase` simple 1:1 Unicode case folding
+/// without multi-character expansions (e.g. `ß` stays `ß` rather than `SS`, so
+/// `Maße` and `Masse` remain distinct) and without cross-ASCII folds (`ſ`, `ı`, `K`).
 pub(crate) fn key(s: &str) -> String {
-    s.to_uppercase()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c.to_ascii_uppercase());
+        } else {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) if !u.is_ascii() => out.push(u),
+                _ => out.push(c),
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn list(v: &Value) -> &[Value] {
@@ -65,49 +80,104 @@ impl Refusal {
     }
 }
 
+pub const DEFAULT_MAX_PREPARED_QUERIES: usize = 256;
+
 #[derive(Default)]
-struct Registry {
+struct RegistryState {
     next: i32,
-    plans: BTreeMap<i32, Plan>,
+    plans: BTreeMap<i32, Arc<Plan>>,
 }
 
-thread_local! {
-    static REGISTRY: RefCell<Registry> = RefCell::new(Registry::default());
+pub struct PreparedQueryRegistry {
+    max_entries: usize,
+    state: Mutex<RegistryState>,
 }
+
+impl Default for PreparedQueryRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_PREPARED_QUERIES)
+    }
+}
+
+impl PreparedQueryRegistry {
+    pub fn new(max_entries: usize) -> Self {
+        assert!(max_entries > 0, "max_entries must be greater than zero");
+        Self {
+            max_entries,
+            state: Mutex::new(RegistryState::default()),
+        }
+    }
+
+    pub fn prepare_query(
+        &self,
+        dax: Option<&str>,
+        config: Option<&str>,
+        schema: Option<&str>,
+    ) -> String {
+        contracts::export_json(|| {
+            let config = contracts::read_optional(config, "config")?;
+            let schema = contracts::read_optional(schema, "schema")?;
+            let start = Instant::now();
+            let plan = Arc::new(Plan::new(
+                dax.ok_or("Value cannot be null. (Parameter 'dax')")?
+                    .to_owned(),
+                &config,
+                &schema,
+            )?);
+            let handle = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let handle = state.next.checked_add(1).ok_or("Handle space exhausted.")?;
+                state.next = handle;
+                if state.plans.len() >= self.max_entries {
+                    state.plans.pop_first();
+                }
+                state.plans.insert(handle, Arc::clone(&plan));
+                handle
+            };
+            Ok(json!({
+                "handle": handle,
+                "analysis": plan.analysis,
+                "metrics": contracts::timing(elapsed_ms(start), 0.0)
+            }))
+        })
+    }
+
+    pub fn rewrite_prepared(&self, handle: i32, request: &str) -> String {
+        contracts::export_json(|| {
+            let request = contracts::read_json(request, "request")?;
+            let plan = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.plans.get(&handle).cloned()
+            };
+            Ok(match plan {
+                Some(plan) => run(&plan, &request, 0.0),
+                None => contracts::failure(
+                    "DAXR1003_HANDLE",
+                    "Unknown handle.",
+                    "Prepare the query first.",
+                ),
+            })
+        })
+    }
+
+    pub fn release_query(&self, handle: i32) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.plans.remove(&handle).is_some()
+    }
+}
+
+static REGISTRY: LazyLock<PreparedQueryRegistry> = LazyLock::new(PreparedQueryRegistry::default);
 
 fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
 pub fn prepare_query(dax: Option<&str>, config: Option<&str>, schema: Option<&str>) -> String {
-    contracts::export_json(|| {
-        let config = contracts::read_optional(config, "config")?;
-        let schema = contracts::read_optional(schema, "schema")?;
-        let start = Instant::now();
-        let plan = Plan::new(
-            dax.ok_or("Value cannot be null. (Parameter 'dax')")?
-                .to_owned(),
-            &config,
-            &schema,
-        )?;
-        REGISTRY.with_borrow_mut(|r| {
-            let handle = r.next.checked_add(1).ok_or("Handle space exhausted.")?;
-            r.next = handle;
-            if r.plans.len() == 256 {
-                r.plans.pop_first();
-            }
-            r.plans.insert(handle, plan);
-            Ok(json!({
-                "handle": handle,
-                "analysis": r.plans[&handle].analysis,
-                "metrics": contracts::timing(elapsed_ms(start), 0.0)
-            }))
-        })
-    })
+    REGISTRY.prepare_query(dax, config, schema)
 }
 
 pub fn release_query(handle: i32) -> bool {
-    REGISTRY.with_borrow_mut(|r| r.plans.remove(&handle).is_some())
+    REGISTRY.release_query(handle)
 }
 
 pub fn analyze_query(dax: &str, config: Option<&str>, schema: Option<&str>) -> String {
@@ -132,17 +202,7 @@ pub fn suggest_bindings(dax: &str, config: Option<&str>, schema: Option<&str>) -
 }
 
 pub fn rewrite_prepared(handle: i32, request: &str) -> String {
-    contracts::export_json(|| {
-        let request = contracts::read_json(request, "request")?;
-        Ok(REGISTRY.with_borrow(|r| match r.plans.get(&handle) {
-            Some(plan) => run(plan, &request, 0.0),
-            None => contracts::failure(
-                "DAXR1003_HANDLE",
-                "Unknown handle.",
-                "Prepare the query first.",
-            ),
-        }))
-    })
+    REGISTRY.rewrite_prepared(handle, request)
 }
 
 pub fn rewrite(dax: &str, request: &str, schema: Option<&str>) -> String {

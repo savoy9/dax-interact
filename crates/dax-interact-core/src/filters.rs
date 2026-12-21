@@ -94,7 +94,14 @@ fn date_literal(s: &str) -> Option<String> {
     Some(format!("dt\"{date}T{time}{dot}{fraction}\""))
 }
 
+fn is_number(value: &Value) -> bool {
+    value.is_number() || contracts::raw_number(value).is_some()
+}
+
 pub fn literal(value: &Value, ty: Option<&str>) -> Result<String, Refusal> {
+    if let Some(raw) = contracts::raw_number(value) {
+        return Ok(raw.to_owned());
+    }
     match value {
         Value::Null => Ok("BLANK()".into()),
         Value::Bool(true) => Ok("TRUE()".into()),
@@ -517,14 +524,14 @@ fn condition(model: &Model, p: &Value, col: &str, ty: Option<&str>) -> Result<St
             } else {
                 format!("{}({col})", part.to_ascii_uppercase())
             };
-            if p["values"].is_array() && values.iter().all(Value::is_number) {
+            if p["values"].is_array() && values.iter().all(is_number) {
                 if values.is_empty() {
                     "FALSE()".to_owned()
                 } else {
                     format!("{present} && ({part}) IN {{ {} }}", members()?)
                 }
-            } else if p["value"].is_number() {
-                format!("{present} && {part} = {}", p["value"])
+            } else if is_number(&p["value"]) {
+                format!("{present} && {part} = {}", literal(&p["value"], None)?)
             } else {
                 return Err(Refusal::new("Expected a date part."));
             }
