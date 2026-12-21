@@ -63,6 +63,14 @@ version = "0.1.0"
 source = "git+https://github.com/savoy9/DaxParse-RS.git?tag=v0.1.0#f88493216b886b0c7d42b6758a8527d55348bf82"
 
 [[package]]
+name = "dax-interact-cli"
+version = "0.1.0"
+dependencies = [
+ "dax-interact-core",
+ "serde_json",
+]
+
+[[package]]
 name = "dax-interact-core"
 version = "0.1.0"
 dependencies = [

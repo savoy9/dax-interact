@@ -1,7 +1,40 @@
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json, value::RawValue};
-use std::{cell::Cell, fmt, io};
+use std::{cell::Cell, collections::BTreeMap, fmt, io};
+
+/// Split a native request for callers that need to move `config` to preparation.
+/// Preserve raw literals and validate overwritten fields before the final contract read.
+pub fn request_fields(raw: &str) -> Result<BTreeMap<String, Box<RawValue>>, String> {
+    struct Fields;
+
+    impl<'de> Visitor<'de> for Fields {
+        type Value = BTreeMap<String, Box<RawValue>>;
+
+        fn expecting(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+            fmt.write_str("a request object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Self::Value, M::Error> {
+            let mut fields = Self::Value::new();
+            while let Some((key, value)) = access.next_entry::<String, Box<RawValue>>()? {
+                if let Some(previous) = fields.get(&key) {
+                    let discarded =
+                        read_value(previous.get(), 1, true).map_err(M::Error::custom)?;
+                    validate_contract(&json!({ (&key): discarded }), "request")
+                        .map_err(M::Error::custom)?;
+                }
+                fields.insert(key, value);
+            }
+            Ok(fields)
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let fields = de.deserialize_map(Fields).map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(fields)
+}
 
 pub fn timing(prepare: f64, rewrite: f64) -> Value {
     json!({

@@ -81,3 +81,6 @@ jobs:
 
       - name: Run Rust tests
         run: cargo test --workspace --locked
+
+      - name: Build native CLI
+        run: cargo build --release --locked -p dax-interact-cli
