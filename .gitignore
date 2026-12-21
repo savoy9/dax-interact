@@ -5,3 +5,5 @@ TestResults/
 *.user
 node_modules/
 dist/
+target/
+
