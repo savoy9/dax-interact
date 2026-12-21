@@ -1443,6 +1443,11 @@ fn round2_duplicate_properties_keep_winning_values_and_numeric_spelling() {
             r#"EVALUATE CALCULATETABLE(ROW("N", 2E3), TREATAS({ 1E3 }, 'T'[X]))"#,
             "DB19713ED3A3D32EAB253090D1C8521329E0AF57076977238EC96587278DCAE1",
         ),
+        (
+            r#"{"parameters":{"P":[{"\u0024serde_json::private::RawValue":null},2],"P":[1E3],"N":2E3}}"#,
+            r#"EVALUATE CALCULATETABLE(ROW("N", 2E3), TREATAS({ 1E3 }, 'T'[X]))"#,
+            "DB19713ED3A3D32EAB253090D1C8521329E0AF57076977238EC96587278DCAE1",
+        ),
     ] {
         for result in [
             parse_json(&registry.rewrite_prepared(handle, duplicate)),
@@ -1474,6 +1479,32 @@ fn round2_duplicate_properties_keep_winning_values_and_numeric_spelling() {
 }
 
 #[test]
+fn numeric_parameters_map_is_a_contract_error_even_for_preserved_exponents() {
+    let dax = r#"EVALUATE ROW("N", @N)"#;
+    let registry = PreparedQueryRegistry::default();
+    let prepared = parse_json(&registry.prepare_query(Some(dax), None, None));
+    let handle = prepared["handle"].as_i64().unwrap() as i32;
+    for request in [r#"{"parameters":1000}"#, r#"{"parameters":1E3}"#] {
+        for result in [
+            parse_json(&rewrite(dax, request, None)),
+            parse_json(&registry.rewrite_prepared(handle, request)),
+        ] {
+            assert_eq!("refused", result["status"], "{result}");
+            assert!(has_diag(&result, "DAXR1004_INVALID_REQUEST"), "{result}");
+            assert!(result.get("dax").is_none(), "{result}");
+        }
+    }
+
+    // A caller-owned map with a marker-shaped entry is still a map.
+    let request = json!({"parameters":{"\0dax_raw_number":"1E3"}});
+    let result = dax_interact_core::rewrite_value(dax, &request, &Value::Null).unwrap();
+    assert!(
+        has_diag(&result, "DAXR2020_UNBOUND_REQUIRED_PARAMETER"),
+        "{result}"
+    );
+}
+
+#[test]
 fn round2_marker_objects_remain_objects_at_string_boundaries() {
     let dax = r#"EVALUATE ROW("N", @N)"#;
     let config = r#"{"parameters":{"N":{"kind":"scalar"}}}"#;
@@ -1483,11 +1514,13 @@ fn round2_marker_objects_remain_objects_at_string_boundaries() {
     for marker in [
         r#"{"\u0000dax_raw_number":"1E3"}"#,
         r#"{"$serde_json::private::Number":"1E3"}"#,
+        r#"{"$serde_json::private::RawValue":"1E3"}"#,
     ] {
         let request = format!(r#"{{"parameters":{{"Unused":[1,2],"Unused":[3],"N":{marker}}}}}"#);
         let defaults =
             format!(r#"{{"parameters":{{"N":{{"kind":"scalar","default":{marker}}}}}}}"#);
         let default_plan = parse_json(&registry.prepare_query(Some(dax), Some(&defaults), None));
+        assert!(default_plan["handle"].is_number(), "{default_plan}");
         for result in [
             parse_json(&rewrite(
                 dax,
@@ -1510,7 +1543,11 @@ fn round2_marker_objects_remain_objects_at_string_boundaries() {
 #[test]
 fn round2_marker_objects_remain_objects_at_value_boundary() {
     let dax = r#"EVALUATE ROW("N", @N)"#;
-    for key in ["\0dax_raw_number", "$serde_json::private::Number"] {
+    for key in [
+        "\0dax_raw_number",
+        "$serde_json::private::Number",
+        "$serde_json::private::RawValue",
+    ] {
         let mut object = serde_json::Map::new();
         object.insert(key.into(), json!("1E3"));
         let marker = Value::Object(object);

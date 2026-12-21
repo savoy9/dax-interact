@@ -1,7 +1,7 @@
-use serde::Deserializer;
-use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json, value::RawValue};
-use std::fmt;
+use std::{cell::Cell, fmt, io};
 
 pub fn timing(prepare: f64, rewrite: f64) -> Value {
     json!({
@@ -124,33 +124,94 @@ fn read_value(raw: &str, depth: usize, preserve_numbers: bool) -> serde_json::Re
         return Err(serde_json::Error::custom("recursion limit exceeded"));
     }
     let mut deserializer = serde_json::Deserializer::from_str(raw);
-    let value = deserializer.deserialize_any(Container {
+    let visitor = Container {
         depth: depth + 1,
         preserve_numbers,
-    })?;
+        lookahead: None,
+    };
+    let value = match deserializer.deserialize_any(visitor) {
+        // A nested object starting with serde_json's RawValue key is valid JSON
+        // but cannot be borrowed as RawValue. Retry with ordinary containers.
+        Err(e) if depth == 0 && e.is_data() => {
+            let last = Cell::new(0);
+            let mut reader =
+                serde_json::Deserializer::from_reader(Lookahead(raw.as_bytes(), &last));
+            let value = reader
+                .deserialize_any(Container {
+                    lookahead: Some(&last),
+                    ..visitor
+                })
+                .map_err(|_| e)?;
+            reader.end()?;
+            return Ok(value);
+        }
+        result => result?,
+    };
     deserializer.end()?;
     Ok(value)
 }
 
-struct Container {
-    depth: usize,
-    preserve_numbers: bool,
+struct Lookahead<'a>(&'a [u8], &'a Cell<u8>);
+
+impl io::Read for Lookahead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(buf)?;
+        if n > 0 {
+            self.1.set(buf[n - 1]);
+        }
+        Ok(n)
+    }
 }
 
-impl<'de> Visitor<'de> for Container {
+#[derive(Clone, Copy)]
+struct Container<'a> {
+    depth: usize,
+    preserve_numbers: bool,
+    lookahead: Option<&'a Cell<u8>>,
+}
+
+impl<'de> DeserializeSeed<'de> for Container<'_> {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        if self.lookahead.is_some() {
+            return de.deserialize_option(self);
+        }
+        let raw = <&RawValue>::deserialize(de)?;
+        read_value(raw.get(), self.depth, self.preserve_numbers).map_err(D::Error::custom)
+    }
+}
+
+impl<'de> Visitor<'de> for Container<'_> {
     type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("a JSON object or array")
     }
 
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        // serde_json's option reader has peeked the first non-whitespace byte.
+        // Keep its own recursion limit and never request raw containers here.
+        if self
+            .lookahead
+            .is_some_and(|last| matches!(last.get(), b'{' | b'['))
+        {
+            return de.deserialize_any(self);
+        }
+        let raw = Box::<RawValue>::deserialize(de)?;
+        read_value(raw.get(), self.depth, self.preserve_numbers).map_err(D::Error::custom)
+    }
+
     fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Value, M::Error> {
         let mut map = serde_json::Map::new();
-        while let Some((key, raw)) = access.next_entry::<String, &RawValue>()? {
+        while let Some(key) = access.next_key::<String>()? {
             // Decode each occurrence independently, then replace it atomically.
             // This also validates strings in discarded duplicate properties.
-            let value = read_value(raw.get(), self.depth, self.preserve_numbers)
-                .map_err(M::Error::custom)?;
+            let value = access.next_value_seed(self)?;
             map.insert(key, value);
         }
         escape_number_object(&mut map);
@@ -159,11 +220,8 @@ impl<'de> Visitor<'de> for Container {
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut access: S) -> Result<Value, S::Error> {
         let mut values = Vec::new();
-        while let Some(raw) = access.next_element::<&RawValue>()? {
-            values.push(
-                read_value(raw.get(), self.depth, self.preserve_numbers)
-                    .map_err(S::Error::custom)?,
-            );
+        while let Some(value) = access.next_element_seed(self)? {
+            values.push(value);
         }
         Ok(Value::Array(values))
     }
@@ -224,6 +282,7 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
     };
     for (k, item) in v
         .as_object()
+        .filter(|_| raw_number(v).is_none())
         .ok_or_else(|| format!("Expected {kind} object."))?
     {
         let ty = match kind {
@@ -255,6 +314,16 @@ mod tests {
             let raw = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
             let expected = serde_json::from_str::<Value>(&raw);
             assert_eq!(expected.is_ok(), read_json(&raw, "json").is_ok(), "{depth}");
+            let marker = format!(
+                r#"{}{{"$serde_json::private::RawValue":0}}{}"#,
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            );
+            assert_eq!(
+                expected.is_ok(),
+                read_json(&marker, "json").is_ok(),
+                "{depth}"
+            );
         }
     }
 
@@ -268,6 +337,8 @@ mod tests {
             "\u{a0}{\"N\":1}",
         ] {
             assert!(read_json(raw, "json").is_err(), "{raw}");
+            let nested = format!(r#"[{{"$serde_json::private::RawValue":0}},{raw}]"#);
+            assert!(read_json(&nested, "json").is_err(), "{nested}");
         }
     }
 }

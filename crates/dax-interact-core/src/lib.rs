@@ -281,11 +281,11 @@ pub fn suggest_bindings_value(dax: &str, config: &Value, schema: &Value) -> Resu
 
 /// Convenience wrapper for callers that already hold `serde_json::Value` documents.
 pub fn rewrite_value(dax: &str, request: &Value, schema: &Value) -> Result<Value, String> {
-    contracts::validate_contract(request, "request")?;
+    let mut request = contracts::input_value(request);
+    contracts::validate_contract(&request, "request")?;
     if !schema.is_null() {
         contracts::validate_contract(schema, "schema")?;
     }
-    let mut request = contracts::input_value(request);
     let schema = contracts::input_value(schema);
     let start = Instant::now();
     let plan = Plan::new(dax.to_owned(), &request["config"], &schema)?;
