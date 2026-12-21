@@ -1,0 +1,13 @@
+[package]
+name = "dax-interact-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dax-interact"
+path = "src/main.rs"
+
+[dependencies]
+dax-interact-core = { path = "../dax-interact-core" }
+serde_json.workspace = true

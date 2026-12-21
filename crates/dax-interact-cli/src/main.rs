@@ -1,0 +1,292 @@
+use dax_interact_core::{PreparedQueryRegistry, analyze_query, rewrite};
+use serde_json::{Value, json, value::RawValue};
+use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode, time::Instant};
+
+const USAGE: &str = "Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run() -> Result<u8, String> {
+    let mut args = env::args().skip(1);
+    let command = args.next().ok_or(USAGE)?;
+    let command = command.as_str();
+    if !matches!(command, "check" | "rewrite" | "bench") {
+        return Err(USAGE.into());
+    }
+    let path = args.next().ok_or(USAGE)?;
+    let mut options = BTreeMap::new();
+    while let Some(key) = args.next() {
+        let value = match key.as_str() {
+            "--json" => Some(String::new()),
+            "--strict" if command == "check" => Some(String::new()),
+            "--config" | "--schema" => args.next(),
+            "--request" if command != "check" => args.next(),
+            "--iterations" if command == "bench" => args.next(),
+            _ => None,
+        }
+        .ok_or_else(|| format!("Invalid or incomplete option: {key}"))?;
+        if options.contains_key(&key) {
+            return Err(format!(
+                "An item with the same key has already been added. Key: {key}"
+            ));
+        }
+        options.insert(key, value);
+    }
+
+    let json = options.contains_key("--json");
+    let document = |key: &str| options.get(key).map(|path| read_document(path)).transpose();
+    let schema = document("--schema")?;
+    let schema = schema.as_deref().map(RawValue::get);
+    let config = document("--config")?;
+    if command == "check" {
+        return check(
+            &path,
+            config.as_deref().map(RawValue::get),
+            schema,
+            json,
+            options.contains_key("--strict"),
+        );
+    }
+
+    // Keep nested values raw: numeric spellings affect DAX literals and state hashes.
+    let file = options.get("--request").ok_or("--request is required.")?;
+    let mut request: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_str(&read(file)?).map_err(|e| format!("{file}: {e}"))?;
+    let embedded = request.remove("config").filter(|v| v.get() != "null");
+    if config.is_some() && embedded.is_some() {
+        return Err("Supply config only once.".into());
+    }
+    let config = config.or(embedded);
+    let dax = read(&path)?;
+    if command == "bench" {
+        let iterations = options
+            .get("--iterations")
+            .map_or("1000", String::as_str)
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("Expected a positive iteration count.")?;
+        let request = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+        return bench(
+            &dax,
+            &request,
+            config.as_deref().map(RawValue::get),
+            schema,
+            iterations as usize,
+        );
+    }
+    if let Some(config) = config {
+        request.insert("config".into(), config);
+    }
+    let request = serde_json::to_string(&request).map_err(|e| e.to_string())?;
+    let result = decode(&rewrite(&dax, &request, schema))?;
+    if json {
+        println!("{result}");
+    } else {
+        diagnostics(&result);
+        if let Some(query) = result["dax"].as_str() {
+            println!("{query}");
+        }
+        if let Some(query) = result["highlightDax"].as_str() {
+            println!("-- Highlight query\n{query}");
+        }
+    }
+    Ok(u8::from(result["status"] == "refused"))
+}
+
+fn read(path: &str) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    // Match File.ReadAllText's BOM detection for Windows-authored queries and JSON.
+    match bytes.as_slice() {
+        [0xff, 0xfe, 0, 0, rest @ ..] | [0, 0, 0xfe, 0xff, rest @ ..] => {
+            let decode = if bytes[0] == 0xff {
+                u32::from_le_bytes
+            } else {
+                u32::from_be_bytes
+            };
+            rest.chunks(4)
+                .map(|chunk| {
+                    chunk
+                        .try_into()
+                        .ok()
+                        .map(decode)
+                        .and_then(char::from_u32)
+                        .ok_or_else(|| format!("{path}: Invalid UTF-32."))
+                })
+                .collect()
+        }
+        [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] => {
+            let decode = if bytes[0] == 0xff {
+                u16::from_le_bytes
+            } else {
+                u16::from_be_bytes
+            };
+            let (units, trailing) = rest.as_chunks::<2>();
+            if !trailing.is_empty() {
+                return Err(format!("{path}: Incomplete UTF-16 code unit."));
+            }
+            char::decode_utf16(units.iter().copied().map(decode))
+                .collect::<Result<String, _>>()
+                .map_err(|e| format!("{path}: {e}"))
+        }
+        [0xef, 0xbb, 0xbf, rest @ ..] => {
+            String::from_utf8(rest.to_vec()).map_err(|e| format!("{path}: {e}"))
+        }
+        _ => String::from_utf8(bytes).map_err(|e| format!("{path}: {e}")),
+    }
+}
+
+fn read_document(path: &str) -> Result<Box<RawValue>, String> {
+    serde_json::from_str::<Option<Box<RawValue>>>(&read(path)?)
+        .map_err(|e| format!("{path}: {e}"))?
+        .ok_or_else(|| format!("Empty document: {path}"))
+}
+
+fn decode(raw: &str) -> Result<Value, String> {
+    let result: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    // The JSON API reports contract errors as refusals; CLI input errors exit 2.
+    let first = &result["diagnostics"][0];
+    if first["code"] == "DAXR1004_INVALID_REQUEST" {
+        return Err(first["message"].as_str().unwrap().into());
+    }
+    Ok(result)
+}
+
+fn diagnostics(result: &Value) {
+    for diagnostic in result["diagnostics"].as_array().unwrap() {
+        let span = &diagnostic["span"];
+        eprintln!(
+            "{}:{} {} {}: {} {}",
+            span["line"],
+            span["col"],
+            diagnostic["severity"].as_str().unwrap(),
+            diagnostic["code"].as_str().unwrap(),
+            diagnostic["message"].as_str().unwrap(),
+            diagnostic["fixHint"].as_str().unwrap()
+        );
+    }
+}
+
+fn collect_queries(dir: &Path, paths: &mut Vec<String>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            collect_queries(&path, paths)?;
+        } else if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext == "dax" || cfg!(windows) && ext.eq_ignore_ascii_case("dax"))
+        {
+            paths.push(path.to_string_lossy().into_owned());
+        }
+    }
+    Ok(())
+}
+
+fn check(
+    path: &str,
+    config: Option<&str>,
+    schema: Option<&str>,
+    json: bool,
+    strict: bool,
+) -> Result<u8, String> {
+    let mut paths = Vec::new();
+    if Path::new(path).is_dir() {
+        if config.is_some() {
+            return Err("--config applies to a single query file, not a directory.".into());
+        }
+        collect_queries(Path::new(path), &mut paths).map_err(|e| format!("{path}: {e}"))?;
+        if paths.is_empty() {
+            return Err("No .dax files found.".into());
+        }
+        paths.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    } else {
+        paths.push(path.to_owned());
+    }
+    let mut results = Vec::new();
+    let mut failed = false;
+    for path in paths {
+        let analysis = decode(&analyze_query(&read(&path)?, config, schema))?;
+        failed |= analysis["tier"] == "Incompatible"
+            || strict
+                && analysis["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["severity"] == "warning");
+        results.push(json!({"path":path,"analysis":analysis}));
+    }
+    if json {
+        println!("{}", Value::Array(results));
+    } else {
+        for item in results {
+            let analysis = &item["analysis"];
+            let flag = |name: &str| {
+                if analysis["capabilities"][name] == true {
+                    "True"
+                } else {
+                    "False"
+                }
+            };
+            println!(
+                "{}: {} Capabilities {{ CrossFilter = {}, SingleQueryHighlight = {}, DynamicSort = {}, TopNPaging = {} }}",
+                item["path"].as_str().unwrap(),
+                analysis["tier"].as_str().unwrap(),
+                flag("crossFilter"),
+                flag("singleQueryHighlight"),
+                flag("dynamicSort"),
+                flag("topNPaging")
+            );
+            diagnostics(analysis);
+        }
+    }
+    Ok(u8::from(failed))
+}
+
+fn bench(
+    dax: &str,
+    request: &str,
+    config: Option<&str>,
+    schema: Option<&str>,
+    iterations: usize,
+) -> Result<u8, String> {
+    let registry = PreparedQueryRegistry::default();
+    let prepared = decode(&registry.prepare_query(Some(dax), config, schema))?;
+    let handle = prepared["handle"].as_i64().unwrap() as i32;
+    let rewrite = registry.bind_request(handle, request)?;
+    let mut times = Vec::with_capacity(iterations);
+    for i in 0..iterations + 50 {
+        let start = Instant::now();
+        let result = rewrite();
+        if result["status"] == "refused" {
+            diagnostics(&result);
+            return Ok(1);
+        }
+        if i >= 50 {
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    times.sort_unstable_by(f64::total_cmp);
+    let percentile = |p: f64| times[(iterations as f64 * p).ceil() as usize - 1];
+    println!(
+        "{}",
+        json!({
+            "prepareMs": prepared["metrics"]["prepareMs"],
+            "iterations": iterations,
+            "p50Ms": percentile(0.50),
+            "p95Ms": percentile(0.95),
+            "meanMs": times.iter().sum::<f64>() / iterations as f64,
+        })
+    );
+    Ok(0)
+}

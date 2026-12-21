@@ -1,0 +1,300 @@
+use serde_json::{Value, json};
+use std::{env, fs, path::Path, process::Command};
+
+const FIXTURES: &str = "../dax-interact-core/tests/fixtures";
+
+fn run(dir: &Path, args: &[&str], exit: i32) -> (String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_dax-interact"))
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(exit),
+        "{args:?}: {stdout} {stderr}"
+    );
+    (stdout, stderr)
+}
+
+fn json_output(args: &[&str], exit: i32) -> Value {
+    let (stdout, stderr) = run(Path::new(FIXTURES), args, exit);
+    assert!(stderr.is_empty(), "{stderr}");
+    serde_json::from_str(&stdout).unwrap()
+}
+
+#[test]
+fn check_separates_text_diagnostics_and_applies_strict_only_to_warnings() {
+    let (stdout, stderr) = run(Path::new(FIXTURES), &["check", "invoice-lines.dax"], 0);
+    assert_eq!(
+        stdout.trim_end(),
+        "invoice-lines.dax: Canonical Capabilities { CrossFilter = True, SingleQueryHighlight = False, DynamicSort = True, TopNPaging = False }"
+    );
+    assert!(stderr.starts_with("1:1 warning DAXR3001_SCHEMA_UNAVAILABLE: Using syntax-only analysis. Supply a model schema for relationship propagation."));
+    let result = json_output(&["check", "invoice-lines.dax", "--strict", "--json"], 1);
+    assert_eq!(result[0]["path"], "invoice-lines.dax");
+    let warning = &result[0]["analysis"]["diagnostics"][0];
+    assert_eq!(warning["code"], "DAXR3001_SCHEMA_UNAVAILABLE");
+    assert_eq!(warning["severity"], "warning");
+    assert_eq!(warning["span"]["line"], 1);
+    assert!(warning["fixHint"].is_string());
+    let result = json_output(
+        &[
+            "check",
+            "invoice-lines.dax",
+            "--strict",
+            "--json",
+            "--schema",
+            "schema.json",
+            "--config",
+            "empty-config.json",
+        ],
+        0,
+    );
+    assert_eq!(
+        result[0]["analysis"]["capabilities"]["singleQueryHighlight"],
+        true
+    );
+}
+
+#[test]
+fn check_recurses_in_ordinal_order_and_reports_incompatible_queries() {
+    let dir = env::temp_dir().join(format!("dax-check-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(dir.join("A")).unwrap();
+    run(&dir, &["check", "."], 2);
+    fs::write(dir.join("z.dax"), "EVALUATE (").unwrap();
+    fs::write(dir.join("ignore.txt"), "not DAX").unwrap();
+    fs::copy(
+        Path::new(FIXTURES).join("invoice-lines.dax"),
+        dir.join("A/first.dax"),
+    )
+    .unwrap();
+    let (out, err) = run(&dir, &["check", ".", "--json"], 1);
+    fs::remove_dir_all(dir).unwrap();
+    assert!(err.is_empty());
+    let result: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(result.as_array().unwrap().len(), 2);
+    assert_eq!(
+        result[0]["path"],
+        Path::new(".").join("A").join("first.dax").to_str().unwrap()
+    );
+    assert_eq!(result[1]["analysis"]["tier"], "Incompatible");
+    assert!(
+        result[1]["analysis"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["severity"] == "error")
+    );
+}
+
+#[test]
+fn rewrite_returns_dax_strategy_and_metrics_or_refusal_without_dax() {
+    let result = json_output(
+        &[
+            "rewrite",
+            "invoice-lines.dax",
+            "--request",
+            "sort.json",
+            "--schema",
+            "schema.json",
+            "--config",
+            "empty-config.json",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(result["status"], "ok");
+    assert_eq!(result["appliedStrategy"]["usedSchema"], true);
+    assert!(
+        result["dax"]
+            .as_str()
+            .unwrap()
+            .contains("ORDER BY [Sales] DESC, [RowId] ASC")
+    );
+    assert!(result["metrics"]["rewriteMs"].is_number());
+    assert!(result["stateHash"].is_string());
+    let result = json_output(
+        &[
+            "rewrite",
+            "invoice-kpis.dax",
+            "--request",
+            "sort.json",
+            "--schema",
+            "schema.json",
+            "--json",
+        ],
+        1,
+    );
+    assert_eq!(result["status"], "refused");
+    assert!(result.get("dax").is_none());
+    assert_eq!(result["diagnostics"][0]["severity"], "error");
+    assert_eq!(result["diagnostics"][0]["code"], "DAXR2030_SORT");
+}
+
+#[test]
+fn text_rewrite_labels_the_second_query_and_reads_bom_encoded_files() {
+    let dir = env::temp_dir().join(format!("dax-highlight-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let query = fs::read_to_string(Path::new(FIXTURES).join("invoice-lines.dax")).unwrap();
+    let utf16: Vec<_> = format!("\u{feff}{query}")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(dir.join("query.dax"), utf16).unwrap();
+    let request = "\u{feff}".to_owned()
+        + r#"{"highlightMode":"dualQuery","highlights":[{"kind":"set","column":{"table":"Account","column":"Account Type"},"values":["Key Account"]}]}"#;
+    let utf32: Vec<_> = request
+        .chars()
+        .flat_map(|c| (c as u32).to_be_bytes())
+        .collect();
+    fs::write(dir.join("request.json"), utf32).unwrap();
+    let (out, _) = run(
+        &dir,
+        &["rewrite", "query.dax", "--request", "request.json"],
+        0,
+    );
+    fs::remove_dir_all(dir).unwrap();
+    let (baseline, highlight) = out.split_once("-- Highlight query\n").unwrap();
+    assert!(!baseline.contains("\"Key Account\""));
+    assert!(highlight.contains("\"Key Account\""));
+}
+
+#[test]
+fn embedded_config_is_used_once_and_numeric_spelling_survives() {
+    let dir = env::temp_dir().join(format!("dax-request-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("query.dax"), "\u{feff}EVALUATE ROW(\"N\", @N)").unwrap();
+    fs::write(
+        dir.join("request.json"),
+        r#"{"config":{"parameters":{"N":{"kind":"scalar","default":0}}},"parameters":{"N":2E3}}"#,
+    )
+    .unwrap();
+    let (out, err) = run(
+        &dir,
+        &["rewrite", "query.dax", "--request", "request.json"],
+        0,
+    );
+    assert_eq!(out.trim_end(), r#"EVALUATE ROW("N", 2E3)"#);
+    assert!(err.contains("DAXR3001_SCHEMA_UNAVAILABLE"));
+    let (out, _) = run(
+        &dir,
+        &[
+            "bench",
+            "query.dax",
+            "--request",
+            "request.json",
+            "--iterations",
+            "1",
+        ],
+        0,
+    );
+    let stats: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(stats["p50Ms"], stats["meanMs"]);
+    let (_, err) = run(
+        &dir,
+        &[
+            "rewrite",
+            "query.dax",
+            "--request",
+            "request.json",
+            "--config",
+            "request.json",
+        ],
+        2,
+    );
+    assert!(err.contains("Supply config only once."));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bench_reports_warm_samples_and_prints_refusals_to_stderr_even_with_json() {
+    let stats = json_output(
+        &[
+            "bench",
+            "04-round-2.dax",
+            "--request",
+            "request.json",
+            "--schema",
+            "schema.json",
+            "--iterations",
+            "3",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(stats["iterations"], json!(3));
+    assert_eq!(stats.as_object().unwrap().len(), 5);
+    for key in ["prepareMs", "p50Ms", "p95Ms", "meanMs"] {
+        assert!(stats[key].as_f64().unwrap() >= 0.0);
+    }
+    assert!(stats["p50Ms"].as_f64() <= stats["p95Ms"].as_f64());
+    let (out, err) = run(
+        Path::new(FIXTURES),
+        &[
+            "bench",
+            "invoice-kpis.dax",
+            "--request",
+            "sort.json",
+            "--schema",
+            "schema.json",
+            "--json",
+        ],
+        1,
+    );
+    assert!(out.is_empty());
+    assert!(err.contains("3:5 error DAXR2030_SORT"));
+}
+
+#[test]
+fn usage_io_and_invalid_documents_exit_two_without_stdout() {
+    let cases: &[&[&str]] = &[
+        &[],
+        &["noop", "."],
+        &["check", "missing.dax"],
+        &["check", ".", "--config", "empty-config.json"],
+        &["check", ".", "--request", "request.json"],
+        &["check", ".", "--json", "--json"],
+        &["check", ".", "--schema"],
+        &["check", "invoice-lines.dax", "--schema", "sort.json"],
+        &["rewrite", "invoice-lines.dax"],
+        &[
+            "rewrite",
+            "invoice-lines.dax",
+            "--strict",
+            "--request",
+            "sort.json",
+        ],
+        &[
+            "rewrite",
+            "invoice-lines.dax",
+            "--request",
+            "invoice-lines.dax",
+        ],
+        &["rewrite", "invoice-lines.dax", "--request", "schema.json"],
+        &["bench", "invoice-lines.dax", "--request", "schema.json"],
+        &[
+            "bench",
+            "invoice-lines.dax",
+            "--request",
+            "sort.json",
+            "--iterations",
+            "0",
+        ],
+        &[
+            "bench",
+            "invoice-lines.dax",
+            "--request",
+            "sort.json",
+            "--iterations",
+            "2147483648",
+        ],
+    ];
+    for args in cases {
+        let (out, err) = run(Path::new(FIXTURES), args, 2);
+        assert!(out.is_empty() && !err.is_empty(), "{args:?}");
+    }
+}

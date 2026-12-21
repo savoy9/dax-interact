@@ -155,20 +155,29 @@ impl PreparedQueryRegistry {
     }
 
     pub fn rewrite_prepared(&self, handle: i32, request: &str) -> String {
-        contracts::export_json(|| {
-            let request = contracts::read_json(request, "request")?;
+        contracts::export_json(|| self.bind_request(handle, request).map(|rewrite| rewrite()))
+    }
+
+    /// Parse once for repeated native rewrites. Each call still observes release and eviction.
+    pub fn bind_request(
+        &self,
+        handle: i32,
+        request: &str,
+    ) -> Result<impl Fn() -> Value + '_, String> {
+        let request = contracts::read_json(request, "request")?;
+        Ok(move || {
             let plan = {
                 let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.plans.get(&handle).cloned()
             };
-            Ok(match plan {
+            match plan {
                 Some(plan) => run(&plan, &request, 0.0),
                 None => contracts::failure(
                     "DAXR1003_HANDLE",
                     "Unknown handle.",
                     "Prepare the query first.",
                 ),
-            })
+            }
         })
     }
 
