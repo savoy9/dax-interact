@@ -1421,6 +1421,30 @@ fn raw_json_numeric_tokens_preserve_exponent_form() {
 }
 
 #[test]
+fn bound_request_observes_release_and_eviction() {
+    let registry = PreparedQueryRegistry::new(1);
+    let prepare = || {
+        parse_json(&registry.prepare_query(Some(KPI), None, None))["handle"]
+            .as_i64()
+            .unwrap() as i32
+    };
+    let handle = prepare();
+    assert!(
+        registry
+            .bind_request(handle, r#"{"unknown":true}"#)
+            .is_err()
+    );
+    let bound = registry.bind_request(handle, "{}").unwrap();
+    assert_ne!(bound()["status"], "refused");
+    assert!(registry.release_query(handle));
+    assert!(has_diag(&bound(), "DAXR1003_HANDLE"));
+
+    let evicted = registry.bind_request(prepare(), "{}").unwrap();
+    prepare();
+    assert!(has_diag(&evicted(), "DAXR1003_HANDLE"));
+}
+
+#[test]
 fn round2_duplicate_properties_keep_winning_values_and_numeric_spelling() {
     let dax = r#"EVALUATE CALCULATETABLE(ROW("N", @N), TREATAS(@P, 'T'[X]))"#;
     let config = r#"{"parameters":{"P":{"kind":"filterValues","column":{"table":"T","column":"X"}},"N":{"kind":"scalar","default":0}}}"#;
@@ -1450,6 +1474,7 @@ fn round2_duplicate_properties_keep_winning_values_and_numeric_spelling() {
         ),
     ] {
         for result in [
+            registry.bind_request(handle, duplicate).unwrap()(),
             parse_json(&registry.rewrite_prepared(handle, duplicate)),
             parse_json(&rewrite(
                 dax,
