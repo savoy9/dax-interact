@@ -16,9 +16,8 @@ target's resolved state, `fromFabric(manager.configuration.fields, state)`
 produces a request. Reuse a client and call `await client.rewrite(dax, request)`.
 Reject `refused` results; send `result.dax` to the connector otherwise.
 
-**Integration.** Construct `new DaxClient({ runtimeUrl })`. In Vite the runtime
-is supplied at `new URL("/dax/_framework/dotnet.js", location.origin).href`;
-omit the URL under Vitest. Use `DaxClient.fromCachedSchema(json, options)`
+**Integration.** Construct `new DaxClient()` in Vite and Vitest. The package
+loads its own WASM asset. Use `DaxClient.fromCachedSchema(json, options)`
 with cached metadata or `hydrateInBackground()` with a live connector.
 Without metadata expect degraded syntax-only rewrites. Run `dax-interact check
 src/queries` to check compatibility. For cross-highlights, `highlightMode: "auto"`

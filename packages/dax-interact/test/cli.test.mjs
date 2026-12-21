@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DaxClient } from "dax-interact";
 import { path, read, schema } from "./fixtures.mjs";
@@ -14,6 +14,20 @@ function cli(status, ...args) {
   assert.equal(child.status, status, child.stderr || child.stdout);
   return child;
 }
+
+test("check keeps relative directory prefixes and follows platform extension matching", t => {
+  const root = mkdtempSync("dax-cli-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "nested"));
+  const files = ["first.dax", join("nested", "second.dax"), join("nested", "third.DAX")];
+  for (const name of files) writeFileSync(join(root, name), 'EVALUATE ROW("A", 1)');
+  const expected = process.platform === "win32" ? files : files.slice(0, 2);
+  for (const prefix of [`./${root}/`, `.${sep}${root}`]) {
+    const results = JSON.parse(cli(0, "check", prefix, "--json").stdout);
+    const base = prefix.endsWith("/") ? prefix : prefix + sep;
+    assert.deepEqual(results.map(r => r.path), expected.map(name => base + name));
+  }
+});
 
 test("check recurses in order, enforces strict warnings and distinguishes input failures", t => {
   const root = mkdtempSync(join(tmpdir(), "dax-cli-"));

@@ -1,11 +1,11 @@
 # SpaceParts agent wiring: starter T1
 
-Run from the repository root with Git, Node 22.18+, npm and the .NET 9 SDK.
+Run from the repository root with Git, Node 22.18+, npm and the
+[Rust WASM build tools](../../packages/dax-interact/README.md#browser-worker-and-node-setup).
 Only package restore needs network access. No agent or Fabric credentials are
 needed for the smoke run.
 
 ```powershell
-dotnet build -c Release
 Push-Location packages\dax-interact
 npm install --no-package-lock
 npm run build
@@ -33,9 +33,8 @@ context restricted to that directory: worktrees isolate files and history,
 not processes or permissions. The hidden tests are copied in only after the
 driver and ordinary checks finish. Temporary worktrees are removed on exit.
 
-Arm B also gets the built ESM package, the CLI on `PATH` and the full runtime
-under `public/dax/_framework`. Use the public URL in Vite and the package's
-adjacent assets under Vitest. The runner checks the original app commands
+Arm B installs the packed ESM package with its Node CLI on `PATH`. The runner
+checks that Vite emitted the packaged WASM asset unchanged, runs the original app commands
 (`tsc -b`, `vite build`, `vitest run`) and additionally runs `dax-interact
 check src/queries` in B. Schema-unavailable warnings are expected offline.
 

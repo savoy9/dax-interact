@@ -1,9 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from "node:fs";
+import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { compileDaxFilters, resolveInteractionConfiguration } from "@microsoft/fabric-interaction-manager";
 import { DaxClient, defineInteractiveQuery, fromCachedSchema, fromFabric, checkQueries, suggestBindings } from "dax-interact";
 import { checkFiles, daxPlugin } from "dax-interact/build";
@@ -287,14 +286,28 @@ test("unauthorized and stalled views degrade to syntax-only rewrites", async () 
   }
 });
 
-test("build checks support strict warnings and CLI parity", async () => {
+// Independent reference: .NET CLI at 5aa07054, check FILE --schema schema.json --json
+// (add --config bindings.json for the parameterized template below). Only paths vary.
+const capabilities = { crossFilter: true, singleQueryHighlight: true, dynamicSort: true, topNPaging: false };
+const roundTwoAnalysis = {
+  tier: "Canonical", capabilities, diagnostics: [],
+  variables: [
+    { name: "WindowStart", classification: "evaluation", tables: [] },
+    { name: "WindowEnd", classification: "evaluation", tables: [] },
+    { name: "Months", classification: "dimensionGrain", tables: [] },
+    { name: "MonthFilter", classification: "filterTable", tables: ["Trend Date"] },
+    { name: "Grain", classification: "dimensionGrain", tables: ["Trend Date"] },
+    { name: "MonthKeys", classification: "dimensionGrain", tables: ["Trend Date"] },
+  ],
+};
+const configuredAnalysis = { tier: "Hybrid", capabilities, variables: [], diagnostics: [] };
+
+test("build checks support strict warnings and match the reference CLI with and without config", async () => {
   const files = [path("04-round-2.dax")];
   const options = { schema: path("schema.json") };
   const results = await checkFiles(files, options);
-  assert.equal(results[0].analysis.tier, "Canonical");
+  assert.deepEqual(results, [{ path: files[0], analysis: roundTwoAnalysis }]);
   await assert.rejects(checkFiles(files, { strict: true }), /DAXR3001/);
-  const cli = fileURLToPath(new URL(`../../../target/release/dax-interact${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
-  if (existsSync(cli)) assert.deepEqual(await checkFiles(files, { ...options, cli }), results);
   const directory = mkdtempSync(join(tmpdir(), "dax-check-"));
   const file = join(directory, "query.dax"), config = join(directory, "bindings.json");
   const bindings = { parameters: parameterized.parameters };
@@ -306,7 +319,7 @@ test("build checks support strict warnings and CLI parity", async () => {
       const configured = { ...options, configs: { [file]: input } };
       const checked = await checkFiles([file], configured);
       await daxPlugin([file], configured).buildStart();
-      if (existsSync(cli)) assert.deepEqual(await checkFiles([file], { ...configured, cli }), checked);
+      assert.deepEqual(checked, [{ path: file, analysis: configuredAnalysis }]);
     }
     writeFileSync(config, JSON.stringify({ ...bindings, onEmty: "error" }));
     await assert.rejects(checkFiles([file], { ...options, configs: { [file]: config } }), /DAXR1004/);

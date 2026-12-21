@@ -23,5 +23,5 @@ Local corporate developer machines often block public npm and configure private 
 ## Build & test quick reference
 
 - .NET solution: `dotnet build -c Release` and `dotnet test -c Release`
-- TypeScript / WASM package (`packages/dax-interact`): `npm install`, `npm run typecheck`, `npm run build`, `npm test`
+- TypeScript / WASM package (`packages/dax-interact`): `npm install`, `npm run build` (generates WASM types), `npm run typecheck`, `npm test`
 - Do not modify `NuGet.Config`, `.github/**`, public CLI flags/exit codes, or C#↔TS JSON IR contracts without human review (see holdout rules in `docs/agents/triage-labels.md`).

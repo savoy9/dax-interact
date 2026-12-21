@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import type { Diagnostic, QueryAnalysis, RewriteResult } from "./contracts.js";
 import { createEngine } from "./engine.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
@@ -40,9 +40,12 @@ function decode<T>(raw: string): T {
 function check(engine: WasmEngine, path: string, options: Map<string, string>, config?: string, schema?: string) {
   const directory = statSync(path).isDirectory();
   if (directory && config !== undefined) throw new Error("--config applies to a single query file, not a directory.");
+  // Keep the caller's spelling of the root (including ./) in check output.
+  const prefix = path.endsWith(sep) || path.endsWith("/") ? path : path + sep;
+  const extension = process.platform === "win32" ? /\.dax$/i : /\.dax$/;
   const files = directory ? readdirSync(path, { recursive: true, withFileTypes: true })
-    .filter(file => file.isFile() && file.name.endsWith(".dax"))
-    .map(file => join(file.parentPath, file.name)).sort() : [path];
+    .filter(file => file.isFile() && extension.test(file.name))
+    .map(file => prefix + join(relative(path, file.parentPath), file.name)).sort() : [path];
   if (!files.length) throw new Error("No .dax files found.");
   const results = files.map(path => ({
     path, analysis: decode<QueryAnalysis>(engine.analyzeQuery(read(path), config, schema)),

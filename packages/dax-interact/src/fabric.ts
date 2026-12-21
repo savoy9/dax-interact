@@ -1,5 +1,5 @@
 import type * as Fabric from "@microsoft/fabric-interaction-manager";
-import type { Field, InteractionRequest, Predicate, Scalar } from "./contracts.js";
+import type { Field, PreparedRequest, Predicate, Scalar } from "./contracts.js";
 
 // Public types stay self-contained when the optional manager is absent.
 type Fields = Readonly<Record<string,
@@ -55,7 +55,7 @@ function validateScalar(input: SetTerm["values"][number], field: Field) {
       (type === "date" && date.getTime() % 86400000 !== 0)) throw new Error(`Invalid ${type} value.`);
 }
 
-export function fromFabric(fields: Fields, input: SemanticSelection | ResolvedTargetInteractions): InteractionRequest {
+export function fromFabric(fields: Fields, input: SemanticSelection | ResolvedTargetInteractions): PreparedRequest {
   function lookup(id: string) {
     if (!Object.hasOwn(fields, id)) throw new Error(`Unknown Fabric field: ${id}`);
     return fields[id];

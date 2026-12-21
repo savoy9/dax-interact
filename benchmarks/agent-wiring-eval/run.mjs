@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -14,7 +14,6 @@ if (Boolean(values["dry-run"]) === Boolean(values.driver))
 const here = import.meta.dirname;
 const repo = resolve(here, "../..");
 const sdk = join(repo, "packages/dax-interact");
-const cli = join(repo, "src/DaxInteract.Cli/bin/Release/net9.0");
 const output = resolve(values.out ?? join(here, "scorecard"));
 
 function trial(arm) {
@@ -38,7 +37,7 @@ function trial(arm) {
     // A separate history keeps the grader, other arm and reference code out of git show.
     for (const file of ["package.json", "tsconfig.json", "index.html", "LICENSE", "src"])
       cpSync(join(here, "fixtures/spaceparts", file), join(seed, file), { recursive: true });
-    writeFileSync(join(seed, ".gitignore"), "node_modules/\ndist/\npublic/dax/\n");
+    writeFileSync(join(seed, ".gitignore"), "node_modules/\ndist/\n");
     const init = (...args) => run("git", args, { cwd: seed, stdio: "pipe" });
     init("init", "-q");
     init("add", ".");
@@ -49,18 +48,17 @@ function trial(arm) {
     cpSync(join(here, "task.md"), join(app, "task.md"));
     cpSync(join(here, `arm-${arm.toLowerCase()}.md`), join(app, "quickstart.md"));
     const install = ["install", "--legacy-peer-deps", "--no-package-lock", "--no-audit", "--no-fund", "--prefer-offline"];
-    if (process.platform === "win32") run("cmd.exe", ["/d", "/c", "npm", ...install]);
-    else run("npm", install);
+    const npm = (args, options) => process.platform === "win32"
+      ? run("cmd.exe", ["/d", "/c", "npm", ...args], options)
+      : run("npm", args, options);
     const env = { ...process.env };
     if (arm === "B") {
-      const pkg = join(app, "node_modules/dax-interact");
-      mkdirSync(pkg, { recursive: true });
-      cpSync(join(sdk, "package.json"), join(pkg, "package.json"));
-      cpSync(join(sdk, "dist"), join(pkg, "dist"), { recursive: true });
-      cpSync(join(sdk, "dist/_framework"), join(app, "public/dax/_framework"), { recursive: true });
-      cpSync(cli, join(temp, "cli"), { recursive: true });
-      env.PATH = join(temp, "cli") + delimiter + process.env.PATH;
+      const tarball = npm(["pack", "--silent", "--pack-destination", temp],
+        { cwd: sdk, stdio: "pipe", encoding: "utf8" }).trim();
+      install.push("--no-save", `../${tarball}`);
+      env.PATH = join(app, "node_modules/.bin") + delimiter + process.env.PATH;
     }
+    npm(install);
 
     check("driver", () => {
       if (values.driver) run(process.execPath, [resolve(values.driver), arm], { env });
@@ -74,11 +72,15 @@ function trial(arm) {
     check("typecheck", () => node("typescript/bin/tsc", "-b"));
     check("build", () => {
       node("vite/bin/vite.js", "build");
-      if (arm === "B" && !existsSync(join(app, "dist/dax/_framework/dotnet.js")))
-        throw new Error("Missing published dotnet.js");
+      if (arm === "B") {
+        const assets = readdirSync(join(app, "dist"), { recursive: true }).filter(name => name.endsWith(".wasm"));
+        const wasm = readFileSync(join(app, "node_modules/dax-interact/dist/dax_interact_wasm_bg.wasm"));
+        if (assets.length !== 1 || !readFileSync(join(app, "dist", assets[0])).equals(wasm))
+          throw new Error("Expected the packaged dax-interact WASM asset in the Vite build.");
+      }
     });
     check("test", () => node("vitest/vitest.mjs", "run"));
-    if (arm === "B") check("check", () => run("dotnet", [join(temp, "cli/dax-interact.dll"), "check", "src/queries"]));
+    if (arm === "B") check("check", () => node("dax-interact/dist/cli.js", "check", "src/queries"));
 
     cpSync(join(here, "holdout/scenario.tsx"), join(app, "holdout.test.tsx"));
     if (values["dry-run"]) {

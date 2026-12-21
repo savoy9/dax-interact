@@ -75,10 +75,11 @@ export interface QueryAnalysis {
 export interface TimingMetrics {
   wasmBootMs: number; schemaWaitMs: number; prepareMs: number; rewriteMs: number; totalMs: number;
 }
+export type PreparedRequest = InteractionRequest & { config?: never };
 export interface PreparedQuery {
   readonly analysis: QueryAnalysis;
   readonly metrics: TimingMetrics;
-  rewrite(request?: InteractionRequest): Promise<RewriteResult>;
+  rewrite(request?: PreparedRequest): Promise<RewriteResult>;
   release(): boolean;
 }
 export interface AppliedStrategy {
