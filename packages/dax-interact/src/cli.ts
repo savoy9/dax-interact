@@ -40,7 +40,8 @@ function decode<T>(raw: string): T {
 function linkTarget(path: string) {
   try { return statSync(path, { throwIfNoEntry: false }); }
   catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ELOOP") return undefined;
+    // Native Path::is_file/is_dir both return false when target metadata is unavailable.
+    if (error instanceof Error && "syscall" in error && error.syscall === "stat") return undefined;
     throw error;
   }
 }

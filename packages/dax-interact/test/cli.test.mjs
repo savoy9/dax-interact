@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -54,6 +54,35 @@ test("check includes linked query files under their visible names", t => {
   if (process.platform !== "win32") symlinkSync("loop.dax", join(root, "loop.dax"));
   assert.deepEqual(JSON.parse(cli(1, "check", root, "--json").stdout).map(row => row.path), [alias]);
 });
+
+test("check skips unavailable symlink targets but still checks accessible queries",
+  { skip: process.platform === "win32" }, t => {
+    const root = mkdtempSync(join(tmpdir(), "dax-unavailable-"));
+    const queries = join(root, "queries"), denied = join(root, "denied");
+    mkdirSync(queries);
+    mkdirSync(denied);
+    t.after(() => {
+      chmodSync(denied, 0o700);
+      rmSync(root, { recursive: true, force: true });
+    });
+    const file = join(queries, "query.dax");
+    writeFileSync(file, 'EVALUATE ROW("A", 1)');
+    symlinkSync(join(file, "child.dax"), join(queries, "unavailable.dax"));
+    if (process.getuid() !== 0) {
+      writeFileSync(join(denied, "private.dax"), "EVALUATE @Missing");
+      symlinkSync(join(denied, "private.dax"), join(queries, "private.dax"));
+      chmodSync(denied, 0);
+      cli(2, "check", denied);
+    }
+    const args = ["check", queries, "--json"];
+    const expected = JSON.parse(cli(0, "check", file, "--json").stdout);
+    if (process.env.DAX_INTERACT_CLI) {
+      const native = spawnSync(process.env.DAX_INTERACT_CLI, args, { encoding: "utf8" });
+      assert.equal(native.status, 0, native.stderr);
+      assert.deepEqual(JSON.parse(native.stdout), expected);
+    }
+    assert.deepEqual(JSON.parse(cli(0, ...args).stdout), expected);
+  });
 
 test("check recurses in order, enforces strict warnings and distinguishes input failures", t => {
   const root = mkdtempSync(join(tmpdir(), "dax-cli-"));
