@@ -1,20 +1,21 @@
 # Glossary — `dax-interact`
 
-Single bounded context for `savoy9/dax-interact`: a standalone, model-aware DAX AST query rewriter, composer, and dev-time linter built on `Semanticus.Dax` (C# core `DaxInteract.Core`, NativeAOT CLI `DaxInteract.Cli`, Browser WASM bridge `DaxInteract.Wasm`, and TypeScript wrapper `dax-interact`).
+The Rust engine, native and Node CLIs, and TypeScript SDK share one vocabulary for analyzing and rewriting DAX queries in response to visual interactions.
 
 Use these terms consistently across issues, PRs, diagnostics, code, and tests. Avoid drifting to informal synonyms.
 
 ## Core concepts
 
 ### Canonical Interaction IR (`InteractionRequest`)
-The normalized, language-neutral JSON contract describing filters, highlights, parameters, sorting, and pagination passed between the TypeScript SDK, CLI, WASM bridge, and `DaxInteract.Core`. It is a lossless superset of `@microsoft/fabric-interaction-manager` (`SemanticSelection` / `ResolvedTargetInteractions`).
+The normalized JSON contract for filters, highlights, parameters, sorting, and pagination shared by the engine and its callers. It is a lossless superset of `@microsoft/fabric-interaction-manager` (`SemanticSelection` / `ResolvedTargetInteractions`).
 - *Avoid*: "filter bag", "slicer payload".
 
 ### Model Schema (`ModelSchema`)
 Compact semantic model metadata describing tables, columns (including `SortByColumn` and data types), active/bi-directional relationships, measures, and model collation / `caseSensitive` behavior. Hydrated from `INFO.VIEW.TABLES()`, `INFO.VIEW.COLUMNS()`, `INFO.VIEW.RELATIONSHIPS()`, and `INFO.VIEW.MEASURES()` or loaded from a cached JSON snapshot. When absent, the engine falls back to **syntax-only mode** and reports `degraded` rewrites.
 
-### Prepared Query (`PreparedQueryRegistry` / Handle)
-A parsed `Semanticus.Dax` lossless AST paired with its cached structural analysis plan and immutable binding configuration, referenced by an opaque handle returned by `prepareQuery` and reused by `rewritePrepared` (and released via `release`). Enables sub-2 ms warm Time-to-Query without reparsing base DAX on each interaction.
+### Prepared Query (`PreparedQuery`)
+A query template with fixed bindings and reusable analysis, owned by one client. Each rewrite supplies new interaction state. Releasing the prepared query ends its use; disposing the client ends all its prepared queries.
+- *Avoid*: "global handle".
 
 ### Time-to-Query (TTQ)
 End-to-end latency from a user interaction to producing the rewritten DAX string (excluding semantic model query execution). Measured across WASM boot/preload, schema wait, query preparation, and warm rewrite phases.

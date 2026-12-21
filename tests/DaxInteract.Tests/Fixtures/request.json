@@ -1,5 +1,0 @@
-{
-  "filters": [
-    {"kind":"set","column":{"table":"Account","column":"Account Type"},"values":["Key Account"]}
-  ]
-}

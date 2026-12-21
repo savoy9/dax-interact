@@ -20,7 +20,9 @@ Import the SDK directly from a page, module worker or Node. Vite 6–8 require n
 
 See the [minimal Vite app](test/vite) for a parameterized rewrite. The browser test uses an installed Google Chrome via `playwright-core` and runs the app in development and static preview at `/` and `/demo/`.
 
-To build from source, install Rust stable, `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version 0.2.130 --locked`. Run `npm install`, `npm run build`, `npm run typecheck` and `npm test` in this package. The build generates the WASM declarations before compiling TypeScript.
+To build from source, install Rust stable, `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version 0.2.130 --locked`. Run `npm install`, `npm run build`, `npm run typecheck` and `npm test` in this package. The locked Cargo build generates the WASM module; wasm-bindgen generates its ESM glue and declarations before TypeScript compilation.
+
+For native comparisons, run `cargo build --release --locked -p dax-interact-cli` at the workspace root and set `DAX_INTERACT_CLI` to the absolute path of `target/release/dax-interact` (`.exe` on Windows) before `npm test`. CI requires this path. The native CLI and the WASM bridge share the Rust core; the SDK also checks independent reference outputs.
 
 If WebAssembly streaming fails on a static host, inspect the `.wasm` requests in the browser's Network panel. Check for HTTP 200 and `Content-Type: application/wasm`. A `text/html` response often means an SPA fallback returned `index.html` instead of the asset: check the deployment base and serve static files before the fallback. For `application/octet-stream`, configure the host's `.wasm` MIME mapping.
 

@@ -1,14 +1,16 @@
 # dax-interact
 
-`DaxInteract.Core` rewrites a single DAX `EVALUATE` for interactive Fabric / Rayfin visuals. It does not execute queries. `dax-interact` runs the same analyzer and rewriter from the command line.
+`dax-interact` rewrites a single DAX `EVALUATE` for interactive Fabric / Rayfin visuals. It does not execute queries. The native CLI and the TypeScript SDK's WASM engine share `dax-interact-core`, built on [dax-core v0.1.0](https://github.com/savoy9/DaxParse-RS/tree/v0.1.0). Keep `Cargo.lock` committed and build with `--locked`.
 
-## Quick start (PowerShell, .NET 9 SDK)
+## Native CLI quick start (PowerShell, Rust stable)
 
 ```powershell
-dotnet build -c Release
-dotnet test -c Release
-$f = 'tests\DaxInteract.Tests\Fixtures'
-$cli = 'src\DaxInteract.Cli\bin\Release\net9.0\dax-interact.exe'
+cargo fmt --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked -p dax-interact-cli
+$f = 'crates\dax-interact-core\tests\fixtures'
+$cli = (Resolve-Path '.\target\release\dax-interact.exe').Path
 & $cli check $f --schema "$f\schema.json" --json
 & $cli rewrite "$f\invoice-lines.dax" --request "$f\sort.json" --schema "$f\schema.json" --json
 & $cli bench "$f\04-round-2.dax" --request "$f\request.json" --schema "$f\schema.json" --iterations 1000
@@ -16,49 +18,48 @@ $cli = 'src\DaxInteract.Cli\bin\Release\net9.0\dax-interact.exe'
 
 `check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. All commands accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution.
 
-The local feed in `NuGet.Config` contains the unmodified MIT-licensed [Semanticus.Dax 0.15.0 release](https://github.com/tenfingerseddy/dax-parser/releases/tag/v0.15.0) by Kane Snyder and its SHA256SUMS; other packages resolve from your configured NuGet sources (`nuget.org` by default). Core targets net8.0 with AOT and trim analyzers. Publishing the net9.0 CLI with `dotnet publish src\DaxInteract.Cli -c Release -r win-x64 -p:PublishAot=true` requires the Visual Studio C++ desktop workload.
-
 ## Browser WASM and TypeScript
 
-See the [ESM package guide](packages/dax-interact/README.md) for Vite packaging, manual deployment, Fabric integration, schema hydration and build checks. Build the solution in Release first to include CLI parity in the Node tests. The Vite browser test uses locally installed Google Chrome. The .NET 9 WebAssembly SDK restores the browser runtime from NuGet; the managed assemblies are fully trimmed, without native relinking or AOT. No global `wasm-tools` installation is needed.
+The [ESM package](packages/dax-interact/README.md) bundles one WASM asset for browsers, workers and Node, including `npx dax-interact`. Vite needs no plugin. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
+
+For source builds, use Node 22.3+ and match the wasm-bindgen CLI to `Cargo.lock`. Continue from the native build above so SDK tests can compare against the native executable. Browser tests require Google Chrome.
 
 The [SpaceParts agent-wiring benchmark](benchmarks/agent-wiring-eval/README.md) exercises marker splicing and AST rewriting in isolated Vite apps without Fabric credentials.
 
 ```powershell
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+$env:DAX_INTERACT_CLI = $cli
 Set-Location packages\dax-interact
 npm install
-npm run typecheck
 npm run build
+npm run typecheck
 npm test
 npm run bench
 ```
 
-On Windows with Node 22.24.0 and SDK 9.0.321, a local-file cold `preload()` took 139.0 ms, excluding network transfer and first query preparation. The runtime and managed assets totaled 5,337,092 bytes raw, 2,079,386 gzip and 1,705,720 Brotli (compressed per file). After 200 warm-ups on a separate query, each fixture ran a first block of 100 prepared cross-filter calls, then six blocks of 100 with rotating fixture order. Wall-clock p95s include JS/JSON interop and output validation:
-
-| SpaceParts fixture | First block p95 (ms) | Steady p95 (ms) |
-| --- | ---: | ---: |
-| 02-pbi-style | 4.927 | 2.093 |
-| 03-round-1 | 2.478 | 1.351 |
-| 04-round-2 | 2.418 | 1.347 |
-| invoice-kpis | 1.165 | 0.728 |
-| invoice-lines | 2.425 | 1.562 |
-| nonvisual-grain | 2.107 | 1.675 |
-
-The steady-state 2 ms target was missed on `02-pbi-style`. These are measurements, not guarantees; run the benchmark on your target hardware.
+`npm run bench` measures local cold preload and first-block and steady prepared rewrite p95 across the six SpaceParts templates. Run it on your target hardware.
 
 ## Integration
 
-```csharp
-var registry = new PreparedQueryRegistry(maxEntries: 256); // Default; oldest registration evicted first.
-var prepared = registry.PrepareQuery(dax, config, schema);
-var result = registry.RewritePrepared(prepared.Handle, interaction);
-// Reuse this handle for subsequent interactions; never execute a refused result.
-registry.Release(prepared.Handle);
+```ts
+import { DaxClient } from "dax-interact";
+
+const client = new DaxClient({ schema });
+const prepared = await client.prepare({ dax, parameters });
+try {
+  const result = await prepared.rewrite(request);
+  if (result.status === "refused") throw new Error(JSON.stringify(result.diagnostics));
+  // Pass result.dax to your connector.
+} finally {
+  prepared.release();
+  client.dispose();
+}
 ```
 
-Use `DaxInteract.Core` and `JsonSerializer.Deserialize(json, DaxJsonContext.Default.InteractionRequest)`. Supply config at preparation, not on each handle reuse. Treat prepared metadata and configuration as immutable. `DaxRewriter.Rewrite(dax, request, schema)` accepts embedded `config` for one-shot calls. `ModelSchema.FromInfoViews` takes four JSON arrays of row objects (tables, columns, relationships, measures), optionally wrapped in `table`/`rows`. Bracketed field names are accepted. Supply the model's `caseSensitive` flag explicitly; default is false. Without schema, analysis is syntax-only and successful rewrites report `degraded`.
+Reuse the prepared query across interactions and dispose the client only on teardown. Supply bindings at preparation, not on prepared rewrites. For one-shot calls use `client.rewrite(dax, request)` with optional `request.config`. The Rust core's `build_schema_from_info_views` takes four JSON strings of row arrays (tables, columns, relationships, measures), optionally wrapped in `table`/`rows`. Bracketed field names are accepted. Supply the model's `caseSensitive` flag explicitly; the SDK defaults to false. Without schema, analysis is syntax-only and successful engine rewrites report `degraded`.
 
-Use `interaction with { Explain = true }` to collect placement, binding, reset and highlight decisions for one rewrite. Share only `result.Explanation` (`Decisions` or the human-readable `Summary`), not the surrounding result, which can contain DAX and identifiers. See the [SDK example and decision fields](packages/dax-interact/README.md#browser-setup). Tracing is off by default.
+Set `explain: true` on a request to collect placement, binding, reset and highlight decisions for one rewrite. Share only `result.explanation` (`decisions` or the human-readable `summary`), not the surrounding result, which can contain DAX and identifiers. See the [SDK example and decision fields](packages/dax-interact/README.md#browser-worker-and-node-setup). Tracing is off by default.
 
 ### Request example
 
@@ -96,8 +97,8 @@ For `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Acc
 
 ### Suggest bindings at authoring time
 
-`QueryAnalyzer.SuggestBindings(dax, config, schema)` returns `Suggestions` and `Diagnostics` without changing the query or configuration. Each suggestion includes the parameter `Name` (without `@`), a proposed `Binding`, `Evidence`, all placeholder `Spans` and a `Reason`. Only a direct `TREATAS(@Types, 'Account'[Account Type])` or a comparison between a qualified column and a placeholder (either order) is eligible. Repeated uses must agree on kind and field. Existing bindings are checked, not replaced.
+`await client.suggestBindings(query)` returns `suggestions` and `diagnostics` without changing the query or configuration. Each suggestion includes the parameter `name` (without `@`), a proposed `binding`, `evidence`, all placeholder `spans` and a `reason`. Only a direct `TREATAS(@Types, 'Account'[Account Type])` or a comparison between a qualified column and a placeholder (either order) is eligible. Repeated uses must agree on kind and field. Existing bindings are checked, not replaced.
 
 For authored bindings, the type check treats `number`, `int64`, `double`, `decimal` and `currency` as one family, and `date`, `datetime` and `Date/Time` as another. Suggestions retain the model's specific type.
 
-`schemaConfirmed` requires a unique model column with a known type. With no schema or an unknown type, `syntaxOnly` omits the type. Missing or ambiguous columns and unsupported uses yield diagnostics instead of proposals. Review the evidence and explicitly copy approved bindings into `QueryConfig.Parameters` before preparation. Choose any default, empty-selection behavior and filter policy yourself. [TypeScript example](packages/dax-interact/README.md#suggest-bindings-at-authoring-time).
+`schemaConfirmed` requires a unique model column with a known type. With no schema or an unknown type, `syntaxOnly` omits the type. Missing or ambiguous columns and unsupported uses yield diagnostics instead of proposals. Review the evidence and explicitly copy approved bindings into the query's `parameters` before preparation. Choose any default, empty-selection behavior and filter policy yourself. [TypeScript example](packages/dax-interact/README.md#suggest-bindings-at-authoring-time).

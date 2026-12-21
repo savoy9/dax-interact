@@ -4,7 +4,7 @@ How the engineering skills should consume `savoy9/dax-interact`'s domain documen
 
 ## Bounded context
 
-`savoy9/dax-interact` uses a **single-context** layout for one bounded context: **`dax-interact`** — a model-aware DAX AST query rewriter, composer, and dev-time linter built on `Semanticus.Dax` with a NativeAOT-compatible C# core and CLI (`DaxInteract.Core`, `DaxInteract.Cli`), a Browser WASM bridge (`DaxInteract.Wasm`), and a TypeScript ESM wrapper (`packages/dax-interact`).
+`savoy9/dax-interact` uses a **single-context** layout: the Rust core, native CLI, WASM bridge, TypeScript SDK and Node CLI share the same DAX interaction vocabulary.
 
 ## Before exploring, read these
 
@@ -28,9 +28,8 @@ Single-context repo layout:
 │       ├── domain.md
 │       ├── issue-tracker.md
 │       └── triage-labels.md
-├── src/
-├── packages/
-└── tests/
+├── crates/
+└── packages/
 ```
 
 ## Use the glossary's vocabulary
