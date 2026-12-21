@@ -1,4 +1,7 @@
-use serde_json::{Value, json};
+use serde::Deserializer;
+use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+use serde_json::{Value, json, value::RawValue};
+use std::fmt;
 
 pub fn timing(prepare: f64, rewrite: f64) -> Value {
     json!({
@@ -50,7 +53,7 @@ pub fn raw_number(v: &Value) -> Option<&str> {
 }
 
 pub fn read_json(raw: &str, kind: &str) -> Result<Value, String> {
-    let mut v: Value = serde_json::from_str(raw).map_err(|e| {
+    let v = read_value(raw, 0, matches!(kind, "request" | "config")).map_err(|e| {
         // serde_json decodes escaped UTF-16 eagerly; normalize lone-surrogate errors cleanly.
         let message = e.to_string();
         if !message.contains("hex escape") && !message.contains("surrogate") {
@@ -77,215 +80,92 @@ pub fn read_json(raw: &str, kind: &str) -> Result<Value, String> {
         return Err("Expected a non-null document.".into());
     }
     validate_contract(&v, kind)?;
-    if matches!(kind, "request" | "config") {
-        preserve_raw_numbers(raw, &mut v);
-    }
     Ok(v)
 }
 
-fn preserve_raw_numbers(raw: &str, v: &mut Value) {
-    let mut cursor = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    walk_json(&mut cursor, v);
-}
-
-fn skip_ws(s: &mut &str) {
-    *s = s.trim_start_matches([' ', '\t', '\r', '\n']);
-}
-
-fn scan_json_string<'a>(s: &mut &'a str) -> Option<&'a str> {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'"') {
-        return None;
-    }
-    let mut i = 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'"' => {
-                let tok = &s[..=i];
-                *s = &s[i + 1..];
-                return Some(tok);
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn scan_json_token<'a>(s: &mut &'a str) -> &'a str {
-    let end = s
-        .bytes()
-        .position(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}' | b':'))
-        .unwrap_or(s.len());
-    let tok = &s[..end];
-    *s = &s[end..];
-    tok
-}
-
-fn skip_json_value(s: &mut &str) {
-    skip_ws(s);
-    match s.as_bytes().first() {
-        Some(b'"') => {
-            let _ = scan_json_string(s);
-        }
-        Some(b'[') => {
-            *s = &s[1..];
-            skip_ws(s);
-            if s.starts_with(']') {
-                *s = &s[1..];
-                return;
-            }
-            loop {
-                skip_json_value(s);
-                skip_ws(s);
-                if s.starts_with(',') {
-                    *s = &s[1..];
-                } else {
-                    if s.starts_with(']') {
-                        *s = &s[1..];
-                    }
-                    break;
-                }
-            }
-        }
-        Some(b'{') => {
-            *s = &s[1..];
-            skip_ws(s);
-            if s.starts_with('}') {
-                *s = &s[1..];
-                return;
-            }
-            loop {
-                skip_ws(s);
-                let _ = scan_json_string(s);
-                skip_ws(s);
-                if s.starts_with(':') {
-                    *s = &s[1..];
-                }
-                skip_json_value(s);
-                skip_ws(s);
-                if s.starts_with(',') {
-                    *s = &s[1..];
-                } else {
-                    if s.starts_with('}') {
-                        *s = &s[1..];
-                    }
-                    break;
-                }
-            }
-        }
-        _ => {
-            let _ = scan_json_token(s);
-        }
+fn escape_number_object(map: &mut serde_json::Map<String, Value>) {
+    if map.len() == 1 && map.contains_key(RAW_NUMBER_KEY) {
+        map.insert("\0user".into(), Value::Null);
     }
 }
 
-fn walk_json(s: &mut &str, v: &mut Value) {
-    skip_ws(s);
-    match s.as_bytes().first() {
-        Some(b'"') => {
-            let _ = scan_json_string(s);
+// Value callers must cross the same boundary as JSON callers: an object never
+// acquires the identity of a numeric token, even if it copies our internal tag.
+pub fn input_value(v: &Value) -> Value {
+    match v {
+        Value::Array(items) => Value::Array(items.iter().map(input_value).collect()),
+        Value::Object(map) => {
+            let mut map = map
+                .iter()
+                .map(|(k, v)| (k.clone(), input_value(v)))
+                .collect();
+            escape_number_object(&mut map);
+            Value::Object(map)
         }
-        Some(b'[') => {
-            *s = &s[1..];
-            skip_ws(s);
-            if s.starts_with(']') {
-                *s = &s[1..];
-                return;
+        _ => v.clone(),
+    }
+}
+
+fn read_value(raw: &str, depth: usize, preserve_numbers: bool) -> serde_json::Result<Value> {
+    let raw = raw.trim_matches([' ', '\t', '\r', '\n']);
+    let container = matches!(raw.as_bytes().first(), Some(b'{' | b'['));
+    if !container {
+        let value: Value = serde_json::from_str(raw)?;
+        return Ok(match &value {
+            Value::Number(n) if preserve_numbers && n.as_str() != raw => {
+                json!({ RAW_NUMBER_KEY: raw })
             }
-            if let Value::Array(items) = v {
-                for item in items.iter_mut() {
-                    walk_json(s, item);
-                    skip_ws(s);
-                    if s.starts_with(',') {
-                        *s = &s[1..];
-                    }
-                }
-                skip_ws(s);
-                if s.starts_with(']') {
-                    *s = &s[1..];
-                }
-            }
+            _ => value,
+        });
+    }
+    // RawValue skips nested containers without using serde_json's recursion
+    // budget. Carry its default 128-level budget across the borrowed subvalues.
+    if depth >= 127 {
+        return Err(serde_json::Error::custom("recursion limit exceeded"));
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let value = deserializer.deserialize_any(Container {
+        depth: depth + 1,
+        preserve_numbers,
+    })?;
+    deserializer.end()?;
+    Ok(value)
+}
+
+struct Container {
+    depth: usize,
+    preserve_numbers: bool,
+}
+
+impl<'de> Visitor<'de> for Container {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("a JSON object or array")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Value, M::Error> {
+        let mut map = serde_json::Map::new();
+        while let Some((key, raw)) = access.next_entry::<String, &RawValue>()? {
+            // Decode each occurrence independently, then replace it atomically.
+            // This also validates strings in discarded duplicate properties.
+            let value = read_value(raw.get(), self.depth, self.preserve_numbers)
+                .map_err(M::Error::custom)?;
+            map.insert(key, value);
         }
-        Some(b'{') => {
-            *s = &s[1..];
-            skip_ws(s);
-            if s.starts_with('}') {
-                *s = &s[1..];
-                return;
-            }
-            if let Value::Object(map) = v {
-                loop {
-                    skip_ws(s);
-                    let Some(raw_key) = scan_json_string(s) else {
-                        break;
-                    };
-                    skip_ws(s);
-                    if s.starts_with(':') {
-                        *s = &s[1..];
-                    }
-                    let decoded: Option<String> = serde_json::from_str(raw_key).ok();
-                    if let Some(child) = decoded.as_deref().and_then(|k| map.get_mut(k)) {
-                        skip_ws(s);
-                        let matches_shape = match (s.as_bytes().first(), &*child) {
-                            (Some(b'{'), Value::Object(_)) => true,
-                            (Some(b'['), Value::Array(_)) => true,
-                            (Some(b'"'), Value::String(_)) => true,
-                            (Some(b'-' | b'0'..=b'9'), Value::Number(_)) => true,
-                            (Some(b'-' | b'0'..=b'9'), Value::Object(_))
-                                if raw_number(child).is_some() =>
-                            {
-                                true
-                            }
-                            (Some(b't' | b'f'), Value::Bool(_)) => true,
-                            (Some(b'n'), Value::Null) => true,
-                            _ => false,
-                        };
-                        if matches_shape {
-                            walk_json(s, child);
-                        } else {
-                            skip_json_value(s);
-                        }
-                    } else {
-                        skip_json_value(s);
-                    }
-                    skip_ws(s);
-                    if s.starts_with(',') {
-                        *s = &s[1..];
-                    } else {
-                        if s.starts_with('}') {
-                            *s = &s[1..];
-                        }
-                        break;
-                    }
-                }
-                if map.len() == 1 && map.contains_key(RAW_NUMBER_KEY) {
-                    map.insert("\0user".into(), Value::Null);
-                }
-            }
+        escape_number_object(&mut map);
+        Ok(Value::Object(map))
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut access: S) -> Result<Value, S::Error> {
+        let mut values = Vec::new();
+        while let Some(raw) = access.next_element::<&RawValue>()? {
+            values.push(
+                read_value(raw.get(), self.depth, self.preserve_numbers)
+                    .map_err(S::Error::custom)?,
+            );
         }
-        Some(b'-' | b'0'..=b'9') => {
-            let tok = scan_json_token(s);
-            if let Value::Number(n) = v
-                && n.as_str() == tok
-            {
-                return;
-            }
-            if v.is_number() || raw_number(v).is_some() {
-                if let Ok(n) = serde_json::from_str::<serde_json::Number>(tok)
-                    && n.as_str() == tok
-                {
-                    *v = Value::Number(n);
-                } else {
-                    let mut m = serde_json::Map::with_capacity(1);
-                    m.insert(RAW_NUMBER_KEY.into(), Value::String(tok.to_owned()));
-                    *v = Value::Object(m);
-                }
-            }
-        }
-        _ => {
-            let _ = scan_json_token(s);
-        }
+        Ok(Value::Array(values))
     }
 }
 
@@ -363,4 +243,31 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_raw_values_retain_the_json_recursion_limit() {
+        for depth in [126, 127, 128, 129] {
+            let raw = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            let expected = serde_json::from_str::<Value>(&raw);
+            assert_eq!(expected.is_ok(), read_json(&raw, "json").is_ok(), "{depth}");
+        }
+    }
+
+    #[test]
+    fn borrowed_raw_values_still_validate_discarded_duplicates_and_trailing_input() {
+        for raw in [
+            r#"{"N":"\ud800","N":1}"#,
+            r#"{"N":{"\ud800":0},"N":1}"#,
+            r#"{"N":[1,],"N":1}"#,
+            r#"{"N":1} false"#,
+            "\u{a0}{\"N\":1}",
+        ] {
+            assert!(read_json(raw, "json").is_err(), "{raw}");
+        }
+    }
 }

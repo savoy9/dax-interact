@@ -63,6 +63,7 @@ dependencies = [
  "chrono",
  "dax-core",
  "indexmap",
+ "serde",
  "serde_json",
  "sha2",
 ]

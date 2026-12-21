@@ -1419,3 +1419,151 @@ fn raw_json_numeric_tokens_preserve_exponent_form() {
     let spoof = parse_json(&rewrite(r#"EVALUATE ROW("X", @N)"#, spoof_req, None));
     assert_eq!("refused", spoof["status"], "{spoof}");
 }
+
+#[test]
+fn round2_duplicate_properties_keep_winning_values_and_numeric_spelling() {
+    let dax = r#"EVALUATE CALCULATETABLE(ROW("N", @N), TREATAS(@P, 'T'[X]))"#;
+    let config = r#"{"parameters":{"P":{"kind":"filterValues","column":{"table":"T","column":"X"}},"N":{"kind":"scalar","default":0}}}"#;
+    let registry = PreparedQueryRegistry::default();
+    let prepared = parse_json(&registry.prepare_query(Some(dax), Some(config), None));
+    let handle = prepared["handle"].as_i64().unwrap() as i32;
+    for (duplicate, expected_dax, expected_hash) in [
+        (
+            r#"{"parameters":{"P":[1,2],"P":[3]}}"#,
+            r#"EVALUATE CALCULATETABLE(ROW("N", 0), TREATAS({ 3 }, 'T'[X]))"#,
+            "B84FE6C3E9155106BED8FAA40B48D8A8F03C871AD08543A8456ADAFBDA424EE7",
+        ),
+        (
+            r#"{"parameters":{"P":[1],"P":[2,3]}}"#,
+            r#"EVALUATE CALCULATETABLE(ROW("N", 0), TREATAS({ 2, 3 }, 'T'[X]))"#,
+            "9FC8962A20546FBF3F5B3F421699DD0816BC056F5A8CF669C6B58F0D5B827C6D",
+        ),
+        (
+            r#"{"parameters":{"P":[1,2],"P":[1E3],"N":2E3}}"#,
+            r#"EVALUATE CALCULATETABLE(ROW("N", 2E3), TREATAS({ 1E3 }, 'T'[X]))"#,
+            "DB19713ED3A3D32EAB253090D1C8521329E0AF57076977238EC96587278DCAE1",
+        ),
+    ] {
+        for result in [
+            parse_json(&registry.rewrite_prepared(handle, duplicate)),
+            parse_json(&rewrite(
+                dax,
+                &format!(r#"{{"config":{config},{}"#, &duplicate[1..]),
+                None,
+            )),
+        ] {
+            assert_ne!("refused", result["status"], "{result}");
+            assert_eq!(expected_dax, result["dax"], "{duplicate}");
+            assert_eq!(expected_hash, result["stateHash"], "{duplicate}");
+        }
+    }
+
+    let config = r#"{"parameters":{"N":{"kind":"scalar","default":[1,2],"default":1E3},"M":{"kind":"scalar","default":2E3}}}"#;
+    let dax = r#"EVALUATE ROW("N", @N, "M", @M)"#;
+    let prepared = parse_json(&registry.prepare_query(Some(dax), Some(config), None));
+    for result in [
+        parse_json(&registry.rewrite_prepared(prepared["handle"].as_i64().unwrap() as i32, "{}")),
+        parse_json(&rewrite(dax, &format!(r#"{{"config":{config}}}"#), None)),
+    ] {
+        assert_eq!(r#"EVALUATE ROW("N", 1E3, "M", 2E3)"#, result["dax"]);
+        assert_eq!(
+            "91A99CFD6349672CA40169C6A51587E1D4943C66B5CE63E48A2CD563FE0AF100",
+            result["stateHash"]
+        );
+    }
+}
+
+#[test]
+fn round2_marker_objects_remain_objects_at_string_boundaries() {
+    let dax = r#"EVALUATE ROW("N", @N)"#;
+    let config = r#"{"parameters":{"N":{"kind":"scalar"}}}"#;
+    let registry = PreparedQueryRegistry::default();
+    let prepared = parse_json(&registry.prepare_query(Some(dax), Some(config), None));
+    let handle = prepared["handle"].as_i64().unwrap() as i32;
+    for marker in [
+        r#"{"\u0000dax_raw_number":"1E3"}"#,
+        r#"{"$serde_json::private::Number":"1E3"}"#,
+    ] {
+        let request = format!(r#"{{"parameters":{{"Unused":[1,2],"Unused":[3],"N":{marker}}}}}"#);
+        let defaults =
+            format!(r#"{{"parameters":{{"N":{{"kind":"scalar","default":{marker}}}}}}}"#);
+        let default_plan = parse_json(&registry.prepare_query(Some(dax), Some(&defaults), None));
+        for result in [
+            parse_json(&rewrite(
+                dax,
+                &format!(r#"{{"config":{config},{}"#, &request[1..]),
+                None,
+            )),
+            parse_json(&registry.rewrite_prepared(handle, &request)),
+            parse_json(
+                &registry.rewrite_prepared(default_plan["handle"].as_i64().unwrap() as i32, "{}"),
+            ),
+            parse_json(&rewrite(dax, &format!(r#"{{"config":{defaults}}}"#), None)),
+        ] {
+            assert_eq!("refused", result["status"], "{marker}: {result}");
+            assert!(has_diag(&result, "DAXR2001_INVALID_REQUEST"), "{result}");
+            assert!(result.get("dax").is_none(), "{result}");
+        }
+    }
+}
+
+#[test]
+fn round2_marker_objects_remain_objects_at_value_boundary() {
+    let dax = r#"EVALUATE ROW("N", @N)"#;
+    for key in ["\0dax_raw_number", "$serde_json::private::Number"] {
+        let mut object = serde_json::Map::new();
+        object.insert(key.into(), json!("1E3"));
+        let marker = Value::Object(object);
+        for request in [
+            json!({
+                "config":{"parameters":{"N":{"kind":"scalar"}}},
+                "parameters":{"N":marker}
+            }),
+            json!({"config":{"parameters":{"N":{"kind":"scalar","default":marker}}}}),
+        ] {
+            let result = dax_interact_core::rewrite_value(dax, &request, &Value::Null).unwrap();
+            assert_eq!("refused", result["status"], "{key}: {result}");
+            assert!(has_diag(&result, "DAXR2001_INVALID_REQUEST"), "{result}");
+            assert!(result.get("dax").is_none(), "{result}");
+        }
+    }
+    for (number, literal) in [(json!(1000), "1000"), (parse_json("1E3"), "1e+3")] {
+        let request = json!({
+            "config":{"parameters":{"N":{"kind":"scalar"}}},
+            "parameters":{"N":number}
+        });
+        let result = dax_interact_core::rewrite_value(dax, &request, &Value::Null).unwrap();
+        assert_eq!(format!(r#"EVALUATE ROW("N", {literal})"#), result["dax"]);
+    }
+}
+
+#[test]
+fn round2_greek_iota_subscript_uses_simple_case_mapping() {
+    for (lower, upper) in [
+        ("ᾀ", "ᾈ"),
+        ("ᾇ", "ᾏ"),
+        ("ᾐ", "ᾘ"),
+        ("ᾗ", "ᾟ"),
+        ("ᾠ", "ᾨ"),
+        ("ᾧ", "ᾯ"),
+        ("ᾳ", "ᾼ"),
+        ("ῃ", "ῌ"),
+        ("ῳ", "ῼ"),
+    ] {
+        let schema = json!({
+            "tables":[{"name":lower}],
+            "columns":[{"table":lower,"name":lower,"dataType":"int64"}],
+            "relationships":[],
+            "measures":[]
+        });
+        let result = run_rewrite(
+            &format!("EVALUATE VALUES('{upper}'[{upper}])"),
+            &json!({"filters":[{
+                "kind":"set", "column":{"table":upper,"column":upper}, "values":[1]
+            }]}),
+            Some(&schema),
+        );
+        assert_eq!("ok", result["status"], "{lower}/{upper}: {result}");
+        assert_eq!(1, result["appliedStrategy"]["injectedSites"]);
+    }
+}

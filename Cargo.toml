@@ -11,5 +11,6 @@ publish = false
 dax-core = { git = "https://github.com/savoy9/DaxParse-RS.git", tag = "v0.1.0" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 indexmap = "2"
-serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision", "raw_value"] }
 sha2 = "0.10"

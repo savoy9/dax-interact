@@ -31,6 +31,18 @@ pub(crate) fn key(s: &str) -> String {
     for c in s.chars() {
         if c.is_ascii() {
             out.push(c.to_ascii_uppercase());
+        } else if let Some(upper) = match c {
+            '\u{1f80}'..='\u{1f87}' | '\u{1f90}'..='\u{1f97}' | '\u{1fa0}'..='\u{1fa7}' => {
+                char::from_u32(c as u32 + 8)
+            }
+            '\u{1fb3}' => Some('\u{1fbc}'),
+            '\u{1fc3}' => Some('\u{1fcc}'),
+            '\u{1ff3}' => Some('\u{1ffc}'),
+            _ => None,
+        } {
+            // Unicode simple uppercase retains the iota subscript in these
+            // Greek pairs; full uppercase instead expands it to a second letter.
+            out.push(upper);
         } else {
             let mut upper = c.to_uppercase();
             match (upper.next(), upper.next()) {
@@ -244,7 +256,12 @@ pub fn analyze_value(dax: &str, config: &Value, schema: &Value) -> Result<Value,
     if !schema.is_null() {
         contracts::validate_contract(schema, "schema")?;
     }
-    Ok(Plan::new(dax.to_owned(), config, schema)?.analysis)
+    Ok(Plan::new(
+        dax.to_owned(),
+        &contracts::input_value(config),
+        &contracts::input_value(schema),
+    )?
+    .analysis)
 }
 
 /// Convenience wrapper for callers that already hold `serde_json::Value` documents.
@@ -255,7 +272,11 @@ pub fn suggest_bindings_value(dax: &str, config: &Value, schema: &Value) -> Resu
     if !schema.is_null() {
         contracts::validate_contract(schema, "schema")?;
     }
-    suggestions::suggest(dax.to_owned(), config, schema)
+    suggestions::suggest(
+        dax.to_owned(),
+        &contracts::input_value(config),
+        &contracts::input_value(schema),
+    )
 }
 
 /// Convenience wrapper for callers that already hold `serde_json::Value` documents.
@@ -264,9 +285,10 @@ pub fn rewrite_value(dax: &str, request: &Value, schema: &Value) -> Result<Value
     if !schema.is_null() {
         contracts::validate_contract(schema, "schema")?;
     }
-    let mut request = request.clone();
+    let mut request = contracts::input_value(request);
+    let schema = contracts::input_value(schema);
     let start = Instant::now();
-    let plan = Plan::new(dax.to_owned(), &request["config"], schema)?;
+    let plan = Plan::new(dax.to_owned(), &request["config"], &schema)?;
     request["config"] = Value::Null;
     Ok(run(&plan, &request, elapsed_ms(start)))
 }
