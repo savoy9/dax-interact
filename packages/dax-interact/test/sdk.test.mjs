@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { compileDaxFilters, resolveInteractionConfiguration } from "@microsoft/fabric-interaction-manager";
 import { DaxClient, defineInteractiveQuery, fromCachedSchema, fromFabric, checkQueries, suggestBindings } from "dax-interact";
 import { checkFiles, daxPlugin } from "dax-interact/build";
+import { createEngine } from "../dist/engine.js";
 import { queries, fields, set, account, source, request, schema, read, path } from "./fixtures.mjs";
 
 const kpi = 'EVALUATE ROW("Sales", [Net sales EUR])';
@@ -44,9 +45,9 @@ test("explanation is opt-in per call, including prepared rewrites and cold bypas
     assert.equal(bypass.dax, kpi);
     assert.equal(bypass.metrics.wasmBootMs, 0);
     assert.deepEqual(bypass.explanation.decisions, []);
-    const { handle } = await client.prepare(parameterized);
-    const plain = await client.rewrite(handle, request);
-    const traced = await client.rewrite(handle, { ...request, explain: true });
+    const prepared = await client.prepare(parameterized);
+    const plain = await prepared.rewrite(request);
+    const traced = await prepared.rewrite({ ...request, explain: true });
     assert.equal(traced.status, "ok");
     assert.equal("explanation" in plain, false);
     assert.equal(traced.dax, plain.dax);
@@ -54,13 +55,14 @@ test("explanation is opt-in per call, including prepared rewrites and cold bypas
     assert.deepEqual(traced.appliedStrategy, plain.appliedStrategy);
     assert.equal(traced.explanation.decisions[0].role, "filterValues");
     assert.doesNotMatch(JSON.stringify(traced.explanation), /Account|Types|Sales|Retail/i);
-    assert.equal((await client.rewrite(handle, { ...request, explain: false })).explanation, undefined);
+    assert.equal((await prepared.rewrite({ ...request, explain: false })).explanation, undefined);
   } finally { client.dispose(); }
 });
 
 test("cold bypass cannot touch WASM, even for build-expanded defaults", async () => {
   const seen = [];
-  const client = new DaxClient({ runtimeUrl: "file:///missing.js", onMetrics: m => seen.push(m) });
+  const client = new DaxClient({ onMetrics: m => seen.push(m) });
+  client.preload = () => assert.fail("unexpected preload");
   for (const dax of Object.values(queries)) {
     const result = await client.rewrite(dax, { filters: [], highlights: [] });
     assert.equal(result.dax, dax);
@@ -87,19 +89,19 @@ test("SpaceParts: Fabric filter, paired highlights, handle reuse, disposal and t
   for (const { path, analysis } of checks) {
     assert.equal(analysis.tier, "Canonical");
     const dax = queries[path];
-    const { handle } = await client.prepare(dax);
-    assert.equal((await client.prepare(dax)).handle, handle);
+    const prepared = await client.prepare(dax);
+    assert.equal((await client.prepare(dax)).metrics.prepareMs, 0);
     const filtered = await client.rewrite(dax, request);
     assert.equal(filtered.status, "ok", JSON.stringify(filtered.diagnostics));
     assert.match(filtered.dax, /KEEPFILTERS\(/);
     assert.match(filtered.dax, /TREATAS\(\{ "Key Account" \}, 'Account'\[Account Type\]/);
     assert.equal(filtered.metrics.prepareMs, 0);
-    const paired = await client.rewrite(handle, { ...highlight, highlightMode: "singleQuery" });
+    const paired = await prepared.rewrite({ ...highlight, highlightMode: "singleQuery" });
     assert.match(paired.dax, /"__hl_Sales"/);
     assert.equal(paired.highlightDax, undefined);
-    assert.equal(client.release(handle), true);
-    assert.equal(client.release(handle), false);
-    await assert.rejects(client.rewrite(handle), /released/);
+    assert.equal(prepared.release(), true);
+    assert.equal(prepared.release(), false);
+    await assert.rejects(prepared.rewrite(), /released/);
   }
   assert.equal(observed.length, 24);
   for (const m of observed) {
@@ -234,13 +236,13 @@ test("early interactions await four background views; a cache needs no connector
     const names = [...new Set(rows.flatMap(Object.keys))];
     return { table: { columns: names.map(name => ({ name: `[${name}]` })), rows: rows.map(row => names.map(name => row[name])) } };
   } });
-  const { handle } = await client.prepare(kpi);
+  const prepared = await client.prepare(kpi);
   const hydration = client.hydrateInBackground();
   assert.equal(client.hydrateInBackground(), hydration);
-  const result = await client.rewrite(handle, request);
+  const result = await prepared.rewrite(request);
   assert.equal(calls.length, 4);
   assert.ok(result.metrics.schemaWaitMs > 0);
-  assert.equal((await client.prepare(kpi)).handle, handle);
+  assert.equal((await client.prepare(kpi)).metrics.prepareMs, 0);
   assert.equal(result.status, "ok", JSON.stringify(result.diagnostics));
   const cached = fromCachedSchema(client.exportSchemaJson());
   await cached.hydrateInBackground();
@@ -291,7 +293,7 @@ test("build checks support strict warnings and CLI parity", async () => {
   const results = await checkFiles(files, options);
   assert.equal(results[0].analysis.tier, "Canonical");
   await assert.rejects(checkFiles(files, { strict: true }), /DAXR3001/);
-  const cli = fileURLToPath(new URL(`../../../src/DaxInteract.Cli/bin/Release/net9.0/dax-interact${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
+  const cli = fileURLToPath(new URL(`../../../target/release/dax-interact${process.platform === "win32" ? ".exe" : ""}`, import.meta.url));
   if (existsSync(cli)) assert.deepEqual(await checkFiles(files, { ...options, cli }), results);
   const directory = mkdtempSync(join(tmpdir(), "dax-check-"));
   const file = join(directory, "query.dax"), config = join(directory, "bindings.json");
@@ -316,38 +318,35 @@ test("build checks support strict warnings and CLI parity", async () => {
 });
 
 test("one-shot bridge agrees with prepared output and release invalidates the Core handle", async () => {
-  const { dotnet } = await import("dax-interact/_framework/dotnet.js");
-  const runtime = await dotnet.create();
-  const bridge = (await runtime.getAssemblyExports("DaxInteract.Wasm.dll")).DaxInteract.Wasm.Bridge;
+  const bridge = await createEngine();
   const json = JSON.stringify(request), metadata = JSON.stringify(schema);
-  const { handle } = JSON.parse(bridge.PrepareQuery(kpi, null, metadata));
-  const oneShot = JSON.parse(bridge.Rewrite(kpi, json, metadata));
+  const { handle } = JSON.parse(bridge.prepareQuery(kpi, null, metadata));
+  const oneShot = JSON.parse(bridge.rewrite(kpi, json, metadata));
   assert.equal(oneShot.status, "ok");
-  assert.equal(JSON.parse(bridge.RewritePrepared(handle, json)).dax, oneShot.dax);
+  assert.equal(JSON.parse(bridge.rewritePrepared(handle, json)).dax, oneShot.dax);
   for (const raw of [
-    bridge.PrepareQuery(kpi, "{", null), bridge.AnalyzeQuery(kpi, null, "{}"),
-    bridge.RewritePrepared(handle, '{"filters":"wrong"}'), bridge.Rewrite(kpi, "{", null),
-    bridge.RewritePrepared(handle, JSON.stringify({ filters: [{ ...request.filters[0], values: ["\ud800"] }] })),
-    bridge.Rewrite(parameterized.dax, JSON.stringify({ config: { parameters: parameterized.parameters },
+    bridge.prepareQuery(kpi, "{", null), bridge.analyzeQuery(kpi, null, "{}"),
+    bridge.rewritePrepared(handle, '{"filters":"wrong"}'), bridge.rewrite(kpi, "{", null),
+    bridge.rewritePrepared(handle, JSON.stringify({ filters: [{ ...request.filters[0], values: ["\ud800"] }] })),
+    bridge.rewrite(parameterized.dax, JSON.stringify({ config: { parameters: parameterized.parameters },
       parameters: { Types: { kind: "\ud800" } } }), null),
-    bridge.BuildSchemaFromInfoViews('[{"\\ud800":1}]', "[]", "[]", "[]", false, null),
-    bridge.BuildSchemaFromInfoViews('[{"Name":"\\ud800"}]', "[]", "[]", "[]", false, null),
-    bridge.BuildSchemaFromInfoViews("[]", "null", "[]", "[]", false, null),
+    bridge.buildSchemaFromInfoViews('[{"\\ud800":1}]', "[]", "[]", "[]", false, null),
+    bridge.buildSchemaFromInfoViews('[{"Name":"\\ud800"}]', "[]", "[]", "[]", false, null),
+    bridge.buildSchemaFromInfoViews("[]", "null", "[]", "[]", false, null),
   ]) {
     const result = JSON.parse(raw);
     assert.equal(result.status, "refused");
     assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
   }
-  assert.ok(bridge.ReleaseQuery(handle));
-  assert.equal(JSON.parse(bridge.RewritePrepared(handle, json)).diagnostics[0].code, "DAXR1003_HANDLE");
+  assert.ok(bridge.releaseQuery(handle));
+  assert.equal(JSON.parse(bridge.rewritePrepared(handle, json)).diagnostics[0].code, "DAXR1003_HANDLE");
+  bridge.free();
 });
 
 test("malformed escaped property names produce structured refusals across WASM exports", async () => {
-  const { dotnet } = await import("dax-interact/_framework/dotnet.js");
-  const runtime = await dotnet.create();
-  const bridge = (await runtime.getAssemblyExports("DaxInteract.Wasm.dll")).DaxInteract.Wasm.Bridge;
+  const bridge = await createEngine();
   const { dax, parameters } = parameterized;
-  const { handle } = JSON.parse(bridge.PrepareQuery(dax, JSON.stringify({ parameters }), null));
+  const { handle } = JSON.parse(bridge.prepareQuery(dax, JSON.stringify({ parameters }), null));
   function refused(raw) {
     const result = JSON.parse(raw);
     assert.equal(result.status, "refused");
@@ -355,14 +354,15 @@ test("malformed escaped property names produce structured refusals across WASM e
   }
   for (const bad of [{ "\ud800": 1 }, { kind: "set", "\ud800": 1 }, { "\ud800": 1, kind: "set" }]) {
     const config = JSON.stringify({ parameters: { Types: { ...parameters.Types, default: bad } } });
-    refused(bridge.PrepareQuery(dax, config, null));
-    refused(bridge.AnalyzeQuery(dax, config, null));
-    refused(bridge.Rewrite(dax, JSON.stringify({ config: { parameters }, parameters: { Types: bad } }), null));
-    refused(bridge.RewritePrepared(handle, JSON.stringify({ parameters: { Types: bad } })));
+    refused(bridge.prepareQuery(dax, config, null));
+    refused(bridge.analyzeQuery(dax, config, null));
+    refused(bridge.rewrite(dax, JSON.stringify({ config: { parameters }, parameters: { Types: bad } }), null));
+    refused(bridge.rewritePrepared(handle, JSON.stringify({ parameters: { Types: bad } })));
   }
   for (const payload of [{ "\ud800": 1 }, { table: { "\ud800": 1 } }])
-    refused(bridge.BuildSchemaFromInfoViews(JSON.stringify(payload), "[]", "[]", "[]", false, null));
-  assert.ok(bridge.ReleaseQuery(handle));
+    refused(bridge.buildSchemaFromInfoViews(JSON.stringify(payload), "[]", "[]", "[]", false, null));
+  assert.ok(bridge.releaseQuery(handle));
+  bridge.free();
 });
 
 test("Fabric rejects invalid values, grouped identities, duplicate sources and ranking scopes", () => {
@@ -468,18 +468,38 @@ test("request projection drops structural extras and never overrides DAX or bypa
   client.dispose();
 });
 
-test("LRU promotion retains hot plans, explicit handles survive eviction and dispose wins races", async () => {
+test("prepared queries have independent lifetimes across releases, clients and concurrent preload", async () => {
+  const client = new DaxClient({ schema }), other = new DaxClient({ schema });
+  const [first, second] = await Promise.all([client.prepare(kpi), client.prepare(kpi)]);
+  await assert.rejects(first.rewrite({ config: {} }), /before preparation/);
+  assert.equal(first.release(), true);
+  await assert.rejects(first.rewrite(), /released/);
+  for (let i = 0; i < 260; i++) await other.rewrite(`${kpi} // ${i}`, request);
+  other.dispose();
+  const result = await second.rewrite(request);
+  assert.equal(result.metrics.prepareMs, 0);
+  assert.match(result.dax, /Key Account/);
+  client.dispose();
+  client.dispose();
+  await assert.rejects(second.rewrite(), /disposed/);
+  const racing = new DaxClient();
+  const loading = racing.preload();
+  racing.dispose();
+  await assert.rejects(loading, /disposed/);
+});
+
+test("LRU promotion retains hot plans, explicit queries survive eviction and dispose wins races", async () => {
   const client = new DaxClient({ schema });
-  const { handle } = await client.prepare(kpi);
+  const prepared = await client.prepare(kpi);
   const hot = kpi + " // hot";
   await client.rewrite(hot, request);
   for (let i = 0; i < 254; i++) await client.rewrite(`${kpi} // ${i}`, request);
   await client.rewrite(hot, request);
   await client.rewrite(kpi + " // overflow", request);
   assert.equal((await client.rewrite(hot, request)).metrics.prepareMs, 0);
-  assert.match((await client.rewrite(handle, request)).dax, /Key Account/);
-  assert.equal((await client.prepare(kpi)).handle, handle);
-  assert.ok(client.release(handle));
+  assert.match((await prepared.rewrite(request)).dax, /Key Account/);
+  assert.equal((await client.prepare(kpi)).metrics.prepareMs, 0);
+  assert.ok(prepared.release());
   const pending = [client.prepare(kpi), client.rewrite(kpi, request)];
   await Promise.resolve();
   await Promise.resolve();

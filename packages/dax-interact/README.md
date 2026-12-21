@@ -2,31 +2,25 @@
 
 ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. The adapter targets the optional `@microsoft/fabric-interaction-manager` ^1.5.0 peer without importing it at runtime.
 
-## Browser setup
+## Node CLI
 
-### Vite
+The npm package includes the Rust engine. With Node 22.3 or newer:
 
-Add the runtime plugin to `vite.config.ts` with Vite 6, 7 or 8. Vite is an optional peer: Node and manual hosting do not require it. The runtime plugin is independent of the `daxPlugin` query checks below.
-
-```ts
-import { defineConfig } from "vite";
-import { daxRuntime } from "dax-interact/vite";
-
-export default defineConfig({
-  base: "/demo/", // Omit for a site served at /.
-  plugins: [daxRuntime()],
-});
+```sh
+npx dax-interact check queries --schema schema.json --strict --json
+npx dax-interact rewrite query.dax --request request.json --config config.json --json
+npx dax-interact bench query.dax --request request.json --iterations 1000
 ```
 
-Use `new DaxClient()` or the exported `preload()` without a `runtimeUrl` or a `public` directory. In development the plugin serves the installed SDK's runtime. `vite build` emits one content-versioned `_framework` tree with the original loader, boot metadata and referenced assets. Deploy the entire output under the configured `base`, not under each client-side route. After upgrading the SDK, restart the dev server and rebuild for production. If the plugin reports missing or mismatched files, reinstall `dax-interact` or rebuild the local SDK with `npm run build`.
+Exit codes are 0 for success, 1 for incompatibility, strict warnings or refusal, and 2 for usage or input errors. `bench` measures prepared rewrites after 50 warm-ups. Node timings include the WASM JSON bridge and result decoding, not file I/O or query execution.
 
-If a backend serves your page from another origin, configure Vite with `server: { cors: { origin: ["https://app.example"], credentials: true } }`, replacing the example with your trusted page origin. The .NET loader requests `blazor.boot.json` with credentials, so a wildcard origin or `cors: true` alone won't work. The plugin uses Vite's policy without widening it.
+## Browser, worker and Node setup
+
+Import the SDK directly from a page, module worker or Node. Vite 6–8 require no plugin, public directory or special CORS credentials. Deploy the full build under the configured base. For unbundled ESM, keep the single `.wasm` file adjacent to the generated JavaScript.
 
 See the [minimal Vite app](test/vite) for a parameterized rewrite. The browser test uses an installed Google Chrome via `playwright-core` and runs the app in development and static preview at `/` and `/demo/`.
 
-### Manual hosting and other environments
-
-Unbundled ESM and Node use the adjacent `dist/_framework` by default. To host the runtime yourself, copy that entire directory intact and pass an absolute `runtimeUrl` pointing to `dotnet.js`. An explicit URL takes precedence even with the Vite plugin enabled.
+To build from source, install Rust stable, `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version 0.2.130 --locked`. Run `npm install`, `npm run build`, `npm run typecheck` and `npm test` in this package. The build generates the WASM declarations before compiling TypeScript.
 
 If WebAssembly streaming fails on a static host, inspect the `.wasm` requests in the browser's Network panel. Check for HTTP 200 and `Content-Type: application/wasm`. A `text/html` response often means an SPA fallback returned `index.html` instead of the asset: check the deployment base and serve static files before the fallback. For `application/octet-stream`, configure the host's `.wasm` MIME mapping.
 
@@ -34,7 +28,6 @@ If WebAssembly streaming fails on a static host, inspect the `.wasm` requests in
 import { DaxClient, defineInteractiveQuery, fromFabric } from "dax-interact";
 
 const client = new DaxClient({
-  // Manual hosting only: runtimeUrl: new URL("/dax/_framework/dotnet.js", location.origin).href,
   executeQuery: dax => connector.executeQuery({ query: dax }),
   onSchemaError: console.warn,
   onMetrics: console.debug,
@@ -59,9 +52,11 @@ if (result.status === "refused") throw new Error(JSON.stringify(result.diagnosti
 await connector.executeQuery({ query: result.dax });
 ```
 
-`rewrite` accepts a DAX string, a query definition or a prepared handle. With no active interactions, parameters, sort or cursor, a plain query bypasses WASM completely. For templates, generate `defaultDax` at build time with `client.rewrite(templateWithoutDefaultDax)` and keep it synchronized with the template. Never supply untrusted DAX. A bypass does not lint or produce a cursor hash.
+`client.rewrite` accepts a DAX string or a query definition. With no active interactions, parameters, sort or cursor, a plain query bypasses WASM completely. For templates, generate `defaultDax` at build time with `client.rewrite(templateWithoutDefaultDax)` and keep it synchronized with the template. Never supply untrusted DAX. A bypass does not lint or produce a cursor hash.
 
-`prepare(query)` returns `{handle, analysis, metrics}`. Reuse `rewrite(handle, request)` to force the engine path, including for the first page. Pass the returned `stateHash` with `startAt.values` for inclusive paging. A capped `TOPN` supports dynamic ordering but refuses a matching cursor; use an uncapped template for `START AT`. Release registrations with `client.release(handle)` or `client.dispose()` on teardown. The client keeps 256 active plans in LRU order. Explicit handles retain their templates until released, so eviction and schema changes trigger lazy re-preparation. Boot and schema waits can overlap, so the timing components need not sum to `totalMs`.
+`const prepared = await client.prepare(query)` returns a `PreparedQuery` with `analysis` and `metrics`. Reuse `await prepared.rewrite(request)` to force the engine path, including for the first page. Pass the returned `stateHash` with `startAt.values` for inclusive paging. A capped `TOPN` supports dynamic ordering but refuses a matching cursor; use an uncapped template for `START AT`.
+
+Call `prepared.release()` when finished and `client.dispose()` on teardown. Each client owns its engine and keeps 256 active plans in LRU order. Repeated preparations share a plan but can be released independently. Live prepared queries retain their templates across eviction and schema changes and re-prepare lazily. Boot and schema waits can overlap, so the timing components need not sum to `totalMs`.
 
 To explain a single rewrite, opt in on the request, not on the prepared query:
 

@@ -1,26 +1,7 @@
 import type { Binding, BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
 import { configJson, requestJson, schemaJson } from "./json.js";
-import { defaultRuntimeUrl } from "./runtime-url.js";
-
-interface Bridge {
-  PrepareQuery(dax: string, config: string | null, schema: string | null): string;
-  RewritePrepared(handle: number, request: string): string;
-  ReleaseQuery(handle: number): boolean;
-  Rewrite(dax: string, request: string, schema: string | null): string;
-  AnalyzeQuery(dax: string, config: string | null, schema: string | null): string;
-  SuggestBindings(dax: string, config: string | null, schema: string | null): string;
-  BuildSchemaFromInfoViews(tables: string, columns: string, relationships: string, measures: string,
-    caseSensitive: boolean, collation: string | null): string;
-}
-
-async function load(url: string): Promise<Bridge> {
-  const { dotnet } = await import(/* @vite-ignore */ url);
-  const runtime = await dotnet.create();
-  const exports = await runtime.getAssemblyExports("DaxInteract.Wasm.dll");
-  return exports.DaxInteract.Wasm.Bridge;
-}
-
-const runtimes = new Map<string, Promise<Bridge>>();
+import { createEngine } from "./engine.js";
+import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 const now = () => performance.now();
 const metrics = (): TimingMetrics => ({ wasmBootMs: 0, schemaWaitMs: 0, prepareMs: 0, rewriteMs: 0, totalMs: 0 });
 type Query = string | InteractiveQuery;
@@ -28,9 +9,8 @@ interface Registration {
   key: string;
   dax: string;
   settings: string | null;
-  handle: number;
-  current?: PreparedQuery;
-  explicit: boolean;
+  current?: { handle: number; analysis: QueryAnalysis };
+  references: number;
 }
 function template(query: Query): InteractiveQuery {
   return typeof query === "string" ? { dax: query } : query;
@@ -97,8 +77,6 @@ function infoRows(table: InfoTable) {
 }
 
 export interface ClientOptions {
-  /** Absolute URL to dotnet.js. Overrides Vite discovery and the adjacent _framework default. */
-  runtimeUrl?: string;
   schema?: ModelSchema;
   executeQuery?: (dax: string) => Promise<{ table: InfoTable }>;
   timeoutMs?: number;
@@ -109,13 +87,13 @@ export interface ClientOptions {
 }
 
 export class DaxClient {
-  private bridge?: Bridge;
+  private bridge?: WasmEngine;
+  private loading?: Promise<void>;
   private schema: string | null;
   private hydration?: Promise<void>;
   private disposed = false;
   private readonly plans = new Map<string, Registration>();
-  private readonly handles = new Map<number, Registration>();
-  private readonly active = new Map<number, Registration>();
+  private readonly active = new Set<Registration>();
 
   constructor(private readonly options: ClientOptions = {}) {
     this.schema = options.schema ? project(() => schemaJson(options.schema!)) : null;
@@ -134,13 +112,13 @@ export class DaxClient {
   async preload(): Promise<void> {
     this.checkOpen();
     if (this.bridge) return;
-    const url = this.options.runtimeUrl ?? defaultRuntimeUrl();
-    let loading = runtimes.get(url);
-    if (!loading) {
-      loading = load(url).catch(error => { runtimes.delete(url); throw error; });
-      runtimes.set(url, loading);
-    }
-    this.bridge = await loading;
+    return this.loading ??= createEngine().then(engine => {
+      if (this.disposed) {
+        engine.free();
+        throw new Error("DaxClient is disposed.");
+      }
+      this.bridge = engine;
+    }).finally(() => { this.loading = undefined; });
   }
 
   hydrateInBackground(): Promise<void> {
@@ -168,9 +146,9 @@ export class DaxClient {
       });
       const [data] = await Promise.race([Promise.all([Promise.all(views), this.preload()]), timeout]);
       if (this.disposed) return;
-      const schema = this.bridge!.BuildSchemaFromInfoViews(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null);
+      const schema = this.bridge!.buildSchemaFromInfoViews(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null);
       decode<ModelSchema>(schema);
-      // Keep public handles valid; refresh their syntax-only plans on next use.
+      // Refresh syntax-only plans on next use.
       for (const entry of this.active.values()) this.evict(entry);
       this.schema = schema;
     } finally {
@@ -188,45 +166,31 @@ export class DaxClient {
     return this.bridge!;
   }
 
-  private prepareCore(bridge: Bridge, dax: string, settings: string | null, timing: TimingMetrics) {
-    const start = now();
-    const plan = decode<PreparedQuery>(bridge.PrepareQuery(dax, settings, this.schema));
-    timing.prepareMs += now() - start;
-    return plan;
-  }
-
   private evict(entry: Registration) {
-    if (!entry.explicit) {
-      this.release(entry.handle);
-      return;
-    }
-    this.bridge!.ReleaseQuery(entry.current!.handle);
+    if (entry.current) this.bridge!.releaseQuery(entry.current.handle);
     entry.current = undefined;
-    this.active.delete(entry.handle);
+    this.active.delete(entry);
+    if (!entry.references) this.plans.delete(entry.key);
   }
 
-  private plan(bridge: Bridge, query: InteractiveQuery | number, timing: TimingMetrics, explicit = false): Registration {
-    if (typeof query !== "number") {
-      const settings = config(query);
-      const key = JSON.stringify([query.dax, settings]);
-      const cached = this.plans.get(key);
-      if (cached) return this.plan(bridge, cached.handle, timing, explicit);
+  private registration(query: InteractiveQuery): Registration {
+    const settings = config(query);
+    const key = JSON.stringify([query.dax, settings]);
+    return this.plans.get(key) ?? { key, dax: query.dax, settings, references: 0 };
+  }
+
+  private plan(entry: Registration, timing: TimingMetrics) {
+    if (!entry.current) {
       if (this.active.size >= 256) this.evict(this.active.values().next().value!);
-      const current = this.prepareCore(bridge, query.dax, settings, timing);
-      const entry = { key, dax: query.dax, settings, handle: current.handle, current, explicit };
-      this.plans.set(key, entry);
-      this.handles.set(entry.handle, entry);
-      this.active.set(entry.handle, entry);
-      return entry;
+      const start = now();
+      entry.current = decode<NonNullable<Registration["current"]>>(
+        this.bridge!.prepareQuery(entry.dax, entry.settings, this.schema));
+      timing.prepareMs += now() - start;
+      this.plans.set(entry.key, entry);
     }
-    const entry = this.handles.get(query);
-    if (!entry) throw new Error("Unknown or released handle.");
-    this.active.delete(entry.handle);
-    if (this.active.size >= 256) this.evict(this.active.values().next().value!);
-    entry.current ??= this.prepareCore(bridge, entry.dax, entry.settings, timing);
-    entry.explicit ||= explicit;
-    this.active.set(entry.handle, entry);
-    return entry;
+    this.active.delete(entry);
+    this.active.add(entry);
+    return entry.current;
   }
 
   private finish<T extends PreparedQuery | RewriteResult>(result: T, timing: TimingMetrics, start: number): T {
@@ -237,20 +201,43 @@ export class DaxClient {
 
   async prepare(query: Query): Promise<PreparedQuery> {
     const start = now(), timing = metrics();
-    const bridge = await this.ready(timing);
+    await this.ready(timing);
     this.checkOpen();
-    const entry = this.plan(bridge, template(query), timing, true);
-    return this.finish({ ...entry.current!, handle: entry.handle }, timing, start);
+    const entry = this.registration(template(query));
+    const { analysis } = this.plan(entry, timing);
+    entry.references++;
+    let released = false;
+    return this.finish<PreparedQuery>({
+      analysis, metrics: timing,
+      rewrite: async (request = {}) => {
+        if (request.config) throw new Error("Supply config once, before preparation.");
+        const start = now(), timing = metrics();
+        this.checkOpen();
+        if (this.hydration) {
+          await this.hydration;
+          timing.schemaWaitMs = now() - start;
+          this.checkOpen();
+        }
+        if (released) throw new Error("PreparedQuery is released.");
+        return this.run(request, timing, start, () => entry);
+      },
+      release: () => {
+        if (released || this.disposed) return false;
+        released = true;
+        if (--entry.references === 0) this.evict(entry);
+        return true;
+      },
+    }, timing, start);
   }
 
-  async rewrite(query: Query | number, request: InteractionRequest = {}): Promise<RewriteResult> {
+  async rewrite(query: Query, request: InteractionRequest = {}): Promise<RewriteResult> {
     this.checkOpen();
     const start = now(), timing = metrics();
     const settings = request.config;
-    const q = typeof query === "number" ? undefined : template(query);
-    if (settings && (!q || q.parameters)) throw new Error("Supply config once, before preparation.");
-    const base = q && settings ? { dax: q.dax, defaultDax: q.defaultDax, parameters: settings.parameters } : q;
-    if (base && !request.filters?.length && !request.highlights?.length && !request.orderBy?.length &&
+    const q = template(query);
+    if (settings && q.parameters) throw new Error("Supply config once, before preparation.");
+    const base = settings ? { dax: q.dax, defaultDax: q.defaultDax, parameters: settings.parameters } : q;
+    if (!request.filters?.length && !request.highlights?.length && !request.orderBy?.length &&
         !request.startAt && !Object.keys(request.parameters ?? {}).length &&
         (base.defaultDax !== undefined
           ? !needsBinding(base.defaultDax) && Object.values(base.parameters ?? {}).every(hasDefault)
@@ -259,22 +246,17 @@ export class DaxClient {
         ...(request.explain && { explanation: { decisions: [], summary: "No active interaction; skipped the planner." } }),
         appliedStrategy: { usedSchema: false, boundParameters: Object.keys(base.parameters ?? {}), injectedSites: 0 } }, timing, start);
     }
-    const bridge = await this.ready(timing);
+    await this.ready(timing);
     this.checkOpen();
-    const run = (handle: number): RewriteResult => {
-      const before = now();
-      const result = JSON.parse(bridge.RewritePrepared(handle, project(() => requestJson(request))));
-      timing.rewriteMs += now() - before;
-      return result;
-    };
+    return this.run(request, timing, start, () => this.registration(base));
+  }
+
+  private run(request: InteractionRequest, timing: TimingMetrics, start: number, registration: () => Registration): RewriteResult {
     try {
-      const entry = this.plan(bridge, typeof query === "number" ? query : base!, timing);
-      let result = run(entry.current!.handle);
-      // The runtime registry is shared by clients and evicts the oldest handle.
-      if (result.diagnostics.some(d => d.code === "DAXR1003_HANDLE")) {
-        entry.current = this.prepareCore(bridge, entry.dax, entry.settings, timing);
-        result = run(entry.current.handle);
-      }
+      const { handle } = this.plan(registration(), timing);
+      const before = now();
+      const result: RewriteResult = JSON.parse(this.bridge!.rewritePrepared(handle, project(() => requestJson(request))));
+      timing.rewriteMs = now() - before;
       return this.finish(result, timing, start);
     } catch (error) {
       if (error instanceof DaxInputError) return this.finish(error.result, timing, start);
@@ -286,28 +268,21 @@ export class DaxClient {
     const bridge = await this.ready(metrics());
     this.checkOpen();
     const q = template(query);
-    return decode<QueryAnalysis>(bridge.AnalyzeQuery(q.dax, configDocument ?? config(q), this.schema));
+    return decode<QueryAnalysis>(bridge.analyzeQuery(q.dax, configDocument ?? config(q), this.schema));
   }
 
   async suggestBindings(query: Query): Promise<BindingSuggestions> {
     const bridge = await this.ready(metrics());
     this.checkOpen();
     const q = template(query);
-    return decode<BindingSuggestions>(bridge.SuggestBindings(q.dax, config(q), this.schema));
-  }
-
-  release(handle: number): boolean {
-    const entry = this.handles.get(handle);
-    if (!entry) return false;
-    this.plans.delete(entry.key);
-    this.active.delete(handle);
-    this.handles.delete(handle);
-    if (entry.current) this.bridge!.ReleaseQuery(entry.current.handle);
-    return true;
+    return decode<BindingSuggestions>(bridge.suggestBindings(q.dax, config(q), this.schema));
   }
 
   dispose() {
-    for (const handle of this.handles.keys()) this.release(handle);
     this.disposed = true;
+    this.plans.clear();
+    this.active.clear();
+    this.bridge?.free();
+    this.bridge = undefined;
   }
 }

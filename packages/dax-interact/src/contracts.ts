@@ -75,7 +75,12 @@ export interface QueryAnalysis {
 export interface TimingMetrics {
   wasmBootMs: number; schemaWaitMs: number; prepareMs: number; rewriteMs: number; totalMs: number;
 }
-export interface PreparedQuery { handle: number; analysis: QueryAnalysis; metrics: TimingMetrics }
+export interface PreparedQuery {
+  readonly analysis: QueryAnalysis;
+  readonly metrics: TimingMetrics;
+  rewrite(request?: InteractionRequest): Promise<RewriteResult>;
+  release(): boolean;
+}
 export interface AppliedStrategy {
   highlightMode?: InteractionRequest["highlightMode"]; usedSchema: boolean; boundParameters: string[]; injectedSites: number;
 }
