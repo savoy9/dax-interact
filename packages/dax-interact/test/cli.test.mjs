@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +27,32 @@ test("check keeps relative directory prefixes and follows platform extension mat
     const base = prefix.endsWith("/") ? prefix : prefix + sep;
     assert.deepEqual(results.map(r => r.path), expected.map(name => base + name));
   }
+});
+
+test("check follows each directory alias without following ancestor cycles", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-alias-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, "queries");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "query.dax"), 'EVALUATE ROW("A", 1)');
+  symlinkSync(dir, join(root, "other"), "junction");
+  symlinkSync(root, join(dir, "back"), "junction");
+  const results = JSON.parse(cli(0, "check", root, "--json").stdout);
+  assert.deepEqual(results.map(r => r.path), ["other", "queries"].map(name => join(root, name, "query.dax")));
+});
+
+test("check includes linked query files under their visible names", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-link-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const target = join(root, "input.txt"), alias = join(root, "visible.dax");
+  writeFileSync(target, "EVALUATE @Missing");
+  try { symlinkSync(target, alias, "file"); }
+  catch (error) {
+    if (process.platform === "win32" && error.code === "EPERM") return t.skip("File links require Windows developer mode.");
+    throw error;
+  }
+  if (process.platform !== "win32") symlinkSync("loop.dax", join(root, "loop.dax"));
+  assert.deepEqual(JSON.parse(cli(1, "check", root, "--json").stdout).map(row => row.path), [alias]);
 });
 
 test("check recurses in order, enforces strict warnings and distinguishes input failures", t => {
@@ -70,6 +96,32 @@ test("separate and inline bindings preserve numeric tokens across the CLI bounda
   writeFileSync(request, `{"config":${bindings},"parameters":{"N":1}}`);
   cli(2, "rewrite", ...args);
   cli(0, "bench", file, "--request", request, "--iterations", "1");
+});
+
+test("rewrite and bench reject invalid overwritten request and config members", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-duplicates-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "query.dax"), request = join(root, "request.json"), config = join(root, "config.json");
+  writeFileSync(file, 'EVALUATE ROW("N", 1)');
+  for (const [raw, settings] of [
+    [String.raw`{"parameters":{"N":"\ud800","N":"ok"}}`],
+    ['{"filters":false,"filters":[]}'],
+    ['{"config":{"parameters":1},"config":{}}'],
+    ["{}", String.raw`{"parameters":{"N":{"kind":"scalar","default":"\ud800","default":"ok"}}}`],
+  ]) {
+    writeFileSync(request, raw);
+    if (settings) writeFileSync(config, settings);
+    for (const command of ["rewrite", "bench"]) {
+      const args = [command, file, "--request", request, ...(settings ? ["--config", config] : [])];
+      const result = cli(2, ...args);
+      assert.equal(result.stdout, "");
+      if (process.env.DAX_INTERACT_CLI) {
+        const native = spawnSync(process.env.DAX_INTERACT_CLI, args, { encoding: "utf8" });
+        assert.equal(native.status, result.status, native.stderr);
+        assert.equal(native.stdout, result.stdout);
+      }
+    }
+  }
 });
 
 test("rewrite JSON agrees with the SDK and bench measures prepared queries", async t => {

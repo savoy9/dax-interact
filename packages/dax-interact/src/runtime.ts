@@ -126,7 +126,7 @@ export class DaxClient {
     if (this.schema) return Promise.resolve();
     return this.hydration ??= this.hydrate().catch(error => {
       // Core emits DAXR3001_SCHEMA_UNAVAILABLE whenever the schema is absent.
-      notify(this.options.onSchemaError, error);
+      if (!this.disposed) notify(this.options.onSchemaError, error);
     }).finally(() => { this.hydration = undefined; });
   }
 

@@ -47,8 +47,12 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: Install matching wasm-bindgen CLI
         run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Build native reference for SDK subprocess tests
+        run: cargo build --release --locked -p dax-interact-cli
       - name: Build, typecheck, and test JS package
         working-directory: packages/dax-interact
+        env:
+          DAX_INTERACT_CLI: ${{ github.workspace }}/target/release/dax-interact
         run: |
           npm install
           npm run build

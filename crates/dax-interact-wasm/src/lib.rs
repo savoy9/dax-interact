@@ -1,4 +1,5 @@
 use dax_interact_core::{self as engine, PreparedQueryRegistry};
+use serde_json::{json, value::RawValue};
 use wasm_bindgen::prelude::*;
 
 #[derive(Default)]
@@ -12,6 +13,37 @@ impl WasmEngine {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // Keep nested JSON raw until Core validates it, including overwritten duplicate values.
+    #[wasm_bindgen(js_name = cliRequest)]
+    pub fn cli_request(
+        &self,
+        raw: &str,
+        config: Option<String>,
+        prepared: bool,
+    ) -> Result<String, JsError> {
+        let mut fields = engine::request_fields(raw).map_err(|e| JsError::new(&e))?;
+        let embedded = fields.remove("config").filter(|v| v.get() != "null");
+        let config = match (config, embedded) {
+            (Some(_), Some(_)) => return Err(JsError::new("Supply config only once.")),
+            (Some(raw), None) => Some(
+                serde_json::from_str::<Option<Box<RawValue>>>(&raw)?
+                    .ok_or_else(|| JsError::new("Expected a non-null config."))?,
+            ),
+            (None, embedded) => embedded,
+        };
+        if prepared {
+            return Ok(json!({
+                "request": serde_json::to_string(&fields)?,
+                "config": config.as_deref().map(RawValue::get),
+            })
+            .to_string());
+        }
+        if let Some(config) = config {
+            fields.insert("config".into(), config);
+        }
+        Ok(serde_json::to_string(&fields)?)
     }
 
     #[wasm_bindgen(js_name = prepareQuery)]

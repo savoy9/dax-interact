@@ -88,6 +88,7 @@ name = "dax-interact-wasm"
 version = "0.1.0"
 dependencies = [
  "dax-interact-core",
+ "serde_json",
  "wasm-bindgen",
 ]
 

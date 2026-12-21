@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync, readdirSync, statSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { extname, sep } from "node:path";
 import type { Diagnostic, QueryAnalysis, RewriteResult } from "./contracts.js";
 import { createEngine } from "./engine.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
@@ -37,15 +37,40 @@ function decode<T>(raw: string): T {
   return result;
 }
 
-function check(engine: WasmEngine, path: string, options: Map<string, string>, config?: string, schema?: string) {
-  const directory = statSync(path).isDirectory();
-  if (directory && config !== undefined) throw new Error("--config applies to a single query file, not a directory.");
-  // Keep the caller's spelling of the root (including ./) in check output.
+function linkTarget(path: string) {
+  try { return statSync(path, { throwIfNoEntry: false }); }
+  catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ELOOP") return undefined;
+    throw error;
+  }
+}
+
+function collectQueries(path: string, files: string[], ancestors: Set<string>) {
+  // Only suppress cycles; distinct aliases must each appear under their original path.
+  const target = realpathSync.native(path);
+  if (ancestors.has(target)) return;
+  ancestors.add(target);
   const prefix = path.endsWith(sep) || path.endsWith("/") ? path : path + sep;
-  const extension = process.platform === "win32" ? /\.dax$/i : /\.dax$/;
-  const files = directory ? readdirSync(path, { recursive: true, withFileTypes: true })
-    .filter(file => file.isFile() && extension.test(file.name))
-    .map(file => prefix + join(relative(path, file.parentPath), file.name)).sort() : [path];
+  for (const entry of readdirSync(path, { withFileTypes: true })) {
+    const child = prefix + entry.name;
+    const info = entry.isSymbolicLink() ? linkTarget(child) : entry;
+    if (info?.isDirectory()) collectQueries(child, files, ancestors);
+    else if (info?.isFile()) {
+      const extension = extname(entry.name);
+      if (extension === ".dax" || process.platform === "win32" && extension.toLowerCase() === ".dax")
+        files.push(child);
+    }
+  }
+  ancestors.delete(target);
+}
+
+function check(engine: WasmEngine, path: string, options: Map<string, string>, config?: string, schema?: string) {
+  const files: string[] = [];
+  if (statSync(path).isDirectory()) {
+    if (config !== undefined) throw new Error("--config applies to a single query file, not a directory.");
+    collectQueries(path, files, new Set());
+    files.sort();
+  } else files.push(path);
   if (!files.length) throw new Error("No .dax files found.");
   const results = files.map(path => ({
     path, analysis: decode<QueryAnalysis>(engine.analyzeQuery(read(path), config, schema)),
@@ -84,35 +109,18 @@ function bench(engine: WasmEngine, dax: string, request: string, count: string, 
   return 0;
 }
 
-// Preserve decimal tokens when moving config across the prepared-query boundary.
-function document(raw: string): Record<string, unknown> {
-  const value = JSON.parse(raw, (_, value: unknown, context?: { source: string }) => {
-    if (typeof value !== "number") return value;
-    if (!context || !("rawJSON" in JSON) || typeof JSON.rawJSON !== "function")
-      throw new Error("Numeric request documents require Node 22 or newer.");
-    return JSON.rawJSON(context.source);
-  });
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected a JSON object.");
-  return value;
-}
-
 function run(engine: WasmEngine, { command, path, options }: ReturnType<typeof parse>) {
   const schema = options.has("--schema") ? read(options.get("--schema")!) : undefined;
   const config = options.has("--config") ? read(options.get("--config")!) : undefined;
   if (command === "check") return check(engine, path, options, config, schema);
   if (!options.has("--request")) throw new Error("--request is required.");
-  const request = document(read(options.get("--request")!));
-  if (config !== undefined) {
-    if (request.config != null) throw new Error("Supply config only once.");
-    request.config = document(config);
-  }
+  const input = engine.cliRequest(read(options.get("--request")!), config, command === "bench");
   const dax = read(path);
   if (command === "bench") {
-    const { config, ...input } = request;
-    return bench(engine, dax, JSON.stringify(input), options.get("--iterations") ?? "1000",
-      config == null ? undefined : JSON.stringify(config), schema);
+    const { request, config } = JSON.parse(input);
+    return bench(engine, dax, request, options.get("--iterations") ?? "1000", config, schema);
   }
-  const raw = engine.rewrite(dax, JSON.stringify(request), schema);
+  const raw = engine.rewrite(dax, input, schema);
   const result = decode<RewriteResult>(raw);
   if (options.has("--json")) console.log(raw);
   else {

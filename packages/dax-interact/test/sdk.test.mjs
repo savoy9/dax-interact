@@ -303,10 +303,13 @@ const roundTwoAnalysis = {
 const configuredAnalysis = { tier: "Hybrid", capabilities, variables: [], diagnostics: [] };
 
 test("build checks support strict warnings and match the reference CLI with and without config", async () => {
+  const cli = process.env.DAX_INTERACT_CLI;
+  if (process.env.CI) assert.ok(cli, "SDK CI must provide the native DAX_INTERACT_CLI executable");
   const files = [path("04-round-2.dax")];
   const options = { schema: path("schema.json") };
   const results = await checkFiles(files, options);
   assert.deepEqual(results, [{ path: files[0], analysis: roundTwoAnalysis }]);
+  if (cli) assert.deepEqual(await checkFiles(files, { ...options, cli }), results);
   await assert.rejects(checkFiles(files, { strict: true }), /DAXR3001/);
   const directory = mkdtempSync(join(tmpdir(), "dax-check-"));
   const file = join(directory, "query.dax"), config = join(directory, "bindings.json");
@@ -320,6 +323,7 @@ test("build checks support strict warnings and match the reference CLI with and 
       const checked = await checkFiles([file], configured);
       await daxPlugin([file], configured).buildStart();
       assert.deepEqual(checked, [{ path: file, analysis: configuredAnalysis }]);
+      if (cli) assert.deepEqual(await checkFiles([file], { ...configured, cli }), checked);
     }
     writeFileSync(config, JSON.stringify({ ...bindings, onEmty: "error" }));
     await assert.rejects(checkFiles([file], { ...options, configs: { [file]: config } }), /DAXR1004/);
@@ -495,10 +499,18 @@ test("prepared queries have independent lifetimes across releases, clients and c
   client.dispose();
   client.dispose();
   await assert.rejects(second.rewrite(), /disposed/);
-  const racing = new DaxClient();
+});
+
+test("disposal during hydration rejects direct preload without reporting a schema failure", async () => {
+  const errors = [];
+  const racing = new DaxClient({ executeQuery: async () => ({ table: [{ Name: "Item" }] }),
+    onSchemaError: error => errors.push(error) });
+  const hydration = racing.hydrateInBackground();
   const loading = racing.preload();
   racing.dispose();
   await assert.rejects(loading, /disposed/);
+  await hydration;
+  assert.deepEqual(errors, []);
 });
 
 test("LRU promotion retains hot plans, explicit queries survive eviction and dispose wins races", async () => {
