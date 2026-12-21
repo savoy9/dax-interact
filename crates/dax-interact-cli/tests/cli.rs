@@ -92,6 +92,50 @@ fn check_recurses_in_ordinal_order_and_reports_incompatible_queries() {
 }
 
 #[test]
+#[cfg(any(unix, windows))]
+fn check_follows_each_directory_alias_but_not_ancestor_cycles() {
+    fn link(target: &Path, alias: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, alias).unwrap();
+        #[cfg(windows)]
+        assert!(
+            Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(alias)
+                .arg(target)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    let dir = env::temp_dir().join(format!("dax-links-{}", std::process::id()));
+    let queries = dir.join("queries");
+    let other = dir.join("other");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&queries).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(queries.join("good.dax"), "EVALUATE ROW(\"N\", 1)").unwrap();
+    fs::write(other.join("bad.dax"), "EVALUATE (").unwrap();
+    link(&other, &queries.join("z"));
+    link(&other, &queries.join("a"));
+    link(&queries, &other.join("back"));
+    let (out, _) = run(&dir, &["check", "queries", "--json"], 1);
+    fs::remove_dir_all(dir).unwrap();
+    let results: Value = serde_json::from_str(&out).unwrap();
+    let paths: Vec<_> = results
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["path"].as_str().unwrap().replace('\\', "/"))
+        .collect();
+    assert_eq!(
+        paths,
+        ["queries/a/bad.dax", "queries/good.dax", "queries/z/bad.dax"]
+    );
+}
+
+#[test]
 fn rewrite_returns_dax_strategy_and_metrics_or_refusal_without_dax() {
     let result = json_output(
         &[
@@ -164,13 +208,70 @@ fn text_rewrite_labels_the_second_query_and_reads_bom_encoded_files() {
 }
 
 #[test]
+fn malformed_text_uses_replacement_characters_not_a_legacy_codepage() {
+    let dir = env::temp_dir().join(format!("dax-decoding-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("request.json"), "{}").unwrap();
+    let query = "EVALUATE ROW(\"N\", 1) // caf";
+    let mut utf16: Vec<_> = format!("\u{feff}{query}")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    utf16.extend([0x00, 0xd8]);
+    let mut utf32: Vec<_> = format!("\u{feff}{query}")
+        .chars()
+        .flat_map(|c| (c as u32).to_be_bytes())
+        .collect();
+    utf32.push(0);
+    for bytes in [[query.as_bytes(), &[0xe9]].concat(), utf16, utf32] {
+        fs::write(dir.join("query.dax"), bytes).unwrap();
+        let (out, _) = run(
+            &dir,
+            &[
+                "rewrite",
+                "query.dax",
+                "--request",
+                "request.json",
+                "--json",
+            ],
+            0,
+        );
+        let result: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(result["dax"], format!("{query}\u{fffd}"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn request_checks_discarded_fields_before_using_the_last_value() {
+    let dir = env::temp_dir().join(format!("dax-duplicates-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("query.dax"), "EVALUATE ROW(\"N\", 1)").unwrap();
+    for request in [
+        r#"{"filters":false,"filters":[]}"#,
+        r#"{"config":{"parameters":1},"config":{}}"#,
+    ] {
+        fs::write(dir.join("request.json"), request).unwrap();
+        for command in ["rewrite", "bench"] {
+            let (out, err) = run(
+                &dir,
+                &[command, "query.dax", "--request", "request.json", "--json"],
+                2,
+            );
+            assert!(out.is_empty() && err.contains("request.json"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn embedded_config_is_used_once_and_numeric_spelling_survives() {
     let dir = env::temp_dir().join(format!("dax-request-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("query.dax"), "\u{feff}EVALUATE ROW(\"N\", @N)").unwrap();
     fs::write(
         dir.join("request.json"),
-        r#"{"config":{"parameters":{"N":{"kind":"scalar","default":0}}},"parameters":{"N":2E3}}"#,
+        r#"{"config":{"parameters":{"N":{"kind":"scalar","default":0}}},"parameters":{"N":1},"parameters":{"N":2E3}}"#,
     )
     .unwrap();
     let (out, err) = run(

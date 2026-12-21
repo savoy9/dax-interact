@@ -1,6 +1,12 @@
-use dax_interact_core::{PreparedQueryRegistry, analyze_query, rewrite};
+use dax_interact_core::{PreparedQueryRegistry, analyze_query, request_fields, rewrite};
 use serde_json::{Value, json, value::RawValue};
-use std::{collections::BTreeMap, env, fs, path::Path, process::ExitCode, time::Instant};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Instant,
+};
 
 const USAGE: &str = "Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]";
 
@@ -56,10 +62,8 @@ fn run() -> Result<u8, String> {
         );
     }
 
-    // Keep nested values raw: numeric spellings affect DAX literals and state hashes.
     let file = options.get("--request").ok_or("--request is required.")?;
-    let mut request: BTreeMap<String, Box<RawValue>> =
-        serde_json::from_str(&read(file)?).map_err(|e| format!("{file}: {e}"))?;
+    let mut request = request_fields(&read(file)?).map_err(|e| format!("{file}: {e}"))?;
     let embedded = request.remove("config").filter(|v| v.get() != "null");
     if config.is_some() && embedded.is_some() {
         return Err("Supply config only once.".into());
@@ -105,8 +109,8 @@ fn run() -> Result<u8, String> {
 
 fn read(path: &str) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    // Match File.ReadAllText's BOM detection for Windows-authored queries and JSON.
-    match bytes.as_slice() {
+    // File.ReadAllText defaults to UTF-8 and replaces malformed sequences, even after a BOM.
+    Ok(match bytes.as_slice() {
         [0xff, 0xfe, 0, 0, rest @ ..] | [0, 0, 0xfe, 0xff, rest @ ..] => {
             let decode = if bytes[0] == 0xff {
                 u32::from_le_bytes
@@ -120,7 +124,7 @@ fn read(path: &str) -> Result<String, String> {
                         .ok()
                         .map(decode)
                         .and_then(char::from_u32)
-                        .ok_or_else(|| format!("{path}: Invalid UTF-32."))
+                        .unwrap_or(char::REPLACEMENT_CHARACTER)
                 })
                 .collect()
         }
@@ -131,18 +135,14 @@ fn read(path: &str) -> Result<String, String> {
                 u16::from_be_bytes
             };
             let (units, trailing) = rest.as_chunks::<2>();
-            if !trailing.is_empty() {
-                return Err(format!("{path}: Incomplete UTF-16 code unit."));
-            }
             char::decode_utf16(units.iter().copied().map(decode))
-                .collect::<Result<String, _>>()
-                .map_err(|e| format!("{path}: {e}"))
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .chain((!trailing.is_empty()).then_some(char::REPLACEMENT_CHARACTER))
+                .collect()
         }
-        [0xef, 0xbb, 0xbf, rest @ ..] => {
-            String::from_utf8(rest.to_vec()).map_err(|e| format!("{path}: {e}"))
-        }
-        _ => String::from_utf8(bytes).map_err(|e| format!("{path}: {e}")),
-    }
+        _ => String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+            .into_owned(),
+    })
 }
 
 fn read_document(path: &str) -> Result<Box<RawValue>, String> {
@@ -176,12 +176,22 @@ fn diagnostics(result: &Value) {
     }
 }
 
-fn collect_queries(dir: &Path, paths: &mut Vec<String>) -> std::io::Result<()> {
+fn collect_queries(
+    dir: &Path,
+    paths: &mut Vec<String>,
+    ancestors: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    // Preserve each visible alias, but never follow a link back into its own ancestry.
+    let target = dir.canonicalize()?;
+    if ancestors.contains(&target) {
+        return Ok(());
+    }
+    ancestors.push(target);
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            collect_queries(&path, paths)?;
+        if path.is_dir() {
+            collect_queries(&path, paths, ancestors)?;
         } else if path.is_file()
             && path
                 .extension()
@@ -190,6 +200,7 @@ fn collect_queries(dir: &Path, paths: &mut Vec<String>) -> std::io::Result<()> {
             paths.push(path.to_string_lossy().into_owned());
         }
     }
+    ancestors.pop();
     Ok(())
 }
 
@@ -205,7 +216,8 @@ fn check(
         if config.is_some() {
             return Err("--config applies to a single query file, not a directory.".into());
         }
-        collect_queries(Path::new(path), &mut paths).map_err(|e| format!("{path}: {e}"))?;
+        collect_queries(Path::new(path), &mut paths, &mut Vec::new())
+            .map_err(|e| format!("{path}: {e}"))?;
         if paths.is_empty() {
             return Err("No .dax files found.".into());
         }

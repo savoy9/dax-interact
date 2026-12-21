@@ -11,6 +11,7 @@ mod writer;
 
 use analyzer::*;
 use ast::*;
+pub use contracts::request_fields;
 use dax_core::NodeKind;
 use explanation::RewriteTrace;
 use filters::*;
