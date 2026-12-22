@@ -32,7 +32,7 @@ jobs:
         env:
           DAX_INTERACT_CLI: ${{ github.workspace }}/target/release/dax-interact
         run: |
-          npm install
+          npm ci
           npm run build
           npm run typecheck
           npm test

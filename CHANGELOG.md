@@ -1,0 +1,9 @@
+# Changelog
+
+## Compatibility before 1.0
+
+Patch releases never break compatibility. Minor releases may introduce breaking changes only with a changelog entry explaining the change and how to migrate. This covers the public TypeScript SDK and types, CLI commands, flags, output and exit codes, and diagnostics. A diagnostic code is never reused or given a new meaning, even after retirement.
+
+## 0.1.0 (unreleased)
+
+- Initial `dax-interact` npm package: ESM SDK, TypeScript declarations and the `schema import`, `check`, `rewrite` and `bench` Node CLI commands backed by the bundled WASM engine. No native binaries or Rust installation required.

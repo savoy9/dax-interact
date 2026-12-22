@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/savoy9/dax-interact.git",
+    "directory": "packages/dax-interact"
+  },
   "engines": { "node": ">=22.3" },
   "files": ["dist"],
   "exports": {
@@ -15,6 +20,7 @@
   "scripts": {
     "wasm": "node build-wasm.mjs",
     "build": "npm run wasm && tsc",
+    "pack:smoke": "node pack-release.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.mjs",
     "test:vite": "node --test test/vite.test.mjs",
