@@ -1,8 +1,125 @@
 # dax-interact
 
-`dax-interact` rewrites a single DAX `EVALUATE` for interactive Fabric / Rayfin visuals. It does not execute queries. The native CLI and the TypeScript SDK's WASM engine share `dax-interact-core`, built on [dax-core v0.1.0](https://github.com/savoy9/DaxParse-RS/tree/v0.1.0). Keep `Cargo.lock` committed and build with `--locked`.
+**Make hand-tuned DAX interactive, without chopping it up for filter placeholders.**
 
-## Native CLI quick start (PowerShell, Rust stable)
+`dax-interact` applies slicers, cross-filters, highlights, sorting and paging to the DAX behind your Fabric / Rayfin visuals. You write an ordinary `EVALUATE`. It parses the query and, for each user interaction, returns a rewritten one for your connector to run.
+
+## The problem
+
+Interactive apps often add filters by splicing strings into a marker such as `/*__FILTER_ARGUMENTS__*/`. That works for a simple query. It gets fragile once you optimize one:
+
+- A query with several `VAR`s may need the same filter in more than one place, and not in others.
+- A bare `TREATAS` in the wrong spot can silently override a filter you wrote on purpose.
+- Cross-highlighting, sorting and paging each need their own hand-written plumbing.
+- Every time you tune the query, you have to re-check the markers.
+
+`dax-interact` works on the syntax tree and, when you supply one, your model's metadata, so it can decide where each filter belongs.
+
+## Example
+
+This trend query has no markers:
+
+```dax
+EVALUATE
+VAR WindowStart = [Trend start month]
+VAR WindowEnd = [Trend end month]
+RETURN
+SUMMARIZECOLUMNS(
+    'Trend Date'[Year Month],
+    'Trend Date'[Month Start],
+    FILTER(
+        ALL('Trend Date'),
+        'Trend Date'[Month Start] >= WindowStart &&
+        'Trend Date'[Month Start] <= WindowEnd
+    ),
+    "Sales", IGNORE([Trend Net sales EUR]),
+    "Budget", IGNORE([Trend Budget EUR]),
+    "ReturnsPct", IGNORE([Trend Returns & warranty %]),
+    "OTD", IGNORE([Trend On-time delivery %])
+)
+ORDER BY 'Trend Date'[Month Start] ASC
+```
+
+A user picks a key account. The filter has to affect the two measures that set the date window as well as the main grouping:
+
+```dax
+DEFINE
+VAR __ix_f1 = TREATAS({ "Macrohard Systems" }, 'Customers'[Key Account Name])
+EVALUATE
+VAR WindowStart = CALCULATE([Trend start month], KEEPFILTERS(__ix_f1))
+VAR WindowEnd = CALCULATE([Trend end month], KEEPFILTERS(__ix_f1))
+RETURN
+SUMMARIZECOLUMNS(
+    'Trend Date'[Year Month],
+    'Trend Date'[Month Start],
+    FILTER(
+        ALL('Trend Date'),
+        'Trend Date'[Month Start] >= WindowStart &&
+        'Trend Date'[Month Start] <= WindowEnd
+    ),
+    KEEPFILTERS(__ix_f1), "Sales", IGNORE([Trend Net sales EUR]),
+    "Budget", IGNORE([Trend Budget EUR]),
+    "ReturnsPct", IGNORE([Trend Returns & warranty %]),
+    "OTD", IGNORE([Trend On-time delivery %])
+)
+ORDER BY 'Trend Date'[Month Start] ASC
+```
+
+This output is from a run without a model schema, so the result status is `degraded` (syntax-only analysis). With a schema, placement also follows your model's relationships.
+
+## What you get
+
+- **Your query stays readable.** No markers. With no active interactions, you get the query back unchanged.
+- **Model-aware placement.** Filters go where relationships say they apply, and intersect your authored filters by default. Comment hints or explicit `@Param` bindings override automatic placement.
+- **More than slicers.** Sets, ranges, blanks, text search, date parts, Top N, cross-highlighting, dynamic sort and keyset paging use one request format.
+- **It refuses rather than guesses.** An ambiguous rewrite returns a diagnostic with a source location and no DAX.
+- **You can see why.** Opt into an explanation of each placement and highlight decision.
+- **Catch problems before users do.** Lint queries from the CLI, CI or a Vite build.
+- **Runs where your app runs.** One Rust engine ships as a native CLI and as WASM for browsers, workers and Node. An adapter accepts `@microsoft/fabric-interaction-manager` selections.
+
+## Using it
+
+```ts
+import { DaxClient } from "dax-interact";
+
+const client = new DaxClient({ schema });
+const prepared = await client.prepare({ dax });
+try {
+  const result = await prepared.rewrite({
+    filters: [
+      { kind: "set", column: { table: "Customers", column: "Key Account Name" }, values: ["Macrohard Systems"] },
+    ],
+  });
+  if (result.status === "refused") throw new Error(JSON.stringify(result.diagnostics));
+  // Pass result.dax to your connector.
+} finally {
+  prepared.release();
+  client.dispose();
+}
+```
+
+Reuse the prepared query across interactions and dispose the client only on teardown. For one-shot calls use `client.rewrite(dax, request)`. To check a folder of queries:
+
+```sh
+npx dax-interact check queries --schema schema.json --strict
+```
+
+## What it is not
+
+- **Not a query executor.** It returns DAX; you run it.
+- **Not a security boundary.** Never let untrusted clients author DAX or supply model metadata.
+- **Not a proof of equivalence.** Validate results against your own model before deploying. The test corpus uses data-free templates with representative, not production, metadata.
+
+## Learn more
+
+- [Interaction requests and rewrite behavior](docs/reference.md): predicates, bindings, highlighting, paging and diagnostics.
+- [TypeScript SDK and Node CLI](packages/dax-interact/README.md): browser setup, Fabric adapter, highlight results and build checks.
+- [Glossary](GLOSSARY.md): the project's vocabulary.
+- [Agent-wiring benchmark](benchmarks/agent-wiring-eval/README.md): compares marker splicing with AST rewriting in small Vite apps.
+
+## Build from source (PowerShell)
+
+With Rust stable:
 
 ```powershell
 cargo fmt --check
@@ -16,15 +133,7 @@ $cli = (Resolve-Path '.\target\release\dax-interact.exe').Path
 & $cli bench "$f\04-round-2.dax" --request "$f\request.json" --schema "$f\schema.json" --iterations 1000
 ```
 
-`check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. All commands accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution.
-
-## Browser WASM and TypeScript
-
-The [ESM package](packages/dax-interact/README.md) bundles one WASM asset for browsers, workers and Node, including `npx dax-interact`. Vite needs no plugin. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
-
-For source builds, use Node 22.3+ and match the wasm-bindgen CLI to `Cargo.lock`. Continue from the native build above so SDK tests can compare against the native executable. Browser tests require Google Chrome.
-
-The [SpaceParts agent-wiring benchmark](benchmarks/agent-wiring-eval/README.md) exercises marker splicing and AST rewriting in isolated Vite apps without Fabric credentials.
+For the SDK, use Node 22.3+ and match the wasm-bindgen CLI to `Cargo.lock`. Continue in the same shell so SDK tests can compare against the native executable. Browser tests require Google Chrome.
 
 ```powershell
 rustup target add wasm32-unknown-unknown
@@ -40,65 +149,4 @@ npm run bench
 
 `npm run bench` measures local cold preload and first-block and steady prepared rewrite p95 across the six SpaceParts templates. Run it on your target hardware.
 
-## Integration
-
-```ts
-import { DaxClient } from "dax-interact";
-
-const client = new DaxClient({ schema });
-const prepared = await client.prepare({ dax, parameters });
-try {
-  const result = await prepared.rewrite(request);
-  if (result.status === "refused") throw new Error(JSON.stringify(result.diagnostics));
-  // Pass result.dax to your connector.
-} finally {
-  prepared.release();
-  client.dispose();
-}
-```
-
-Reuse the prepared query across interactions and dispose the client only on teardown. Supply bindings at preparation, not on prepared rewrites. For one-shot calls use `client.rewrite(dax, request)` with optional `request.config`. The Rust core's `build_schema_from_info_views` takes four JSON strings of row arrays (tables, columns, relationships, measures), optionally wrapped in `table`/`rows`. Bracketed field names are accepted. Supply the model's `caseSensitive` flag explicitly; the SDK defaults to false. Without schema, analysis is syntax-only and successful engine rewrites report `degraded`.
-
-Set `explain: true` on a request to collect placement, binding, reset and highlight decisions for one rewrite. Share only `result.explanation` (`decisions` or the human-readable `summary`), not the surrounding result, which can contain DAX and identifiers. See the [SDK example and decision fields](packages/dax-interact/README.md#browser-worker-and-node-setup). Tracing is off by default.
-
-### Request example
-
-```json
-{
-  "filters": [
-    {"kind":"set","column":{"table":"Account","column":"Account Type"},"values":["Key Account"]},
-    {"kind":"range","column":{"table":"Invoices","column":"Net Invoice Value"},"lower":100,"includeLower":false}
-  ],
-  "highlights": [
-    {"kind":"text","column":{"table":"Products","column":"Product Name"},"operator":"startsWith","value":"A"}
-  ],
-  "highlightMode":"auto",
-  "baselineCached":false
-}
-```
-
-- A field is `{"table":"T","column":"C"}`. `set` supports `operator` `in` (default), `notIn` or `tupleSet` (`columns` and row arrays in `values`); `groupOnKeys` supplies replacement fields for key-valued input. Empty sets clear selections. `range` accepts `lower`/`upper`, `includeLower`/`includeUpper` (default true); date columns use ISO `yyyy-MM-dd` or `yyyy-MM-ddTHH:mm:ss`. `blank` uses `isBlank`/`isNotBlank`; `text` uses `equals`/`contains`/`startsWith`, `value` and optional `caseSensitive`; `datePart` takes `part` (year, quarter, month, day, weekday, hour, minute, second) and numeric `value`.
-- `topN` uses positive `count`, `direction` (`asc`/`desc`), same-table `rankingFields`, a **trusted DAX expression** in `orderBy` (e.g. `[Net sales EUR]`) and optional scoped `incomingFilters`. Ranking clears ambient filters before applying the incoming selection, including restrictions on the candidate keys. Never let untrusted clients author DAX or provide arbitrary model metadata. This library is not an authorization boundary.
-- `mode` defaults to `keepFilters`. `nonVisual` targets `SUMMARIZECOLUMNS` grouping, not measure values. `replace` requires an explicit binding with a default. `-- @dax-interact: filter-target` or `-- @dax-interact: ignore-filters` immediately before a table expression or VAR overrides automatic placement. Prefer a bound slot for ambiguous unions.
-- A result `FILTER` that checks `NOT ISBLANK([alias])` over a single-key `CALCULATETABLE(SUMMARIZECOLUMNS(...), ...)` can receive filters before aggregation. For `SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= TODAY()), "Day", 'T'[D])`, interactions on `'T'[D]` intersect the enumerated keys directly, so `ALL` cannot clear them. Ambiguous inputs and interactions on a different enumeration column are refused.
-- For automatic placement in `GROUPBY(G, 'T'[D], "N", SUMX(CURRENTGROUP(), IF([V] > 0, 1, 0)))`, `G` must resolve to one `SUMMARIZECOLUMNS` variable. Filters apply inside that summary before `G` is materialized, so filtering a finer key such as `'T'[K]` can change `N` even though the output omits `K`. Ambiguous inputs are refused. An explicit `filter-target` on `GROUPBY` instead applies filter context around that expression; it does not refilter a previously materialized variable.
-- `singleQuery` requires schema and adds `__hl_` projections using the same parameter substitutions and elisions as the baseline. It uses `IGNORE` in `SUMMARIZECOLUMNS` so highlights cannot keep otherwise blank rows. Precomputed measures and inherited measure columns (including those passed through by `ADDCOLUMNS` or joins) prevent pairing; fixed `TREATAS` and `FILTER(ALL(...), ...)` variables used only as filters do not. `highlightOnly` returns the subset in `dax`; `dualQuery` also returns `highlightDax` alongside the baseline. `auto` prefers paired measures for ranked or uncached queries, otherwise a cached-baseline subset; unsupported pairing falls back with a warning.
-- `orderBy` takes keys with `alias` or `column` and optional `direction`. Include a unique tie-breaker. Aligned secondary keys are retained on ranked queries. For uncapped queries pass the returned `stateHash` with ordered values as `startAt: {"values":[100,42],"stateHash":"..."}`. A changed query (including either half of a dual query) drops the cursor. `START AT` is inclusive. Matching cursors on capped queries are refused (`DAXR2032_CAPPED_CURSOR`): an outer cursor cannot advance an inner `TOPN` window, so `topNPaging` is false. Backing sort columns can add output columns.
-
-For `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Account'[Account Type]))`:
-
-```json
-{"parameters":{"Types":{"kind":"filterValues","column":{"table":"Account","column":"Account Type"},"default":["Key Account"],"onEmpty":"useDefault"}}}
-```
-
-`filterValues` fills a `TREATAS` constructor. `filterTable` accepts one predicate, `filterSlot` consumes matching or remaining predicates as filter arguments, and `scalar` takes one literal. Use request `parameters` for direct values or `parameter` on a predicate to route it by name. Filter defaults are typed value arrays or predicate objects, not DAX snippets. `onEmpty` is `useDefault`, `elide` or `error`; absent defaults normally elide filter arguments. Scalar and unsafe elisions refuse. Authored `TREATAS` retains its authored context semantics; use an explicit `KEEPFILTERS` wrapper for intersection there.
-
-`check --json` reports tiers, capability flags, variable classification and source diagnostics. `rewrite --json` returns `ok`, `degraded` or `refused` with timings and strategy. Refusals omit DAX. Syntax checks do not establish model-level equivalence; validate results against your own model before deployment. The test corpus uses six data-free SpaceParts templates with legacy insertion comments removed and representative, not production, metadata.
-
-### Suggest bindings at authoring time
-
-`await client.suggestBindings(query)` returns `suggestions` and `diagnostics` without changing the query or configuration. Each suggestion includes the parameter `name` (without `@`), a proposed `binding`, `evidence`, all placeholder `spans` and a `reason`. Only a direct `TREATAS(@Types, 'Account'[Account Type])` or a comparison between a qualified column and a placeholder (either order) is eligible. Repeated uses must agree on kind and field. Existing bindings are checked, not replaced.
-
-For authored bindings, the type check treats `number`, `int64`, `double`, `decimal` and `currency` as one family, and `date`, `datetime` and `Date/Time` as another. Suggestions retain the model's specific type.
-
-`schemaConfirmed` requires a unique model column with a known type. With no schema or an unknown type, `syntaxOnly` omits the type. Missing or ambiguous columns and unsupported uses yield diagnostics instead of proposals. Review the evidence and explicitly copy approved bindings into the query's `parameters` before preparation. Choose any default, empty-selection behavior and filter policy yourself. [TypeScript example](packages/dax-interact/README.md#suggest-bindings-at-authoring-time).
+The engine is built on [dax-core v0.1.0](https://github.com/savoy9/DaxParse-RS/tree/v0.1.0). Keep `Cargo.lock` committed and build with `--locked`.

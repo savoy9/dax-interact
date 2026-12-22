@@ -1,0 +1,55 @@
+# Reference
+
+Interaction requests and rewrite behavior. See the [README](../README.md) for an introduction and build steps.
+
+## CLI
+
+`check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. All commands accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
+
+## Integration
+
+Supply bindings at preparation, not on prepared rewrites. For one-shot calls use `client.rewrite(dax, request)` with optional `request.config`. The Rust core's `build_schema_from_info_views` takes four JSON strings of row arrays (tables, columns, relationships, measures), optionally wrapped in `table`/`rows`. Bracketed field names are accepted. Supply the model's `caseSensitive` flag explicitly; the SDK defaults to false. Without schema, analysis is syntax-only and successful engine rewrites report `degraded`.
+
+Set `explain: true` on a request to collect placement, binding, reset and highlight decisions for one rewrite. Share only `result.explanation` (`decisions` or the human-readable `summary`), not the surrounding result, which can contain DAX and identifiers. See the [SDK example and decision fields](../packages/dax-interact/README.md#browser-worker-and-node-setup). Tracing is off by default.
+
+### Request example
+
+```json
+{
+  "filters": [
+    {"kind":"set","column":{"table":"Account","column":"Account Type"},"values":["Key Account"]},
+    {"kind":"range","column":{"table":"Invoices","column":"Net Invoice Value"},"lower":100,"includeLower":false}
+  ],
+  "highlights": [
+    {"kind":"text","column":{"table":"Products","column":"Product Name"},"operator":"startsWith","value":"A"}
+  ],
+  "highlightMode":"auto",
+  "baselineCached":false
+}
+```
+
+- A field is `{"table":"T","column":"C"}`. `set` supports `operator` `in` (default), `notIn` or `tupleSet` (`columns` and row arrays in `values`); `groupOnKeys` supplies replacement fields for key-valued input. Empty sets clear selections. `range` accepts `lower`/`upper`, `includeLower`/`includeUpper` (default true); date columns use ISO `yyyy-MM-dd` or `yyyy-MM-ddTHH:mm:ss`. `blank` uses `isBlank`/`isNotBlank`; `text` uses `equals`/`contains`/`startsWith`, `value` and optional `caseSensitive`; `datePart` takes `part` (year, quarter, month, day, weekday, hour, minute, second) and numeric `value`.
+- `topN` uses positive `count`, `direction` (`asc`/`desc`), same-table `rankingFields`, a **trusted DAX expression** in `orderBy` (e.g. `[Net sales EUR]`) and optional scoped `incomingFilters`. Ranking clears ambient filters before applying the incoming selection, including restrictions on the candidate keys. Never let untrusted clients author DAX or provide arbitrary model metadata. This library is not an authorization boundary.
+- `mode` defaults to `keepFilters`. `nonVisual` targets `SUMMARIZECOLUMNS` grouping, not measure values. `replace` requires an explicit binding with a default. `-- @dax-interact: filter-target` or `-- @dax-interact: ignore-filters` immediately before a table expression or VAR overrides automatic placement. Prefer a bound slot for ambiguous unions.
+- A result `FILTER` that checks `NOT ISBLANK([alias])` over a single-key `CALCULATETABLE(SUMMARIZECOLUMNS(...), ...)` can receive filters before aggregation. For `SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= TODAY()), "Day", 'T'[D])`, interactions on `'T'[D]` intersect the enumerated keys directly, so `ALL` cannot clear them. Ambiguous inputs and interactions on a different enumeration column are refused.
+- For automatic placement in `GROUPBY(G, 'T'[D], "N", SUMX(CURRENTGROUP(), IF([V] > 0, 1, 0)))`, `G` must resolve to one `SUMMARIZECOLUMNS` variable. Filters apply inside that summary before `G` is materialized, so filtering a finer key such as `'T'[K]` can change `N` even though the output omits `K`. Ambiguous inputs are refused. An explicit `filter-target` on `GROUPBY` instead applies filter context around that expression; it does not refilter a previously materialized variable.
+- `singleQuery` requires schema and adds `__hl_` projections using the same parameter substitutions and elisions as the baseline. It uses `IGNORE` in `SUMMARIZECOLUMNS` so highlights cannot keep otherwise blank rows. Precomputed measures and inherited measure columns (including those passed through by `ADDCOLUMNS` or joins) prevent pairing; fixed `TREATAS` and `FILTER(ALL(...), ...)` variables used only as filters do not. `highlightOnly` returns the subset in `dax`; `dualQuery` also returns `highlightDax` alongside the baseline. `auto` prefers paired measures for ranked or uncached queries, otherwise a cached-baseline subset; unsupported pairing falls back with a warning.
+- `orderBy` takes keys with `alias` or `column` and optional `direction`. Include a unique tie-breaker. Aligned secondary keys are retained on ranked queries. For uncapped queries pass the returned `stateHash` with ordered values as `startAt: {"values":[100,42],"stateHash":"..."}`. A changed query (including either half of a dual query) drops the cursor. `START AT` is inclusive. Matching cursors on capped queries are refused (`DAXR2032_CAPPED_CURSOR`): an outer cursor cannot advance an inner `TOPN` window, so `topNPaging` is false. Backing sort columns can add output columns.
+
+For `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Account'[Account Type]))`:
+
+```json
+{"parameters":{"Types":{"kind":"filterValues","column":{"table":"Account","column":"Account Type"},"default":["Key Account"],"onEmpty":"useDefault"}}}
+```
+
+`filterValues` fills a `TREATAS` constructor. `filterTable` accepts one predicate, `filterSlot` consumes matching or remaining predicates as filter arguments, and `scalar` takes one literal. Use request `parameters` for direct values or `parameter` on a predicate to route it by name. Filter defaults are typed value arrays or predicate objects, not DAX snippets. `onEmpty` is `useDefault`, `elide` or `error`; absent defaults normally elide filter arguments. Scalar and unsafe elisions refuse. Authored `TREATAS` retains its authored context semantics; use an explicit `KEEPFILTERS` wrapper for intersection there.
+
+`check --json` reports tiers, capability flags, variable classification and source diagnostics. `rewrite --json` returns `ok`, `degraded` or `refused` with timings and strategy. Refusals omit DAX. Syntax checks do not establish model-level equivalence; validate results against your own model before deployment. The test corpus uses six data-free SpaceParts templates with legacy insertion comments removed and representative, not production, metadata.
+
+### Suggest bindings at authoring time
+
+`await client.suggestBindings(query)` returns `suggestions` and `diagnostics` without changing the query or configuration. Each suggestion includes the parameter `name` (without `@`), a proposed `binding`, `evidence`, all placeholder `spans` and a `reason`. Only a direct `TREATAS(@Types, 'Account'[Account Type])` or a comparison between a qualified column and a placeholder (either order) is eligible. Repeated uses must agree on kind and field. Existing bindings are checked, not replaced.
+
+For authored bindings, the type check treats `number`, `int64`, `double`, `decimal` and `currency` as one family, and `date`, `datetime` and `Date/Time` as another. Suggestions retain the model's specific type.
+
+`schemaConfirmed` requires a unique model column with a known type. With no schema or an unknown type, `syntaxOnly` omits the type. Missing or ambiguous columns and unsupported uses yield diagnostics instead of proposals. Review the evidence and explicitly copy approved bindings into the query's `parameters` before preparation. Choose any default, empty-selection behavior and filter policy yourself. [TypeScript example](../packages/dax-interact/README.md#suggest-bindings-at-authoring-time).
