@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { wire } from "./holdout/dry-run.mjs";
-import { grade } from "./holdout/grade.mjs";
+import { gradeTrace } from "./holdout/grade.mjs";
 
 const { values } = parseArgs({ options: {
   "dry-run": { type: "boolean" }, driver: { type: "string" }, out: { type: "string" },
@@ -42,7 +42,7 @@ function trial(arm) {
     init("init", "-q");
     init("add", ".");
     init("-c", "user.name=Eval", "-c", "user.email=eval@example.invalid", "commit", "--no-gpg-sign", "-qm",
-      "SpaceParts Overview\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>");
+      "SpaceParts Overview and Detail\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>");
     init("worktree", "add", "-q", "--detach", app, "HEAD");
     const base = git("rev-parse", "HEAD");
     cpSync(join(here, "task.md"), join(app, "task.md"));
@@ -92,8 +92,8 @@ function trial(arm) {
     if (!existsSync(capture)) throw new Error("No interaction trace captured.");
     const steps = JSON.parse(readFileSync(capture, "utf8"));
     if (!steps.length) throw new Error("Empty interaction trace.");
-    result.steps = steps.map(step => ({ ...step, count: step.queries.length }));
-    const errors = grade(steps);
+    const { steps: trace, errors } = gradeTrace(steps);
+    result.steps = trace;
     result.checks.holdout = result.checks.scenario && errors.length === 0;
     result.errors.push(...errors);
     result.pass = result.errors.length === 0;
