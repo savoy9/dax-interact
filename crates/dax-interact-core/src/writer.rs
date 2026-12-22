@@ -310,6 +310,17 @@ impl<'a, 'b> Writer<'a, 'b> {
         text: String,
     ) -> Result<(), Refusal> {
         let f = fields(p);
+        if let Some(scope) = &t.result_scope
+            && f.iter().any(|field| {
+                !model::same(&field["table"], &scope.table)
+                    || scope
+                        .overridden
+                        .as_ref()
+                        .is_some_and(|c| model::same(&field["column"], c))
+            })
+        {
+            return Err(self.missing());
+        }
         if let Some(k) = &t.enumerated_key
             && (f.len() != 1 || !matches(k, &f[0]))
         {

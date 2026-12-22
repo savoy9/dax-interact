@@ -18,6 +18,13 @@ pub(crate) struct Site {
     pub tables: Vec<String>,
     pub forced: bool,
     pub enumerated_key: Option<Value>,
+    pub result_scope: Option<ResultScope>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResultScope {
+    pub table: String,
+    pub overridden: Option<String>,
 }
 
 impl Site {
@@ -29,6 +36,7 @@ impl Site {
             tables,
             forced,
             enumerated_key: None,
+            result_scope: None,
         }
     }
 }
@@ -1897,9 +1905,17 @@ impl Plan {
                 if output
                     && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
                     && args.len() == 2
-                    && self.is_filtered_aggregate(args[0], args[1]) =>
+                    && let Some((target, scope)) = self.filtered_aggregate(args[0], args[1]) =>
             {
-                self.visit(args[0], output, hint, track_top);
+                self.visit(target, output, hint, track_top);
+                if let Some(scope) = scope {
+                    self.highlight_site = None;
+                    if let Some(site) = self.sites.iter_mut().find(|s| s.node == target) {
+                        site.result_scope = Some(scope);
+                    } else {
+                        self.ambiguous(e);
+                    }
+                }
                 return;
             }
             "GROUPBY" if !forced => {
@@ -2348,41 +2364,126 @@ impl Plan {
         true
     }
 
-    fn is_filtered_aggregate(&self, calculation: Id, predicate: Id) -> bool {
-        if self.ast.function(calculation) != "CALCULATETABLE" {
-            return false;
+    fn filtered_aggregate(
+        &self,
+        calculation: Id,
+        predicate: Id,
+    ) -> Option<(Id, Option<ResultScope>)> {
+        if self.ast.function(calculation) != "CALCULATETABLE" || self.omitted(calculation) {
+            return None;
         }
         let args = self.ast.args(calculation);
-        let Some(&summary) = args.first() else {
-            return false;
+        let summary = *args.first()?;
+        if self.ast.function(summary) != "SUMMARIZECOLUMNS" || self.omitted(summary) {
+            return None;
+        }
+        let columns = self.ast.args(summary);
+        let [keys @ .., label, agg] = columns.as_slice() else {
+            return None;
         };
-        if self.ast.function(summary) != "SUMMARIZECOLUMNS" {
+        let (table, _) = self.qualified(*keys.first()?)?;
+        if !self.ast.is_label(*label) || !self.nonblank_alias(predicate, self.ast.name(*label)) {
+            return None;
+        }
+        let mut names = HashSet::new();
+        for &field in keys {
+            let (t, c) = self.qualified(field)?;
+            if !eq(t, table)
+                || self.evaluates(field)
+                || eq(c, self.ast.name(*label))
+                || !names.insert(key(c))
+            {
+                return None;
+            }
+        }
+        let mut legacy = keys.len() == 1;
+        for &filter in &args[1..] {
+            if self.evaluates(filter) {
+                return None;
+            }
+            if !self.column_bound(filter, table, None) {
+                if !self.literal_membership(filter, table) {
+                    return None;
+                }
+                legacy = false;
+            }
+        }
+        if self.omitted(*agg) {
+            return None;
+        }
+        let overridden = match self.ast.args(*agg)[..] {
+            [value]
+                if (self.ast.function(*agg) == "SUM"
+                    || legacy && aggregate(self.ast.function(*agg)))
+                    && self.qualified(value).is_some_and(|(t, _)| eq(t, table))
+                    && !self.evaluates(value) =>
+            {
+                None
+            }
+            [measure, filter] if self.ast.function(*agg) == "CALCULATE" => {
+                let name = self.ast.name(measure);
+                if self.ast.kind(measure) != BracketedName
+                    || eq(name, self.ast.name(*label))
+                    || names.contains(&key(name))
+                    || self.local_measures.contains(&key(name))
+                    || !self.model.schema.is_null() && !self.model.is_measure(name, Some(table))
+                    || self.ast.kind(filter) != BinaryExpression
+                    || self.operator(filter) != "="
+                    || self.evaluates(filter)
+                {
+                    return None;
+                }
+                let [left, right] = self.ast.children(filter)[..] else {
+                    return None;
+                };
+                let (t, c) = self.qualified(left)?;
+                if !eq(t, table)
+                    || names.contains(&key(c))
+                    || eq(c, name)
+                    || self.ast.kind(right) != LiteralExpression
+                {
+                    return None;
+                }
+                Some(c.to_owned())
+            }
+            _ => return None,
+        };
+        // Preserve the original two-site control. New shapes have one summary input.
+        if legacy && overridden.is_none() {
+            return Some((calculation, None));
+        }
+        // Only bypass the wrapper when it has no placement directive of its own.
+        let target = match self.hint(calculation) {
+            "" => summary,
+            "target" if !self.hint(summary).is_empty() => return None,
+            _ => calculation,
+        };
+        Some((
+            target,
+            Some(ResultScope {
+                table: table.to_owned(),
+                overridden,
+            }),
+        ))
+    }
+
+    fn literal_membership(&self, filter: Id, table: &str) -> bool {
+        if self.ast.kind(filter) != MembershipExpression || !eq(self.operator(filter), "IN") {
             return false;
         }
-        let [field, label, agg] = self.ast.args(summary)[..] else {
+        let [field, values] = self.ast.children(filter)[..] else {
             return false;
         };
-        let Some((table, column)) = self.qualified(field) else {
-            return false;
-        };
-        if !self.ast.is_label(label)
-            || eq(self.ast.name(label), column)
-            || !aggregate(self.ast.function(agg))
-        {
-            return false;
-        }
-        let [value] = self.ast.args(agg)[..] else {
-            return false;
-        };
-        if !self.qualified(value).is_some_and(|(t, _)| eq(t, table))
-            || self.evaluates(field)
-            || self.evaluates(value)
-            || !args[1..]
+        let items = self.ast.children(values);
+        self.qualified(field).is_some_and(|(t, _)| eq(t, table))
+            && self.ast.kind(values) == TableConstructorExpression
+            && !items.is_empty()
+            && items
                 .iter()
-                .all(|&f| !self.evaluates(f) && self.column_bound(f, table, None))
-        {
-            return false;
-        }
+                .all(|&item| self.ast.kind(item) == LiteralExpression)
+    }
+
+    fn nonblank_alias(&self, predicate: Id, label: &str) -> bool {
         let negation = self.ast.unwrap(predicate);
         if self.ast.kind(negation) != PrefixUnaryExpression || !eq(self.operator(negation), "NOT") {
             return false;
@@ -2397,7 +2498,7 @@ impl Plan {
             return false;
         };
         self.ast.kind(alias) == BracketedName
-            && eq(self.ast.name(label), self.ast.name(alias))
+            && eq(label, self.ast.name(alias))
             && !self.is_measure(self.ast.name(alias))
     }
 

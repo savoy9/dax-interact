@@ -37,17 +37,27 @@ fn evaluate_expr(tree: &ParseArena) -> NodeId {
 
 // Evaluate the limited aggregate-wrapper forms used in these tests, not arbitrary DAX.
 fn aggregate_rows(query: &str) -> Vec<(NaiveDate, i32)> {
+    grouped_rows(query)
+        .into_iter()
+        .map(|((date, key), value)| {
+            assert_eq!(None, key);
+            (date, value)
+        })
+        .collect()
+}
+
+fn grouped_rows(query: &str) -> Vec<((NaiveDate, Option<&'static str>), i32)> {
     let tree = parse_query_ok(query);
     let vars = query_var_initializers(&tree, query);
-    let rows: [(NaiveDate, &str, Option<i32>); 8] = [
-        (d(2023, 12, 31), "x", Some(11)),
-        (d(2024, 1, 1), "x", Some(2)),
-        (d(2024, 1, 1), "x", Some(3)),
-        (d(2024, 1, 1), "y", Some(9)),
-        (d(2024, 1, 2), "x", None),
-        (d(2024, 1, 2), "y", Some(7)),
-        (d(2024, 1, 3), "x", Some(0)),
-        (d(2024, 1, 3), "y", Some(5)),
+    let rows = [
+        (d(2023, 12, 31), "x", Some(11), "a"),
+        (d(2024, 1, 1), "x", Some(2), "a"),
+        (d(2024, 1, 1), "x", Some(3), "b"),
+        (d(2024, 1, 1), "y", Some(9), "a"),
+        (d(2024, 1, 2), "x", None, "a"),
+        (d(2024, 1, 2), "y", Some(7), "b"),
+        (d(2024, 1, 3), "x", Some(0), "a"),
+        (d(2024, 1, 3), "y", Some(5), "c"),
     ];
 
     fn matches(
@@ -55,7 +65,7 @@ fn aggregate_rows(query: &str) -> Vec<(NaiveDate, i32)> {
         query: &str,
         vars: &HashMap<String, NodeId>,
         filter: NodeId,
-        row: (NaiveDate, &str, Option<i32>),
+        row: (NaiveDate, &str, Option<i32>, &str),
     ) -> bool {
         if tree.nodes[filter.index()].kind == NodeKind::IdentifierName {
             let name = tree.trimmed_span(filter).text(query);
@@ -69,6 +79,14 @@ fn aggregate_rows(query: &str) -> Vec<(NaiveDate, i32)> {
             return matches(tree, query, vars, args[0], row);
         }
         let text = tree.trimmed_span(filter).text(query);
+        if text == r#"'T'[Flag] IN { "a", "b" }"# {
+            return matches!(row.3, "a" | "b");
+        }
+        if text
+            == r#"FILTER(ALL('T'[D]), NOT(ISBLANK('T'[D])) && 'T'[D] >= dt"2024-01-01T00:00:00")"#
+        {
+            return row.0 >= d(2024, 1, 1);
+        }
         if text == r#"TREATAS({ "x" }, 'T'[K])"# || text == r#"'T'[K]="x""# {
             return row.1 == "x";
         }
@@ -97,31 +115,159 @@ fn aggregate_rows(query: &str) -> Vec<(NaiveDate, i32)> {
         tree.trimmed_span(summary_args[summary_args.len() - 2])
             .text(query)
     );
-    assert_eq!(
-        "SUM('T'[X])",
-        tree.trimmed_span(summary_args[summary_args.len() - 1])
-            .text(query)
-    );
+    let scoped = match tree.trimmed_span(*summary_args.last().unwrap()).text(query) {
+        "SUM('T'[X])" => false,
+        r#"CALCULATE([Amount], 'T'[Flag] = "a")"# => true,
+        other => panic!("unexpected expression: {other}"),
+    };
+    let by_key = tree.trimmed_span(summary_args[1]).text(query) == "'T'[K]";
 
     let mut filters = Vec::new();
     filters.extend_from_slice(&calc_args[1..]);
-    filters.extend_from_slice(&summary_args[1..summary_args.len() - 2]);
+    filters.extend_from_slice(&summary_args[1 + usize::from(by_key)..summary_args.len() - 2]);
 
-    let mut grouped: BTreeMap<NaiveDate, Vec<i32>> = BTreeMap::new();
+    let mut grouped = BTreeMap::new();
     for row in rows {
         let Some(x) = row.2 else { continue };
-        if filters
-            .iter()
-            .all(|&f| matches(&tree, query, &vars, f, row))
+        if (!scoped || row.3 == "a")
+            && filters
+                .iter()
+                .all(|&f| matches(&tree, query, &vars, f, row))
         {
-            grouped.entry(row.0).or_default().push(x);
+            *grouped.entry((row.0, by_key.then_some(row.1))).or_insert(0) += x;
         }
     }
-    grouped
-        .into_iter()
-        .filter(|(_, vals)| !vals.is_empty())
-        .map(|(date, vals)| (date, vals.into_iter().sum()))
-        .collect()
+    grouped.into_iter().collect()
+}
+
+const GROUPED: &str = r#"EVALUATE FILTER(CALCULATETABLE(SUMMARIZECOLUMNS('T'[D], 'T'[K], "V", CALCULATE([Amount], 'T'[Flag] = "a")), 'T'[Flag] IN { "a", "b" }), NOT ISBLANK([V]))"#;
+
+#[test]
+fn grouped_result_intersects_summary_once_before_scoped_aggregation() {
+    let mut model = date_model();
+    model["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"table":"T","name":"Flag","dataType":"String"}));
+    model["measures"] = json!([{"table":"T","name":"Amount"}]);
+    let one_key = GROUPED.replace("'T'[K], ", "");
+    let plain = GROUPED.replace(r#"CALCULATE([Amount], 'T'[Flag] = "a")"#, "SUM('T'[X])");
+    for schema in [None, Some(&model)] {
+        for query in [GROUPED, &one_key, &plain] {
+            let analysis = run_analyze(query, None, schema);
+            assert_eq!("Canonical", analysis["tier"], "{query}: {analysis}");
+            assert_eq!(false, analysis["capabilities"]["singleQueryHighlight"]);
+            let result = run_rewrite(query, &json!({"filters":[since_january()]}), schema);
+            assert_eq!(1, result["appliedStrategy"]["injectedSites"], "{result}");
+            let reference = query.replace("}), NOT", r#"}, 'T'[D] >= dt"2024-01-01"), NOT"#);
+            let expected = grouped_rows(&reference);
+            if query == GROUPED {
+                assert_eq!(
+                    expected,
+                    vec![
+                        ((d(2024, 1, 1), Some("x")), 2),
+                        ((d(2024, 1, 1), Some("y")), 9),
+                        ((d(2024, 1, 3), Some("x")), 0),
+                    ]
+                );
+            }
+            assert!(expected.len() < grouped_rows(query).len());
+            assert_eq!(expected, grouped_rows(result["dax"].as_str().unwrap()));
+            let dual = run_rewrite(
+                query,
+                &json!({"highlightMode":"dualQuery","highlights":[since_january()]}),
+                schema,
+            );
+            assert_eq!(query, dual["dax"]);
+            assert_eq!(
+                expected,
+                grouped_rows(dual["highlightDax"].as_str().unwrap())
+            );
+        }
+        let select = json!({"kind":"set","column":{"table":"T","column":"K"},"values":["x"]});
+        let filtered = run_rewrite(&one_key, &json!({"filters":[select]}), schema);
+        let reference = one_key.replace("}), NOT", r#"}, 'T'[K]="x"), NOT"#);
+        assert_eq!(11, aggregate_rows(&one_key)[1].1);
+        assert_eq!(
+            vec![
+                (d(2023, 12, 31), 11),
+                (d(2024, 1, 1), 2),
+                (d(2024, 1, 3), 0)
+            ],
+            aggregate_rows(&reference)
+        );
+        assert_eq!(
+            aggregate_rows(&reference),
+            aggregate_rows(filtered["dax"].as_str().unwrap())
+        );
+    }
+}
+
+#[test]
+fn result_wrapper_hints_control_filter_and_dual_placement() {
+    let selection = json!({"kind":"set","column":{"table":"T","column":"K"},"values":["x"]});
+    for keys in ["'T'[D]", "'T'[D], 'T'[K]"] {
+        let query = format!(
+            "EVALUATE FILTER( -- @dax-interact: ignore-filters\n CALCULATETABLE(SUMMARIZECOLUMNS({keys}, \"V\", SUM('T'[X])), 'T'[Flag]=\"a\"), NOT ISBLANK([V]))"
+        );
+        let target = query.replace("ignore-filters", "filter-target");
+        for request in [
+            json!({"filters":[selection]}),
+            json!({"highlights":[selection],"highlightMode":"dualQuery"}),
+        ] {
+            let ignored = run_rewrite(&query, &request, None);
+            assert!(
+                ignored["dax"].is_null()
+                    && ignored["highlightDax"].is_null()
+                    && has_diag(&ignored, "DAXR2004_AMBIGUOUS_FILTER_TARGET"),
+                "{ignored}"
+            );
+            let result = run_rewrite(&target, &request, None);
+            let output = if request["highlights"].is_array() {
+                assert_eq!(target, result["dax"]);
+                &result["highlightDax"]
+            } else {
+                &result["dax"]
+            };
+            let dax = output.as_str().unwrap();
+            assert!(dax.contains(r#"'T'[Flag]="a", KEEPFILTERS("#), "{dax}");
+            assert_eq!(1, dax.matches("KEEPFILTERS(").count());
+        }
+    }
+}
+
+#[test]
+fn grouped_result_rejects_uncertain_keys_and_context_overrides() {
+    for query in [
+        GROUPED.replace("'T'[K]", "'T'[d]"),
+        GROUPED.replace("'T'[K]", "'U'[K]"),
+        GROUPED.replace("'T'[K]", "'T'[V]"),
+        GROUPED.replace("[Amount]", "CALCULATE([Amount], ALL('T'))"),
+        GROUPED.replace(r#"'T'[Flag] = "a""#, "REMOVEFILTERS('T')"),
+        GROUPED.replace("'T'[Flag] =", "'T'[K] ="),
+        GROUPED.replace(r#"{ "a", "b" }"#, "VALUES('T'[Flag])"),
+    ] {
+        let result = run_rewrite(&query, &json!({"filters":[since_january()]}), None);
+        assert!(
+            result["dax"].is_null() && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"),
+            "{query}: {result}"
+        );
+    }
+    let conflict = json!({"kind":"set","column":{"table":"T","column":"flag"},"values":["b"]});
+    let targeted = GROUPED.replace("FILTER(", "FILTER( -- @dax-interact: filter-target\n ");
+    for query in [GROUPED, &targeted] {
+        let result = run_rewrite(
+            query,
+            &json!({"highlightMode":"dualQuery","highlights":[conflict]}),
+            None,
+        );
+        assert!(
+            result["dax"].is_null()
+                && result["highlightDax"].is_null()
+                && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"),
+            "{result}"
+        );
+    }
 }
 
 // Evaluate just the date sets in these fixtures. One nonblank row per date, K="y" on Jan 2.
