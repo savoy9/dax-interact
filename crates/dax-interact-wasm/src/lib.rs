@@ -111,6 +111,28 @@ impl WasmEngine {
         )
     }
 
+    #[wasm_bindgen(js_name = cliDiffSchema)]
+    pub fn cli_diff_schema(
+        &self,
+        old: &str,
+        new: &str,
+        queries: &str,
+        config: Option<String>,
+        strict: bool,
+        json: bool,
+    ) -> Result<String, JsError> {
+        let result = engine::diff_schema(
+            old,
+            new,
+            serde_json::from_str(queries)?,
+            config.as_deref(),
+            strict,
+            json,
+        )
+        .map_err(|e| JsError::new(&e))?;
+        Ok(serde_json::to_string(&result)?)
+    }
+
     #[wasm_bindgen(js_name = cliImportSchema)]
     pub fn cli_import_schema(
         &self,
