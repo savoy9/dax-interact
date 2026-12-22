@@ -133,6 +133,14 @@ export function configJson({ parameters }: QueryConfig, runtime = false) {
     Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b, runtime)])) }, finiteNumbers);
 }
 
+function cursorScalar(v: Scalar) {
+  if (v !== null && typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean")
+    throw new TypeError("Expected a scalar cursor value or explicit null for BLANK.");
+  if (Number.isInteger(v) && !Number.isSafeInteger(v))
+    throw new TypeError("Slicer cursor integers must be safe integers.");
+  return v;
+}
+
 export function slicerJson(o: SlicerOptions, request: InteractionRequest) {
   if (o.pageSize !== undefined && (!Number.isSafeInteger(o.pageSize) || o.pageSize <= 0))
     throw new TypeError("Expected a positive safe integer page size.");
@@ -141,11 +149,7 @@ export function slicerJson(o: SlicerOptions, request: InteractionRequest) {
     field: field(o.field), key: o.key && field(o.key), filters: optional(request.filters, predicate),
     includeSelf: o.includeSelf, includeBlank: o.includeBlank, search: o.search, pageSize: o.pageSize,
     nonEmptyMeasure: nonEmptyMeasure && { table: nonEmptyMeasure.table, name: nonEmptyMeasure.name },
-    after: after && { values: copy(after.values, v => {
-      if (Number.isInteger(v) && !Number.isSafeInteger(v))
-        throw new TypeError("Slicer cursor integers must be safe integers.");
-      return v;
-    }), stateHash: after.stateHash },
+    after: after && { values: copy(after.values, cursorScalar), stateHash: after.stateHash },
   }, finiteNumbers);
 }
 

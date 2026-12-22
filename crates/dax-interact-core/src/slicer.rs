@@ -49,11 +49,13 @@ fn scope_filters(
     let mut scoped = Vec::new();
     for p in predicates {
         let mut exclude = is_own(&fields(p))?;
-        if list(&p["groupOnKeys"]).len() == 1 {
+        let keys = list(&p["groupOnKeys"]);
+        if !keys.is_empty() {
             let declared = p
                 .get("column")
                 .map_or_else(|| list(&p["columns"]), std::slice::from_ref);
-            exclude |= is_own(declared)?;
+            let declared_own = is_own(declared)?;
+            exclude |= keys.len() == 1 && declared_own;
         }
         // Keep mixed tuples intact: removing just one component changes their meaning.
         if exclude {
@@ -154,8 +156,7 @@ fn build(model: &Model, options: &Value) -> Result<Value, Refusal> {
 }
 
 fn cursor_literal(value: &Value, ty: Option<&str>) -> Result<String, Refusal> {
-    let ty = known_data_type(ty).map(str::to_ascii_lowercase);
-    let compatible = match ty.as_deref() {
+    let compatible = match ty {
         Some("int64") => {
             value.is_i64() || contracts::raw_number(value).is_some_and(|s| s.parse::<i64>().is_ok())
         }
@@ -175,7 +176,7 @@ fn cursor_literal(value: &Value, ty: Option<&str>) -> Result<String, Refusal> {
     if !compatible {
         return Err(mismatch());
     }
-    literal(value, ty.as_deref()).map_err(|_| mismatch())
+    literal(value, ty).map_err(|_| mismatch())
 }
 
 fn page(
@@ -202,7 +203,15 @@ fn page(
         .join(", ");
     let render = |rows: &str| format!("EVALUATE TOPN({size}, {rows}, {inner})\nORDER BY {outer}");
     let mut dax = render(rows);
-    let hash = format!("{:X}", Sha256::digest(&dax));
+    // A type hint can change the seek literal without changing the first page's DAX.
+    let types = order
+        .iter()
+        .map(|f| known_data_type(type_of(model, f)).map(str::to_ascii_lowercase))
+        .collect::<Vec<_>>();
+    let mut digest = Sha256::new();
+    digest.update(&dax);
+    digest.update(json!(types).to_string());
+    let hash = format!("{:X}", digest.finalize());
     let after = &options["after"];
     if !after.is_null() {
         let values = list(&after["values"]);
@@ -214,12 +223,11 @@ fn page(
             .hint("Restart from the first page."));
         }
         let mut seek = String::new();
-        for (field, value) in order.iter().zip(values).rev() {
-            let col = field_dax(field);
+        for ((col, ty), value) in columns.iter().zip(types).zip(values).rev() {
             let (greater, equal) = if value.is_null() {
                 (format!("NOT(ISBLANK({col}))"), format!("ISBLANK({col})"))
             } else {
-                let v = cursor_literal(value, type_of(model, field))?;
+                let v = cursor_literal(value, ty.as_deref())?;
                 (
                     format!("NOT(ISBLANK({col})) && {col} > {v}"),
                     format!("{col} == {v}"),

@@ -133,7 +133,7 @@ fn mixed_group_keys_keep_the_entire_cascading_tuple() {
     let display = json!({"table":"T","column":"K"});
     let key = json!({"table":"T","column":"X"});
     let date = json!({"table":"T","column":"D"});
-    let options = json!({
+    let mut options = json!({
         "field": display, "key": key,
         "filters": [
             {"kind":"set","column":display,"groupOnKeys":[key,date],"values":[[17,"2024-01-01"]]},
@@ -146,6 +146,15 @@ fn mixed_group_keys_keep_the_entire_cascading_tuple() {
     assert_eq!(dax.matches("TREATAS(").count(), 1);
     assert!(
         dax.contains(r#"KEEPFILTERS(TREATAS({ (17, dt"2024-01-01T00:00:00") }, 'T'[X], 'T'[D]))"#)
+    );
+    options["filters"][0]["column"]["column"] = "Missing".into();
+    let refused = parse_json(&build_slicer_query(
+        &options.to_string(),
+        Some(&date_model().to_string()),
+    ));
+    assert_eq!(
+        refused["diagnostics"][0]["code"],
+        "DAXR1002_UNKNOWN_REFERENCE"
     );
 }
 
@@ -177,6 +186,12 @@ fn untyped_cursor_fields_use_authored_hints_even_when_the_key_is_the_sort_column
         assert!(dax.contains(r#"'T'[D] > dt"2024-01-01T00:00:00""#));
         if !options["key"].is_null() {
             assert!(dax.contains(r#"'T'[K] > "Lee""#));
+            options["key"]["dataType"] = "string".into();
+            let stale = parse_json(&build_slicer_query(
+                &options.to_string(),
+                Some(&schema.to_string()),
+            ));
+            assert_eq!(stale["diagnostics"][0]["code"], "DAXR2031_CURSOR");
         }
     }
 }

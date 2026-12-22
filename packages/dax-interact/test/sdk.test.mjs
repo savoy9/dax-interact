@@ -24,6 +24,7 @@ test("slicer options preserve a Fabric match-none filter and reject invalid curs
     await assert.rejects(client.buildSlicerQuery({ ...options, after }), /DAXR2031_CURSOR/);
     await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail"] } }, empty), /DAXR2031_CURSOR/);
     await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail", NaN] } }, empty), /finite number/);
+    await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: [, 42] } }, empty), /explicit null/);
     for (const key of [Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1]) {
       await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail", key] } }, empty), /safe integer/);
     }
