@@ -3,11 +3,13 @@ import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { extname, sep } from "node:path";
 import type { Diagnostic, QueryAnalysis, RewriteResult } from "./contracts.js";
 import { createEngine } from "./engine.js";
+import { importSchema } from "./schema-import.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 
 function parse([command, path, ...args]: string[]) {
   if (!path || !["check", "rewrite", "bench"].includes(command))
-    throw new Error("Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]");
+    throw new Error(`Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]
+       dax-interact schema import (--catalog FILE | --tables FILE --columns FILE --relationships FILE --measures FILE) --case-sensitive true|false [--output FILE]`);
   const options = new Map<string, string>();
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
@@ -133,9 +135,13 @@ function run(engine: WasmEngine, { command, path, options }: ReturnType<typeof p
 }
 
 try {
-  const args = parse(process.argv.slice(2));
+  const args = process.argv.slice(2);
+  const query = args[0] === "schema" && args[1] === "import" ? undefined : parse(args);
   const engine = await createEngine();
-  try { process.exitCode = run(engine, args); }
+  try {
+    if (query) process.exitCode = run(engine, query);
+    else await importSchema(engine, args.slice(2));
+  }
   finally { engine.free(); }
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);

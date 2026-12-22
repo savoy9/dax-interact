@@ -110,4 +110,17 @@ impl WasmEngine {
             collation.as_deref(),
         )
     }
+
+    #[wasm_bindgen(js_name = cliImportSchema)]
+    pub fn cli_import_schema(
+        &self,
+        tables: &str,
+        columns: &str,
+        relationships: &str,
+        measures: &str,
+        case_sensitive: bool,
+    ) -> Result<String, JsError> {
+        engine::import_schema(tables, columns, relationships, measures, case_sensitive)
+            .map_err(|e| JsError::new(&e))
+    }
 }

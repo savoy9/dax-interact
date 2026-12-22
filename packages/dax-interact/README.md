@@ -17,6 +17,15 @@ Exit codes are 0 for success, 1 for incompatibility, strict warnings or refusal,
 
 See the [changelog and compatibility policy](https://github.com/savoy9/dax-interact/blob/main/CHANGELOG.md) for the SDK, CLI and diagnostic codes.
 
+Create `schema.json` offline from a complete Rayfin v3 catalog (`node:sqlite`, Node 22.13+) or four saved `INFO.VIEW` results. Set `--case-sensitive` to the actual model setting. Use `--output` for atomic replacement, or omit it to print JSON.
+
+```sh
+npx dax-interact schema import --catalog ".schema/models/DATASET_ID/model.sqlite" --case-sensitive false --output schema.json
+npx dax-interact schema import --tables tables.json --columns columns.json --relationships relationships.json --measures measures.json --case-sensitive false --output schema.json
+```
+
+Refresh a stale cache separately with `npx fabric-app-semantic-model-tools query-schema --alias sales --refresh` (replace `sales` with the connector alias). Check that refresh succeeded before importing. See [schema import](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#import-a-model-schema) for the Rayfin export commands and required fields.
+
 ## Browser, worker and Node setup
 
 Import the SDK directly from a page, module worker or Node. Vite 6–8 require no plugin, public directory or special CORS credentials. Deploy the full build under the configured base. For unbundled ESM, keep the single `.wasm` file adjacent to the generated JavaScript.

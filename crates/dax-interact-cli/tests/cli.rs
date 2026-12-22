@@ -26,6 +26,62 @@ fn json_output(args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn schema_import_validates_before_replacing_a_snapshot() {
+    let dir = env::temp_dir().join(format!("dax-import-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let args = [
+        "schema",
+        "import",
+        "--tables",
+        "tables",
+        "--columns",
+        "columns",
+        "--relationships",
+        "relationships",
+        "--measures",
+        "measures",
+        "--output",
+        "schema.json",
+        "--case-sensitive",
+        "false",
+    ];
+    let (out, err) = run(&dir, &args[..12], 2);
+    assert!(out.is_empty() && err.contains(r#"EVALUATE ROW("Insensitive", "a" = "A")"#));
+    fs::write(
+        dir.join("tables"),
+        r#"[{"Name":"T","IsHidden":false,"CalculationGroupPrecedence":null}]"#,
+    )
+    .unwrap();
+    fs::write(dir.join("columns"), r#"[{"Table":"T","Name":"N","DataType":"Integer","SortByColumn":null,"IsKey":true,"IsHidden":false}]"#).unwrap();
+    fs::write(dir.join("relationships"), "[]").unwrap();
+    fs::write(dir.join("measures"), "[]").unwrap();
+    fs::write(dir.join("schema.json"), "old").unwrap();
+    assert_eq!(run(&dir, &args, 0), (String::new(), String::new()));
+    let snapshot = fs::read_to_string(dir.join("schema.json")).unwrap();
+    let schema: Value = serde_json::from_str(&snapshot).unwrap();
+    assert_eq!(schema["caseSensitive"], false);
+    assert_eq!(schema["columns"][0]["dataType"], "int64");
+    fs::write(dir.join("query.dax"), "EVALUATE VALUES('T'[N])").unwrap();
+    run(&dir, &["check", "query.dax", "--schema", "schema.json"], 0);
+    for bad in [
+        r#"{"truncated":true,"truncated":false,"rows":[]}"#,
+        r#"{"table":{"rows":[],"error":{"category":"overflow"}}}"#,
+        r#"[{"Table":"Missing","Name":"M"}]"#,
+        r#"[{"Table":"T","Name":"M"},{"Table":"T","Name":"m"}]"#,
+        r#"{"rows":[{"Table":"T","Name":"M"}],"totalRows":2}"#,
+        r#"{"rows":["#,
+    ] {
+        fs::write(dir.join("measures"), bad).unwrap();
+        assert!(run(&dir, &args, 2).0.is_empty());
+        assert_eq!(
+            fs::read_to_string(dir.join("schema.json")).unwrap(),
+            snapshot
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn check_separates_text_diagnostics_and_applies_strict_only_to_warnings() {
     let (stdout, stderr) = run(Path::new(FIXTURES), &["check", "invoice-lines.dax"], 0);
     assert_eq!(
