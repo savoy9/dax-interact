@@ -40,7 +40,11 @@ test("SpaceParts Overview and Detail interactions", async () => {
     for (const option of Array.from(select.options)) option.selected = values.includes(option.value);
     fireEvent.change(select);
   };
-  const selected = (name: string) => Array.from(list(name).selectedOptions, option => option.value);
+  function checkSlicer(select: HTMLSelectElement, values: string[], selected: string[]) {
+    expect(Array.from(select.options, option => [option.value, option.label]))
+      .toEqual(values.map(value => [value, value || "All months"]));
+    expect(Array.from(select.selectedOptions, option => option.value)).toEqual(selected);
+  }
   const busy = () => screen.getByRole("main").getAttribute("aria-busy");
   const rows = (pattern: RegExp) => screen.queryAllByText(pattern).map(row => row.textContent);
   const output = (name: string, key: string) =>
@@ -57,7 +61,7 @@ test("SpaceParts Overview and Detail interactions", async () => {
       expect(rows(/^INV-\d+: /)).toEqual(drill
         ? ["INV-101", "INV-102"].map(id => `${id}: ${latest.get(`Invoice:${id}`)}`)
         : []);
-      expect(rows(/^2022-\d\d: /)).toEqual(drill
+      expect(rows(/^\d{4}-\d{2}:/)).toEqual(drill
         ? []
         : ["2022-06", "2022-07"].map(month => `${month}: ${latest.get(`Trend:${month}`)}`));
       if (drill) {
@@ -77,9 +81,9 @@ test("SpaceParts Overview and Detail interactions", async () => {
         output("Detail total", "Total:Sales");
       } else {
         expect(screen.queryByLabelText("Detail total")).toBeNull();
-        expect(month().value).toBe(period);
-        expect(selected("System")).toEqual(systems);
-        expect(selected("Product Type")).toEqual(productTypes);
+        checkSlicer(month(), ["", "2022-06", "2022-07"], [period]);
+        checkSlicer(list("System"), ["East", "West"], systems);
+        checkSlicer(list("Product Type"), ["Engine", "Other"], productTypes);
         for (const [group, labels, active] of [
           ["Key Account", ["Macrohard Systems", "Orbit"], account],
           ["Product Type", ["Engine", "Other"], type],

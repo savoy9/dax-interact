@@ -45,7 +45,8 @@ Back and Reset. The final sequence selects Other in the slicer and Engine
 in the chart, switches directly to a Key Account, then resets Overview with
 all three slicers and a bar selected. It spies on the Rayfin `executeQuery` boundary and varies the
 returned display values to catch stale renders in every row of both charts
-and Trend, the KPIs, invoice rows and totals. It checks each chart's complete
+and Trend, the KPIs, invoice rows and totals. On every Overview load it checks
+all three slicers' ordered options and selections. It checks each chart's complete
 bar and drill-button order and rejects leftover Overview controls, charts or
 KPIs on Detail. Each visible target must load
 once on page entry and once when its filter context changes. Unchanged
