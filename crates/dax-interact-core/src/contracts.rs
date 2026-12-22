@@ -19,8 +19,8 @@ pub fn request_fields(raw: &str) -> Result<BTreeMap<String, Box<RawValue>>, Stri
             let mut fields = Self::Value::new();
             while let Some((key, value)) = access.next_entry::<String, Box<RawValue>>()? {
                 if let Some(previous) = fields.get(&key) {
-                    let discarded =
-                        read_value(previous.get(), 1, true).map_err(M::Error::custom)?;
+                    let discarded = read_value(previous.get(), 1, ReadMode::PreserveNumbers)
+                        .map_err(M::Error::custom)?;
                     validate_contract(&json!({ (&key): discarded }), "request")
                         .map_err(M::Error::custom)?;
                 }
@@ -86,7 +86,11 @@ pub fn raw_number(v: &Value) -> Option<&str> {
 }
 
 pub fn read_json(raw: &str, kind: &str) -> Result<Value, String> {
-    let v = read_value(raw, 0, matches!(kind, "request" | "config")).map_err(|e| {
+    let mode = match kind {
+        "request" | "config" => ReadMode::PreserveNumbers,
+        _ => ReadMode::Normal,
+    };
+    let v = read_value(raw, 0, mode).map_err(|e| {
         // serde_json decodes escaped UTF-16 eagerly; normalize lone-surrogate errors cleanly.
         let message = e.to_string();
         if !message.contains("hex escape") && !message.contains("surrogate") {
@@ -139,13 +143,24 @@ pub fn input_value(v: &Value) -> Value {
     }
 }
 
-fn read_value(raw: &str, depth: usize, preserve_numbers: bool) -> serde_json::Result<Value> {
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Normal,
+    PreserveNumbers,
+    RejectDuplicates,
+}
+
+pub(crate) fn read_metadata(raw: &str) -> serde_json::Result<Value> {
+    read_value(raw, 0, ReadMode::RejectDuplicates)
+}
+
+fn read_value(raw: &str, depth: usize, mode: ReadMode) -> serde_json::Result<Value> {
     let raw = raw.trim_matches([' ', '\t', '\r', '\n']);
     let container = matches!(raw.as_bytes().first(), Some(b'{' | b'['));
     if !container {
         let value: Value = serde_json::from_str(raw)?;
         return Ok(match &value {
-            Value::Number(n) if preserve_numbers && n.as_str() != raw => {
+            Value::Number(n) if mode == ReadMode::PreserveNumbers && n.as_str() != raw => {
                 json!({ RAW_NUMBER_KEY: raw })
             }
             _ => value,
@@ -159,7 +174,7 @@ fn read_value(raw: &str, depth: usize, preserve_numbers: bool) -> serde_json::Re
     let mut deserializer = serde_json::Deserializer::from_str(raw);
     let visitor = Container {
         depth: depth + 1,
-        preserve_numbers,
+        mode,
         lookahead: None,
     };
     let value = match deserializer.deserialize_any(visitor) {
@@ -199,7 +214,7 @@ impl io::Read for Lookahead<'_> {
 #[derive(Clone, Copy)]
 struct Container<'a> {
     depth: usize,
-    preserve_numbers: bool,
+    mode: ReadMode,
     lookahead: Option<&'a Cell<u8>>,
 }
 
@@ -211,7 +226,7 @@ impl<'de> DeserializeSeed<'de> for Container<'_> {
             return de.deserialize_option(self);
         }
         let raw = <&RawValue>::deserialize(de)?;
-        read_value(raw.get(), self.depth, self.preserve_numbers).map_err(D::Error::custom)
+        read_value(raw.get(), self.depth, self.mode).map_err(D::Error::custom)
     }
 }
 
@@ -236,7 +251,7 @@ impl<'de> Visitor<'de> for Container<'_> {
             return de.deserialize_any(self);
         }
         let raw = Box::<RawValue>::deserialize(de)?;
-        read_value(raw.get(), self.depth, self.preserve_numbers).map_err(D::Error::custom)
+        read_value(raw.get(), self.depth, self.mode).map_err(D::Error::custom)
     }
 
     fn visit_map<M: MapAccess<'de>>(self, mut access: M) -> Result<Value, M::Error> {
@@ -245,7 +260,9 @@ impl<'de> Visitor<'de> for Container<'_> {
             // Decode each occurrence independently, then replace it atomically.
             // This also validates strings in discarded duplicate properties.
             let value = access.next_value_seed(self)?;
-            map.insert(key, value);
+            if map.insert(key, value).is_some() && self.mode == ReadMode::RejectDuplicates {
+                return Err(M::Error::custom("Duplicate metadata field."));
+            }
         }
         escape_number_object(&mut map);
         Ok(Value::Object(map))
