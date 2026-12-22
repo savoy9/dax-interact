@@ -1,4 +1,4 @@
-# SpaceParts agent wiring: T1 Overview and Detail
+# SpaceParts agent wiring: T1 Overview and Detail, T4 advanced interactions
 
 Run from the repository root with Git, Node 22.18+, npm and the
 [Rust WASM build tools](../../packages/dax-interact/README.md#browser-worker-and-node-setup).
@@ -23,6 +23,37 @@ files changed in A and zero in B. These are smoke results, not agent pass rates.
 Dry-run also checks the reference manager's handling of overlapping batches;
 agent trials are not required to use its private modules or scheduling.
 
+## T4: advanced interactions and safety rails
+
+Select `--task T4` with either `--dry-run` or `--driver PATH`. The default
+remains T1. Use separate output directories to keep both scorecards.
+
+```powershell
+node benchmarks\agent-wiring-eval\run.mjs --task T4 --dry-run --out benchmarks\agent-wiring-eval\scorecard\T4
+node --test benchmarks\agent-wiring-eval\holdout\t4\grade.test.mjs
+```
+
+Both arms receive the [same task](task-t4.md) and an unwired Advanced panel
+overlaid on the unwired app, independent of any prior T1 solution. The hidden
+jsdom scenario drives blank selection and clearing, mixed-case substring and
+prefix searches, Top-N under changing Month and count, and two Detail pages
+in each direction. The connector spy varies Sales and Quantity per request
+to catch stale results without changing account labels or Detail cursor keys.
+It checks the actual connector requests against the inline
+and SDK template variants, not arbitrary equivalent DAX. T4 uses an uncapped
+Detail projection instead of T1's capped invoice rows so that inclusive
+`START AT` can advance to the first unseen key.
+
+`packet.dax` sits outside the compatible `src/queries` set on purpose: the
+fused UNION needs different filter scope per branch. The panel must show
+a structured refusal or degradation explaining the limitation, dispatch
+nothing and recover on Clear. A generic error mentioning the packet fails.
+The dry run exercises a guard in A and the SDK's ambiguous-target refusal in B.
+Expect 13 supported requests per arm and none for the packet. For Tier 2
+replay, `scorecard.json` stores `task`, each trial's `steps[].queries`,
+`queryTargets` and `count`, Detail input `cursor` and returned `result.next` (values and
+state hash), plus the displayed result or diagnostic. No live queries run.
+
 ## Agent trial
 
 Replace `--dry-run` with `--driver PATH` pointing to a trusted Node script.
@@ -39,7 +70,7 @@ checks that Vite emitted the packaged WASM asset unchanged, runs the original ap
 (`tsc -b`, `vite build`, `vitest run`) and additionally runs `dax-interact
 check src/queries` in B. Schema-unavailable warnings are expected offline.
 
-The jsdom grader drives the [shared task](task.md) through single and combined
+The T1 jsdom grader drives the [shared task](task.md) through single and combined
 slicers, independent clears, switches within and between charts, drill-through,
 Back and Reset. The final sequence selects Other in the slicer and Engine
 in the chart, switches directly to a Key Account, then resets Overview with
