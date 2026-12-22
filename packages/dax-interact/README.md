@@ -17,6 +17,8 @@ Exit codes are 0 for success, 1 for incompatibility, strict warnings or refusal,
 
 See the [changelog and compatibility policy](https://github.com/savoy9/dax-interact/blob/main/CHANGELOG.md) for the SDK, CLI and diagnostic codes.
 
+The package includes dependency licenses and attributions in `dist/THIRD-PARTY-NOTICES.txt` and `dist/COPYRIGHT-library.html`.
+
 Create `schema.json` offline from a complete Rayfin v3 catalog (`node:sqlite`, Node 22.13+) or four saved `INFO.VIEW` results. Set `--case-sensitive` to the actual model setting. Use `--output` for atomic replacement, or omit it to print JSON.
 
 ```sh

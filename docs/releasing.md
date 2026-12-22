@@ -5,8 +5,10 @@ The maintainer owns the public, unscoped `dax-interact` package on a personal np
 ## Prepare a release
 
 1. Update the [changelog](../CHANGELOG.md) under the compatibility policy. Use one stable `X.Y.Z` version for the Cargo workspace, all three crates and `packages/dax-interact/package.json`. Refresh `Cargo.lock` and `packages/dax-interact/package-lock.json` when bumping versions. Keep dependency URLs public; private mirrors belong only in user settings.
-2. Follow the [source build instructions](../README.md#build-from-source-powershell). In `packages/dax-interact`, run `npm run pack:smoke -- vX.Y.Z` after the build. This checks the tag against npm, its lockfile and the effective Cargo package versions, checks the exact packed file list, then installs offline in a temporary app and runs the CLI. The tested file is `dax-interact.tgz`.
+2. Follow the [source build instructions](../README.md#build-from-source-powershell). In `packages/dax-interact`, run `npm run pack:smoke -- vX.Y.Z` after the build. This checks the tag against npm, its lockfile and the workspace crates, checks the exact file list, then installs offline in a temporary app and runs `schema import`, `check`, `rewrite` and `bench`. It rejects local source paths and compares the installed notices with the locked WASM dependencies and Rust toolchain. The tested file is `dax-interact.tgz`.
 3. After human review, merge and wait for CI to pass. On the reviewed `main` commit, create and push only the matching tag, e.g. `git tag v0.1.0` then `git push origin v0.1.0`. Restrict release tag creation to maintainers. Check the **npm release** run's commit and build log. It uses `npm ci`, locked Cargo builds and the matching locked wasm-bindgen CLI, then uploads the tested `.tgz` directly (not a ZIP) and logs its SHA-256.
+
+The build asks Cargo for the effective WASM flags using a temporary offline build script before appending path remaps. It generates `dist/THIRD-PARTY-NOTICES.txt` from the normal WASM dependency graph and the compiler's license files, and includes the standard library's `dist/COPYRIGHT-library.html`. Use the same Rust toolchain to build and pack. Review dependency license and attribution changes with lockfile updates; an unrecognized license requires explicit handling before release.
 
 ## First release only: v0.1.0
 
