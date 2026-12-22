@@ -6,7 +6,7 @@
 
 ### Issue tracker
 
-GitHub Issues on `savoy9/dax-interact` via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+GitHub Issues on `savoy9/dax-interact` via the `gh` CLI. See `docs/agents/issue-tracker.md`. Claim an issue before doing any work on it (see "Claiming work" there).
 
 ### Triage labels
 
