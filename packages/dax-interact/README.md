@@ -4,9 +4,10 @@ ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does n
 
 ## Node CLI
 
-The npm package includes the Rust engine. With Node 22.3 or newer:
+The npm package includes the WASM engine. With Node 22.3 or newer, no Rust installation is needed:
 
 ```sh
+npm install dax-interact
 npx dax-interact check queries --schema schema.json --strict --json
 npx dax-interact rewrite query.dax --request request.json --config config.json --json
 npx dax-interact bench query.dax --request request.json --iterations 1000
@@ -14,13 +15,15 @@ npx dax-interact bench query.dax --request request.json --iterations 1000
 
 Exit codes are 0 for success, 1 for incompatibility, strict warnings or refusal, and 2 for usage or input errors. `bench` measures prepared rewrites after 50 warm-ups. Node timings include the WASM JSON bridge and result decoding, not file I/O or query execution.
 
+See the [changelog and compatibility policy](https://github.com/savoy9/dax-interact/blob/main/CHANGELOG.md) for the SDK, CLI and diagnostic codes.
+
 ## Browser, worker and Node setup
 
 Import the SDK directly from a page, module worker or Node. Vite 6–8 require no plugin, public directory or special CORS credentials. Deploy the full build under the configured base. For unbundled ESM, keep the single `.wasm` file adjacent to the generated JavaScript.
 
-See the [minimal Vite app](test/vite) for a parameterized rewrite. The browser test uses an installed Google Chrome via `playwright-core` and runs the app in development and static preview at `/` and `/demo/`.
+See the [minimal Vite app](https://github.com/savoy9/dax-interact/tree/main/packages/dax-interact/test/vite) for a parameterized rewrite. The browser test uses an installed Google Chrome via `playwright-core` and runs the app in development and static preview at `/` and `/demo/`.
 
-To build from source, install Rust stable, `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version 0.2.130 --locked`. Run `npm install`, `npm run build`, `npm run typecheck` and `npm test` in this package. The locked Cargo build generates the WASM module; wasm-bindgen generates its ESM glue and declarations before TypeScript compilation.
+To build from source, install Rust stable, `rustup target add wasm32-unknown-unknown` and `cargo install wasm-bindgen-cli --version 0.2.130 --locked`. Run `npm ci`, `npm run build`, `npm run typecheck` and `npm test` in this package. The locked Cargo build generates the WASM module; wasm-bindgen generates its ESM glue and declarations before TypeScript compilation.
 
 For native comparisons, run `cargo build --release --locked -p dax-interact-cli` at the workspace root and set `DAX_INTERACT_CLI` to the absolute path of `target/release/dax-interact` (`.exe` on Windows) before `npm test`. CI requires this path. The native CLI and the WASM bridge share the Rust core; the SDK also checks independent reference outputs.
 

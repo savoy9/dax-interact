@@ -15,6 +15,17 @@ Interactive apps often add filters by splicing strings into a marker such as `/*
 
 `dax-interact` works on the syntax tree and, when you supply one, your model's metadata, so it can decide where each filter belongs.
 
+## Install
+
+With Node 22.3 or newer, install the SDK and CLI together. The npm package includes the WASM engine; consumers need neither Rust nor a native binary.
+
+```sh
+npm install dax-interact
+npx dax-interact check query.dax
+```
+
+Until the [first npm release](docs/releasing.md), use `npm install ./dax-interact.tgz` with the tested release artifact instead, or [build from source](#build-from-source-powershell).
+
 ## Example
 
 This trend query has no markers:
@@ -114,6 +125,7 @@ npx dax-interact check queries --schema schema.json --strict
 
 - [Interaction requests and rewrite behavior](docs/reference.md): predicates, bindings, highlighting, paging and diagnostics.
 - [TypeScript SDK and Node CLI](packages/dax-interact/README.md): browser setup, Fabric adapter, highlight results and build checks.
+- [Changelog and compatibility policy](CHANGELOG.md) and [maintainer release steps](docs/releasing.md).
 - [Glossary](GLOSSARY.md): the project's vocabulary.
 - [Agent-wiring benchmark](benchmarks/agent-wiring-eval/README.md): compares marker splicing with AST rewriting in small Vite apps.
 
@@ -140,7 +152,7 @@ rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130 --locked
 $env:DAX_INTERACT_CLI = $cli
 Set-Location packages\dax-interact
-npm install
+npm ci
 npm run build
 npm run typecheck
 npm test

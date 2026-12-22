@@ -1,0 +1,61 @@
+name: npm release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  # Includes npm 11.21.3 (staged publishing requires 11.15+).
+  NODE_VERSION: '24.24.0'
+
+jobs:
+  build:
+    if: github.repository == 'savoy9/dax-interact' && !github.event.deleted
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/dax-interact
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Install WASM toolchain
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Build and smoke-test the release tarball
+        run: |
+          npm ci
+          npm run build
+          npm run pack:smoke -- "$GITHUB_REF_NAME"
+          sha256sum dax-interact.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: packages/dax-interact/dax-interact.tgz
+          archive: false
+          if-no-files-found: error
+
+  stage:
+    needs: build
+    if: github.ref != 'refs/tags/v0.1.0'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: dax-interact.tgz
+      - name: Stage for maintainer approval with 2FA
+        run: npm stage publish ./dax-interact.tgz --access public --provenance

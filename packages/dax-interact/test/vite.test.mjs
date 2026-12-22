@@ -1,31 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { build, createServer, preview } from "vite";
+import { installPacked } from "./packed.mjs";
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "dax-vite-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   cpSync(new URL("./vite/", import.meta.url), root, { recursive: true });
-  writeFileSync(join(root, "package.json"), JSON.stringify({ name: "vite-example", type: "module" }));
-  const npm = (cwd, ...args) => execFileSync(process.execPath, [process.env.npm_execpath, ...args],
-    { cwd, encoding: "utf8" });
-  const tarball = npm(process.cwd(), "pack", "--silent", "--pack-destination", root).trim();
-  npm(root, "install", "--offline", "--no-audit", "--no-fund", "./" + tarball);
-  const files = readdirSync(join(root, "node_modules/dax-interact/dist"));
-  assert.deepEqual(files.filter(f => f.endsWith(".wasm")), ["dax_interact_wasm_bg.wasm"]);
-  assert.ok(!files.includes("_framework"));
-  writeFileSync(join(root, "query.dax"), 'EVALUATE ROW("Value", 1)');
-  writeFileSync(join(root, "request.json"), "{}");
-  const cli = (command, ...args) => JSON.parse(npm(root, "exec", "--offline", "--", "dax-interact",
-    command, "query.dax", "--json", ...args));
-  assert.equal(cli("check")[0].path, "query.dax");
-  assert.equal(cli("rewrite", "--request", "request.json").dax, 'EVALUATE ROW("Value", 1)');
-  assert.equal(cli("bench", "--request", "request.json", "--iterations", "2").iterations, 2);
+  installPacked(root);
   const result = execFileSync(process.execPath, ["--input-type=module", "-e",
     `import "dax-interact/target"; import { rewrite } from "./rewrite.js"; console.log(JSON.stringify(await rewrite()))`], { cwd: root });
   assertRewrite(JSON.parse(result));
