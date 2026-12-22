@@ -1,0 +1,179 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { setImmediate as tick } from "node:timers/promises";
+import { InteractionManager } from "@microsoft/fabric-interaction-manager";
+import { DaxClient } from "dax-interact";
+import { registerFabricTarget } from "dax-interact/target";
+import { configJson, requestJson } from "../dist/json.js";
+import { fields, schema, set } from "./fixtures.mjs";
+
+const query = `EVALUATE SUMMARIZECOLUMNS('Trend Date'[Month Start], "Sales", [Net sales EUR])`;
+function setup(t, highlight = false, options = { schema }) {
+  const manager = new InteractionManager({
+    semanticModelId: "demo", fields,
+    components: { source: { kind: highlight ? "visual" : "slicer" }, trend: { canHighlight: highlight } },
+    rules: [{ sourceId: "source", targetId: "trend", targetEffect: highlight ? "highlight" : "filter" }],
+  });
+  const client = new DaxClient(options);
+  t.after(() => client.dispose());
+  const states = [], calls = [];
+  const register = overrides => {
+    const stop = registerFabricTarget({ manager, client, fields, query, targetId: "trend",
+      onState: state => states.push(state), execute: async dax => { calls.push(dax); return dax; }, ...overrides });
+    t.after(stop);
+    return stop;
+  };
+  const select = value => manager.replaceSourceSelection("source", [{ predicates: [set("type", value)] }]);
+  return { client, register, states, calls, select, clear: () => manager.clearSource("source") };
+}
+
+test("initial and clear bypass; each target releases only its own prepared query", async t => {
+  const { client, register, calls, select, clear } = setup(t);
+  const prepare = t.mock.method(client, "prepare");
+  const stop = register();
+  await tick();
+  assert.deepEqual(calls, [query]);
+  assert.equal(prepare.mock.callCount(), 0);
+  select("Retail");
+  const plan = await prepare.mock.calls[0].result;
+  const release = t.mock.method(plan, "release");
+  await tick();
+  select("Wholesale");
+  await tick();
+  clear();
+  await tick();
+  assert.match(calls[1], /"Retail"/);
+  assert.match(calls[2], /"Wholesale"/);
+  assert.equal(calls[3], query);
+  assert.equal(prepare.mock.callCount(), 1);
+  select("Retail");
+  register();
+  await tick();
+  assert.equal(prepare.mock.callCount(), 2);
+  stop();
+  stop();
+  assert.equal(release.mock.callCount(), 1);
+  const count = calls.length;
+  select("Other");
+  await tick();
+  assert.equal(calls.length, count + 1);
+  assert.match(calls.at(-1), /"Other"/);
+});
+
+test("degradation retains diagnostics; required bindings and highlights never fall back", async t => {
+  const { client, register, states, calls, select, clear } = setup(t, false, {});
+  await client.preload();
+  select("Retail");
+  const stop = register();
+  await tick();
+  assert.equal(states.at(-1).rewrite.status, "degraded");
+  assert.ok(states.at(-1).rewrite.diagnostics.length);
+  stop();
+  clear();
+  register({ query: { dax: 'EVALUATE ROW("N", @N)', defaultDax: query,
+    parameters: { N: { kind: "scalar", onEmpty: "error" } } } });
+  await tick();
+  assert.equal(states.at(-1).status, "refused");
+  assert.ok(states.at(-1).rewrite.diagnostics.length);
+  assert.equal(calls.length, 1);
+  const highlight = setup(t, true);
+  highlight.select("Retail");
+  highlight.register();
+  await tick();
+  assert.match(highlight.states.at(-1).error.message, /highlight/);
+  assert.deepEqual(highlight.calls, []);
+});
+
+test("pending preparation coalesces selections, does not block clear and releases after teardown", async t => {
+  const { client, select, clear, register, calls } = setup(t);
+  const plan = await client.prepare(query);
+  const rewrite = t.mock.method(plan, "rewrite");
+  const gate = Promise.withResolvers();
+  const prepare = t.mock.method(client, "prepare", () => gate.promise);
+  select("Old");
+  const stop = register();
+  select("Older");
+  clear();
+  await tick();
+  assert.deepEqual(calls, [query]);
+  select("Latest");
+  gate.resolve(plan);
+  await tick();
+  assert.equal(prepare.mock.callCount(), 1);
+  assert.equal(rewrite.mock.callCount(), 1);
+  assert.match(calls[1], /Latest/);
+  stop();
+  const pending = Promise.withResolvers();
+  prepare.mock.mockImplementation(() => pending.promise);
+  const release = t.mock.fn();
+  register()();
+  pending.resolve({ release, rewrite });
+  await tick();
+  assert.equal(release.mock.callCount(), 1);
+  assert.equal(rewrite.mock.callCount(), 1);
+});
+
+test("stale dispatch, late successes and host errors cannot overwrite a clear or remount", async t => {
+  const { client, select, clear, register, states } = setup(t);
+  await client.preload();
+  const pending = [];
+  const execute = dax => {
+    const task = Promise.withResolvers();
+    pending.push({ ...task, dax });
+    return task.promise;
+  };
+  const stop = register({ execute });
+  select("First");
+  await tick();
+  select("Skipped");
+  select("Second");
+  await tick();
+  clear();
+  await tick();
+  assert.equal(pending.length, 3);
+  assert.match(pending[0].dax, /First/);
+  assert.match(pending[1].dax, /Second/);
+  assert.equal(pending[2].dax, query);
+  pending[2].resolve("clear");
+  pending[1].reject(new Error("late"));
+  pending[0].resolve("old");
+  await tick();
+  assert.deepEqual(states.filter(s => s.status !== "loading").map(s => s.data), ["clear"]);
+  select("Again");
+  await tick();
+  stop();
+  register({ execute });
+  await tick();
+  pending[4].reject(new Error("current"));
+  pending[3].resolve("unmounted");
+  await tick();
+  assert.equal(states.at(-1).error.message, "current");
+});
+
+test("observer throws and rejected promises do not block execution", async t => {
+  const { register, calls } = setup(t);
+  const log = t.mock.method(console, "error", () => {});
+  register({ onState(state) {
+    if (state.status === "loading") throw new Error("loading");
+    return Promise.reject(new Error("completion"));
+  } });
+  await tick();
+  assert.deepEqual(calls, [query]);
+  assert.deepEqual(log.mock.calls.map(c => c.arguments[1].message), ["loading", "completion"]);
+});
+
+test("inherited toJSON cannot hide tuple defaults, columns or nested predicates", () => {
+  class Hidden extends Array { toJSON() { return []; } }
+  const columns = Hidden.of(fields.type, fields.key);
+  const tuples = Hidden.of(Hidden.of("Bike", 7));
+  const text = { kind: "text", column: fields.type, operator: "equals", terms: Hidden.of("Bike"), match: "any" };
+  const predicate = { kind: "anyOf", columns, alternatives: Hidden.of(Hidden.of(text)) };
+  const config = JSON.parse(configJson({ parameters: {
+    Values: { kind: "filterValues", columns, default: tuples },
+    Slot: { kind: "filterSlot", default: predicate },
+  } }));
+  assert.equal(config.parameters.Values.columns.length, 2);
+  assert.deepEqual(config.parameters.Values.default, [["Bike", 7]]);
+  assert.deepEqual(config.parameters.Slot.default.alternatives[0][0].terms, ["Bike"]);
+  assert.deepEqual(JSON.parse(requestJson({ filters: Hidden.of(predicate) })).filters[0], config.parameters.Slot.default);
+});

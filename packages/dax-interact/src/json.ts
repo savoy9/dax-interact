@@ -24,36 +24,44 @@ export function schemaJson(s: ModelSchema) {
   });
 }
 
+// map/slice can preserve Array subclasses whose toJSON hides the actual selection.
+function values(input: Values): Values {
+  if (!Array.isArray(input)) throw new TypeError("Expected an array of binding values.");
+  return Array.from(input, row => Array.isArray(row) ? Array.from(row) : row);
+}
+
 function predicate(p: Predicate): Predicate {
-  const common = { mode: p.mode, parameter: p.parameter, groupOnKeys: p.groupOnKeys?.map(field) };
+  const common = { mode: p.mode, parameter: p.parameter, groupOnKeys: p.groupOnKeys && Array.from(p.groupOnKeys, field) };
   const kind = p.kind;
   switch (kind) {
-    case "set": return { ...common, kind, operator: p.operator, values: p.values,
-      ...(p.columns !== undefined ? { columns: p.columns.map(field) } : { column: field(p.column) }) };
+    case "set": return { ...common, kind, operator: p.operator, values: values(p.values),
+      ...(p.columns !== undefined ? { columns: Array.from(p.columns, field) } : { column: field(p.column) }) };
     case "range": return { ...common, kind, column: field(p.column), lower: p.lower, upper: p.upper,
       includeLower: p.includeLower, includeUpper: p.includeUpper };
     case "blank": return { ...common, kind, column: field(p.column), operator: p.operator };
     case "text": return { ...common, kind, column: field(p.column), operator: p.operator, caseSensitive: p.caseSensitive,
-      ...(p.terms !== undefined ? { terms: p.terms, match: p.match, negated: p.negated } : { value: p.value }) };
+      ...(p.terms !== undefined ? { terms: Array.from(p.terms), match: p.match, negated: p.negated } : { value: p.value }) };
     case "datePart": return { ...common, kind, column: field(p.column), part: p.part,
-      ...(p.values !== undefined ? { values: p.values } : { value: p.value }) };
+      ...(p.values !== undefined ? { values: Array.from(p.values) } : { value: p.value }) };
     case "topN":
       if (!Number.isSafeInteger(p.count) || p.count <= 0) throw new TypeError("Top N count must be a positive safe integer.");
       return { ...common, kind, count: p.count, orderBy: p.orderBy, direction: p.direction,
-        rankingFields: p.rankingFields.map(field), incomingFilters: p.incomingFilters?.map(predicate), breakTies: p.breakTies };
-    case "anyOf": return { ...common, kind, columns: p.columns.map(field), alternatives: p.alternatives.map(row => row.map(predicate)) };
+        rankingFields: Array.from(p.rankingFields, field), incomingFilters: p.incomingFilters && Array.from(p.incomingFilters, predicate), breakTies: p.breakTies };
+    case "anyOf": return { ...common, kind, columns: Array.from(p.columns, field),
+      alternatives: Array.from(p.alternatives, row => Array.from(row, predicate)) };
     default: throw new TypeError("Unknown predicate kind.");
   }
 }
 
 function value(input: Scalar | Values | Predicate | undefined) {
-  return input && typeof input === "object" && "kind" in input ? predicate(input) : input;
+  if (!input || typeof input !== "object") return input;
+  return "kind" in input ? predicate(input) : values(input);
 }
 
 function binding(b: Binding) {
   return { kind: b.kind, onEmpty: b.onEmpty, default: value(b.default),
     column: "column" in b && b.column ? field(b.column) : undefined,
-    columns: "columns" in b ? b.columns?.map(field) : undefined };
+    columns: "columns" in b && b.columns ? Array.from(b.columns, field) : undefined };
 }
 
 export function configJson({ parameters }: QueryConfig) {
@@ -64,7 +72,7 @@ export function configJson({ parameters }: QueryConfig) {
 export function requestJson(r: InteractionRequest) {
   return JSON.stringify({
     explain: r.explain || undefined,
-    filters: r.filters?.map(predicate), highlights: r.highlights?.map(predicate),
+    filters: r.filters && Array.from(r.filters, predicate), highlights: r.highlights && Array.from(r.highlights, predicate),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
     orderBy: r.orderBy?.map(key => ({ direction: key.direction,
       ...(key.alias !== undefined ? { alias: key.alias } : { column: field(key.column) }) })),

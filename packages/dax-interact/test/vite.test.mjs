@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -27,7 +27,7 @@ function fixture(t) {
   assert.equal(cli("rewrite", "--request", "request.json").dax, 'EVALUATE ROW("Value", 1)');
   assert.equal(cli("bench", "--request", "request.json", "--iterations", "2").iterations, 2);
   const result = execFileSync(process.execPath, ["--input-type=module", "-e",
-    `import { rewrite } from "./rewrite.js"; console.log(JSON.stringify(await rewrite()))`], { cwd: root });
+    `import "dax-interact/target"; import { rewrite } from "./rewrite.js"; console.log(JSON.stringify(await rewrite()))`], { cwd: root });
   assertRewrite(JSON.parse(result));
   return root;
 }
@@ -43,9 +43,50 @@ test("packed ESM works in Node, Vite pages and module workers without a plugin",
     if (originalEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = originalEnv;
   });
+
   const root = fixture(t);
   const browser = await chromium.launch({ channel: "chrome" });
   t.after(() => browser.close());
+  async function checkTarget(t) {
+    cpSync(new URL("./target.html", import.meta.url), join(root, "target.html"));
+    // Supply the host's peers only after the isolated Node import has passed.
+    for (const name of ["react", "react-dom", "@microsoft"]) {
+      symlinkSync(join(process.cwd(), "node_modules", name), join(root, "node_modules", name), "junction");
+    }
+    const options = { root, logLevel: "error", preview: { port: 0 },
+      build: { rollupOptions: { input: join(root, "target.html") } } };
+    await build(options);
+    const server = await preview(options);
+    t.after(() => server.close());
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    await page.goto(server.resolvedUrls.local[0] + "target.html");
+    const expectCalls = async count => {
+      await page.waitForFunction(n => window.calls?.length >= n, count, { timeout: 10000 });
+      const calls = await page.evaluate(() => window.calls);
+      assert.equal(calls.length, count);
+      return calls.at(-1);
+    };
+    assert.match(await expectCalls(1), /"Bike"/);
+    await page.evaluate(() => window.render("Helmet"));
+    assert.match(await expectCalls(2), /"Helmet"/);
+    await page.evaluate(() => window.render("Helmet", "Updated"));
+    assert.match(await expectCalls(3), /"Updated"/);
+    await page.evaluate(() => window.render("Helmet", "Updated", 1));
+    assert.match(await expectCalls(4), /"Helmet"/);
+    await page.evaluate(() => {
+      window.render("Helmet", "Updated", 1, "latest");
+      window.select(0);
+      window.select(1);
+    });
+    assert.match(await expectCalls(5), /^latest:.*"Retail"/s);
+    await page.evaluate(() => {
+      window.unmount();
+      window.clear();
+      window.render("Remount");
+    });
+    assert.match(await expectCalls(6), /"Remount"/);
+  }
   for (const base of ["/", "/demo/"]) {
     const options = { root, base, logLevel: "error", server: { port: 0 }, preview: { port: 0 } };
     for (const mode of ["dev", "preview"]) {
@@ -75,4 +116,5 @@ test("packed ESM works in Node, Vite pages and module workers without a plugin",
       }
     }
   }
+  await t.test("packed React target follows template and model replacements in Chrome", checkTarget);
 });

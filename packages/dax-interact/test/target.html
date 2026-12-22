@@ -1,0 +1,46 @@
+<!doctype html>
+<title>Fabric target</title>
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { createRoot } from "react-dom/client";
+  import { flushSync } from "react-dom";
+  import { InteractionManager } from "@microsoft/fabric-interaction-manager";
+  import { DaxClient } from "dax-interact";
+  import { useFabricTarget } from "dax-interact/react";
+
+  const column = { table: "Product", column: "Name", dataType: "string" };
+  const models = ["one", "two"].map(semanticModelId => ({
+    client: new DaxClient(),
+    manager: new InteractionManager({
+      semanticModelId, fields: { product: column },
+      components: { source: { kind: "slicer" }, trend: {} },
+      rules: [{ sourceId: "source", targetId: "trend", targetEffect: "filter" }],
+    }),
+  }));
+  class Hidden extends Array { toJSON() { return []; } }
+  window.calls = [];
+  function Trend({ term, name, model, label }) {
+    const query = {
+      dax: `EVALUATE CALCULATETABLE(ROW("${name}", [Sales]), @Product)`,
+      parameters: { Product: { kind: "filterSlot", column, onEmpty: "useDefault",
+        default: { kind: "text", column, operator: "equals", terms: Hidden.of(term), match: "any" } } },
+      toJSON: () => null,
+    };
+    query.extra = { query, id: 1n };
+    const state = useFabricTarget({
+      ...models[model], query, fields: { product: column }, targetId: "trend",
+      execute: async dax => window.calls.push(`${label}:${dax}`),
+    });
+    return state.status;
+  }
+  const root = createRoot(document.getElementById("root"));
+  window.render = (term, name = "Sales", model = 0, label = "first") =>
+    flushSync(() => root.render(createElement(Trend, { term, name, model, label })));
+  window.select = index => models[index].manager.replaceSourceSelection("source", [{ predicates: [
+    { type: "set", fieldId: "product", values: [{ kind: "value", value: "Retail" }] },
+  ] }]);
+  window.clear = () => models.forEach(({ manager }) => manager.clearAll());
+  window.unmount = () => flushSync(() => root.render(null));
+  window.render("Bike");
+</script>

@@ -1,4 +1,5 @@
-import type { Binding, BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
+import type { BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
+import { canBypass } from "./bypass.js";
 import { configJson, requestJson, schemaJson } from "./json.js";
 import { createEngine } from "./engine.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
@@ -17,15 +18,6 @@ function template(query: Query): InteractiveQuery {
 }
 function config(query: InteractiveQuery) {
   return query.parameters ? project(() => configJson(query)) : null;
-}
-
-function hasDefault(binding: Binding) {
-  if (binding?.onEmpty === "error" || !binding) return false;
-  if (binding.kind !== "scalar" && binding.onEmpty !== "useDefault") return true;
-  const v = binding.default;
-  if (binding.onEmpty === "elide" || v == null) return false;
-  if (typeof v !== "object") return true;
-  return "kind" in v ? v.kind !== "set" || v.values.length > 0 : v.length > 0;
 }
 
 function project(serialize: () => string) {
@@ -54,12 +46,6 @@ function decode<T>(json: string): T {
 function notify<T>(observer: ((value: T) => void) | undefined, value: T) {
   try { observer?.(value); }
   catch (error) { console.error("dax-interact observer failed", error); }
-}
-
-// Skip quoted text, bracketed identifiers and DAX comments (including @dax-interact hints).
-function needsBinding(dax: string) {
-  if (!dax.includes("@")) return false;
-  return dax.replace(/"(?:""|[^"])*"|'(?:''|[^'])*'|\[(?:\]\]|[^\]])*\]|(?:--|\/\/)[^\r\n]*|\/\*[\s\S]*?\*\//g, "").includes("@");
 }
 
 type InfoTable = readonly object[] | {
@@ -239,9 +225,7 @@ export class DaxClient {
     const base = settings ? { dax: q.dax, defaultDax: q.defaultDax, parameters: settings.parameters } : q;
     if (!request.filters?.length && !request.highlights?.length && !request.orderBy?.length &&
         !request.startAt && !Object.keys(request.parameters ?? {}).length &&
-        (base.defaultDax !== undefined
-          ? !needsBinding(base.defaultDax) && Object.values(base.parameters ?? {}).every(hasDefault)
-          : !needsBinding(base.dax) && !Object.keys(base.parameters ?? {}).length)) {
+        canBypass(base)) {
       return this.finish<RewriteResult>({ status: "ok", dax: base.defaultDax ?? base.dax, diagnostics: [], metrics: timing,
         ...(request.explain && { explanation: { decisions: [], summary: "No active interaction; skipped the planner." } }),
         appliedStrategy: { usedSchema: false, boundParameters: Object.keys(base.parameters ?? {}), injectedSites: 0 } }, timing, start);
