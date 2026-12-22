@@ -2,6 +2,7 @@ import type { InteractionConfiguration, InteractionManager } from "@microsoft/fa
 import type { InteractiveQuery, PreparedQuery, RewriteResult } from "./contracts.js";
 import { canBypass } from "./bypass.js";
 import { fromFabric } from "./fabric.js";
+import { configJson } from "./json.js";
 import { DaxClient, DaxInputError } from "./runtime.js";
 
 export type FabricTargetState<T> =
@@ -22,6 +23,18 @@ export interface FabricTargetOptions<T> {
 
 function observerError(error: unknown) {
   console.error("dax-interact target observer failed", error);
+}
+
+function eligible(template: InteractiveQuery) {
+  if (template.defaultDax !== undefined && template.parameters) {
+    // Invalid defaults must go through prepare for a structured refusal, not defaultDax.
+    try { configJson(template); }
+    catch (error) {
+      if (error instanceof TypeError) return false;
+      throw error;
+    }
+  }
+  return canBypass(template);
 }
 
 export function registerFabricTarget<T>({ manager, targetId, fields, client, query, execute, onState }: FabricTargetOptions<T>) {
@@ -58,7 +71,7 @@ export function registerFabricTarget<T>({ manager, targetId, fields, client, que
       if (!current()) return;
       const state = manager.getTargetState(targetId);
       if (state.highlight) throw new Error("Fabric target loading does not support highlights.");
-      if (!state.filters.length && canBypass(template)) {
+      if (!state.filters.length && eligible(template)) {
         rewrite = await client.rewrite(template);
       } else {
         const request = fromFabric(fields, state);

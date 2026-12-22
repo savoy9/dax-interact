@@ -1,5 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import { canBypass } from "./bypass.js";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { configJson } from "./json.js";
 import { registerFabricTarget, type FabricTargetOptions, type FabricTargetState } from "./target.js";
 
@@ -10,7 +9,7 @@ function queryKey(query: FabricTargetOptions<unknown>["query"]) {
   catch (error) {
     // Let the client report invalid defaults through the normal refusal path.
     if (!(error instanceof TypeError)) throw error;
-    return JSON.stringify([query.dax, query.defaultDax, canBypass(query), error.message]);
+    return JSON.stringify([query.dax, query.defaultDax, null, error.message]);
   }
 }
 
@@ -21,15 +20,17 @@ export function useFabricTarget<T>(options: FabricTargetOptions<T>): FabricTarge
     ? [id, field.table, field.measure]
     : [id, field.table, field.column, field.dataType, field.groupOnKeys && Array.from(field.groupOnKeys)]));
   const latest = useRef(options);
-  const [state, setState] = useState<FabricTargetState<T>>({ status: "loading" });
+  const registration = useMemo(() => ({ manager, client, targetId, query, fields }),
+    [manager, client, targetId, template, mapping]);
+  const [published, setPublished] = useState<{ registration: typeof registration; state: FabricTargetState<T> }>();
   useLayoutEffect(() => { latest.current = options; });
   useLayoutEffect(() => registerFabricTarget({
-    manager, client, targetId, query, fields,
+    ...registration,
     execute: dax => latest.current.execute(dax),
     onState: next => {
-      setState(next);
+      setPublished({ registration, state: next });
       return latest.current.onState?.(next);
     },
-  }), [manager, client, targetId, template, mapping]);
-  return state;
+  }), [registration]);
+  return published?.registration === registration ? published.state : { status: "loading" };
 }

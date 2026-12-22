@@ -62,17 +62,22 @@ test("packed ESM works in Node, Vite pages and module workers without a plugin",
     t.after(() => page.close());
     await page.goto(server.resolvedUrls.local[0] + "target.html");
     const expectCalls = async count => {
-      await page.waitForFunction(n => window.calls?.length >= n, count, { timeout: 10000 });
+      await page.waitForFunction(n => window.calls?.length >= n && window.renders.at(-1)?.[0] === "success",
+        count, { timeout: 10000 });
       const calls = await page.evaluate(() => window.calls);
       assert.equal(calls.length, count);
       return calls.at(-1);
     };
     assert.match(await expectCalls(1), /"Bike"/);
+    const first = () => page.evaluate(() => window.renders[0][0]);
     await page.evaluate(() => window.render("Helmet"));
+    assert.equal(await first(), "loading");
     assert.match(await expectCalls(2), /"Helmet"/);
     await page.evaluate(() => window.render("Helmet", "Updated"));
+    assert.equal(await first(), "loading");
     assert.match(await expectCalls(3), /"Updated"/);
     await page.evaluate(() => window.render("Helmet", "Updated", 1));
+    assert.equal(await first(), "loading");
     assert.match(await expectCalls(4), /"Helmet"/);
     await page.evaluate(() => {
       window.render("Helmet", "Updated", 1, "latest");
@@ -86,6 +91,16 @@ test("packed ESM works in Node, Vite pages and module workers without a plugin",
       window.render("Remount");
     });
     assert.match(await expectCalls(6), /"Remount"/);
+    await page.evaluate(() => window.render("Remount", "Sales", 0, "first", "other"));
+    assert.equal(await first(), "loading");
+    await expectCalls(7);
+    await page.evaluate(() => window.render("Remount", "Sales", 0, "first", "other", "Label"));
+    assert.equal(await first(), "loading");
+    await expectCalls(8);
+    await page.evaluate(() => window.render(null));
+    await page.waitForFunction(() => window.renders.at(-1)?.[0] === "refused", null, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => window.renders.at(-1)[1]), "DAXR1004_INVALID_REQUEST");
+    assert.equal(await page.evaluate(() => window.calls.length), 8);
   }
   for (const base of ["/", "/demo/"]) {
     const options = { root, base, logLevel: "error", server: { port: 0 }, preview: { port: 0 } };

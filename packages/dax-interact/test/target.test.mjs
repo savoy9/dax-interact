@@ -162,6 +162,43 @@ test("observer throws and rejected promises do not block execution", async t => 
   assert.deepEqual(log.mock.calls.map(c => c.arguments[1].message), ["loading", "completion"]);
 });
 
+test("non-array collections refuse instead of clearing filters or splitting strings", async t => {
+  const { client } = setup(t);
+  const plan = await client.prepare(query);
+  const text = { kind: "text", column: fields.type, operator: "equals", terms: ["Bike"], match: "any" };
+  for (const request of [
+    { filters: text }, { highlights: text }, { filters: [{ ...text, terms: "Bike" }] },
+    { filters: [{ ...text, groupOnKeys: {} }] },
+    { filters: [{ kind: "anyOf", columns: [fields.type], alternatives: [text] }] },
+    { filters: [{ kind: "datePart", column: fields.month, part: "year", values: "2026" }] },
+    { filters: [{ kind: "topN", rankingFields: [fields.type], count: 1, incomingFilters: text }] },
+  ]) {
+    const result = await plan.rewrite(request);
+    assert.equal(result.status, "refused");
+    assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+    assert.equal(result.dax, undefined);
+  }
+  assert.equal((await plan.rewrite({ filters: [] })).dax, query);
+});
+
+test("invalid nested defaults cannot execute defaultDax", async t => {
+  const { client, register, calls, states } = setup(t);
+  await client.preload();
+  for (const invalid of [
+    { kind: "set", column: fields.type },
+    { kind: "text", column: fields.type, operator: "equals", terms: "Bike", match: "any" },
+    { kind: "anyOf", columns: {}, alternatives: [] },
+  ]) {
+    const stop = register({ query: { dax: "EVALUATE CALCULATETABLE(ROW(\"N\", 1), @Slot)", defaultDax: query,
+      parameters: { Slot: { kind: "filterSlot", onEmpty: "useDefault", default: invalid } } } });
+    await tick();
+    assert.equal(states.at(-1).status, "refused");
+    assert.equal(states.at(-1).rewrite.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+    assert.deepEqual(calls, []);
+    stop();
+  }
+});
+
 test("inherited toJSON cannot hide tuple defaults, columns or nested predicates", () => {
   class Hidden extends Array { toJSON() { return []; } }
   const columns = Hidden.of(fields.type, fields.key);

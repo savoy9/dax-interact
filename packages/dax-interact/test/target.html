@@ -14,13 +14,14 @@
     client: new DaxClient(),
     manager: new InteractionManager({
       semanticModelId, fields: { product: column },
-      components: { source: { kind: "slicer" }, trend: {} },
+      components: { source: { kind: "slicer" }, trend: {}, other: {} },
       rules: [{ sourceId: "source", targetId: "trend", targetEffect: "filter" }],
     }),
   }));
   class Hidden extends Array { toJSON() { return []; } }
   window.calls = [];
-  function Trend({ term, name, model, label }) {
+  window.renders = [];
+  function Trend({ term, name, model, label, targetId, fieldName }) {
     const query = {
       dax: `EVALUATE CALCULATETABLE(ROW("${name}", [Sales]), @Product)`,
       parameters: { Product: { kind: "filterSlot", column, onEmpty: "useDefault",
@@ -28,15 +29,22 @@
       toJSON: () => null,
     };
     query.extra = { query, id: 1n };
+    if (term === null) {
+      query.defaultDax = 'EVALUATE ROW("N", 1)';
+      query.parameters.Product.default = { kind: "set", column };
+    }
     const state = useFabricTarget({
-      ...models[model], query, fields: { product: column }, targetId: "trend",
+      ...models[model], query, fields: { product: { ...column, column: fieldName } }, targetId,
       execute: async dax => window.calls.push(`${label}:${dax}`),
     });
+    window.renders.push([state.status, state.rewrite?.diagnostics[0]?.code]);
     return state.status;
   }
   const root = createRoot(document.getElementById("root"));
-  window.render = (term, name = "Sales", model = 0, label = "first") =>
-    flushSync(() => root.render(createElement(Trend, { term, name, model, label })));
+  window.render = (term, name = "Sales", model = 0, label = "first", targetId = "trend", fieldName = "Name") => {
+    window.renders.length = 0;
+    flushSync(() => root.render(createElement(Trend, { term, name, model, label, targetId, fieldName })));
+  };
   window.select = index => models[index].manager.replaceSourceSelection("source", [{ predicates: [
     { type: "set", fieldId: "product", values: [{ kind: "value", value: "Retail" }] },
   ] }]);
