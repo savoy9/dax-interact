@@ -94,6 +94,34 @@ The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}
 
 `hydrateInBackground()` maps Fabric column types `Text`, `Integer` and `True/False` to `string`, `int64` and `boolean` in the exported schema. Existing types such as `Number`, `Date` and `Currency` stay distinct. Predicates, parameter bindings and cursors also recognize the original labels in older cached schemas.
 
+## Slicer option queries
+
+`client.buildSlicerQuery(options, request?)` returns DAX, not rows. It requires a loaded schema and throws `DaxInputError` for missing or ambiguous fields, invalid options or a mismatched cursor.
+
+```ts
+const options = {
+  field: { table: "Customers", column: "Account Name" },
+  key: { table: "Customers", column: "Key" },
+  nonEmptyMeasure: { table: "Invoices", name: "Invoice line count" },
+  search: "West", includeBlank: false, pageSize: 50,
+};
+const page = await client.buildSlicerQuery(options, request);
+// For a connector returning positional rows in query column order:
+const { table: { rows } } = await connector.executeQuery({ query: page.dax });
+if (rows.length === options.pageSize) {
+  const after = { stateHash: page.stateHash, values: rows[rows.length - 1] };
+  const next = await client.buildSlicerQuery({ ...options, after }, request);
+}
+```
+
+**Cascading is authored per slicer.** Omit `request` for an independent list, pass the current request for all its filters, or pass `{ filters: chosenFilters }` for a subset. Other request properties are ignored. Only intersecting, unbound predicates are supported. Predicates targeting just the display or key are omitted unless `includeSelf: true`; mixed tuples stay intact. The IR has no source IDs, so choose filters upstream to distinguish two slicers on the same field.
+
+Ordinary filters follow model relationships. A Region filter does not normally narrow Customers through a shared Invoices fact table. To show customers with matching invoices, supply a model `nonEmptyMeasure` that returns **BLANK** for no matching data. It is evaluated per option under the chosen filters; zero and false count as data. No relationship is reversed and no measure is inferred.
+
+Options are distinct display values, or distinct display/key pairs with a different same-table `key`. Choose a key that identifies one option. To select one of two identical labels, use `{ kind: "set", column: options.field, groupOnKeys: [options.key], values: [selectedKey] }`. Blank displays are included by default; `includeBlank: false` excludes only BLANK, not `""`. Nonempty `search` matches a literal, case-insensitive substring of nonblank displays, including literal `*`, `?` and `~`.
+
+Pages default to 100 rows. `cursorFields` lists the returned columns in ascending order: display `SortByColumn` if present, display, then key, without duplicates. Each sorts blanks first. For object rows, read the last row in that order and preserve `null` for BLANK. `after` is **exclusive** and applied before `TOPN`, unlike rewrite's inclusive `startAt`. Restart without `after` when inputs change. A short or empty page ends the list.
+
 ## Loading a Fabric target
 
 Use Interaction Manager v1.5's resolved state, not compiled DAX filters. For example, with a host-supplied `execute` returning a promise:

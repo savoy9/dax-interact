@@ -1,0 +1,205 @@
+use crate::*;
+use dax_core::quote_table_name;
+
+/// Build one page of distinct slicer options. `after` is exclusive, unlike START AT.
+pub fn build_slicer_query(options: &str, schema: Option<&str>) -> String {
+    contracts::export_json(|| {
+        let options = contracts::read_json(options, "slicer")?;
+        let schema = contracts::read_optional(schema, "schema")?;
+        if schema.is_null() {
+            return Err("Slicer options require a model schema.".into());
+        }
+        let model = Model::new(&schema)?;
+        Ok(build(&model, &options)
+            .unwrap_or_else(|e| contracts::failure(e.code, &e.message, e.hint)))
+    })
+}
+
+fn resolve(model: &Model, field: &Value) -> Result<Value, Refusal> {
+    let table = field["table"].as_str().unwrap_or_default();
+    let name = field["column"].as_str().unwrap_or_default();
+    let Some(c) = model.unique_column(table, name) else {
+        return Err(
+            Refusal::new(format!("Unknown or ambiguous column: {}", field_dax(field)))
+                .code("DAXR1002_UNKNOWN_REFERENCE"),
+        );
+    };
+    Ok(json!({ "table": c["table"], "column": c["name"] }))
+}
+
+fn scope_filters(
+    model: &Model,
+    predicates: &[Value],
+    own: &[Value],
+) -> Result<Vec<Value>, Refusal> {
+    let is_own = |targets: &[Value]| -> Result<bool, Refusal> {
+        for f in targets {
+            resolve(model, f)?;
+        }
+        Ok(!targets.is_empty() && targets.iter().all(|f| own.iter().any(|o| matches(f, o))))
+    };
+    let mut scoped = Vec::new();
+    for p in predicates {
+        let mut exclude = is_own(&fields(p))?;
+        if !list(&p["groupOnKeys"]).is_empty() {
+            let declared = p
+                .get("column")
+                .map_or_else(|| list(&p["columns"]), std::slice::from_ref);
+            exclude |= is_own(declared)?;
+        }
+        // Keep mixed tuples intact: removing just one component changes their meaning.
+        if exclude {
+            continue;
+        }
+        let mut p = p.clone();
+        if let Some(incoming) = p.get_mut("incomingFilters") {
+            *incoming = Value::Array(scope_filters(model, list(incoming), own)?);
+        }
+        scoped.push(p);
+    }
+    Ok(scoped)
+}
+
+fn filter_args(model: &Model, options: &Value, identity: &[Value]) -> Result<Vec<String>, Refusal> {
+    let own = if options["includeSelf"] == true {
+        &[]
+    } else {
+        identity
+    };
+    let mut predicates = scope_filters(model, list(&options["filters"]), own)?;
+    if let Some(search) = options["search"].as_str().filter(|s| !s.is_empty()) {
+        predicates.push(json!({
+            "kind": "text", "operator": "contains", "column": identity[0], "value": search
+        }));
+    } else if options["includeBlank"] == false {
+        predicates
+            .push(json!({ "kind": "blank", "operator": "isNotBlank", "column": identity[0] }));
+    }
+    let filters = compile_all(model, &Value::Array(predicates))?;
+    if filters
+        .iter()
+        .any(|f| f.mode() != "keepFilters" || !f.predicate["parameter"].is_null())
+    {
+        return Err(Refusal::new(
+            "Slicers accept only intersecting filters without bindings.",
+        ));
+    }
+    Ok(filters.iter().map(|f| f.apply(&f.expression)).collect())
+}
+
+fn build(model: &Model, options: &Value) -> Result<Value, Refusal> {
+    let display = resolve(model, &options["field"])?;
+    let table = display["table"].as_str().unwrap();
+    let mut identity = vec![display.clone()];
+    if !options["key"].is_null() {
+        let id = resolve(model, &options["key"])?;
+        if !same(&id["table"], table) || matches(&id, &display) {
+            return Err(Refusal::new(
+                "Use a distinct key column on the display table.",
+            ));
+        }
+        identity.push(id);
+    }
+    let args = filter_args(model, options, &identity)?;
+    let mut order = Vec::new();
+    let column = model
+        .column(table, display["column"].as_str().unwrap())
+        .unwrap();
+    if let Some(sort) = column["sortByColumn"].as_str().filter(|s| !s.is_empty()) {
+        order.push(resolve(model, &json!({ "table": table, "column": sort }))?);
+    }
+    for f in identity {
+        if !order.iter().any(|o| matches(o, &f)) {
+            order.push(f);
+        }
+    }
+    let columns = order.iter().map(field_dax).collect::<Vec<_>>();
+    let mut rows = format!(
+        "SUMMARIZE(VALUES({}), {})",
+        quote_table_name(table),
+        columns.join(", ")
+    );
+    let measure = &options["nonEmptyMeasure"];
+    if !measure.is_null() {
+        let name = measure["name"].as_str().unwrap_or_default();
+        let home = measure["table"].as_str().unwrap_or_default();
+        if !model.is_measure(name, Some(home))
+            || list(&model.schema["measures"])
+                .iter()
+                .filter(|m| same(&m["name"], name))
+                .count()
+                != 1
+            || model.column(home, name).is_some()
+        {
+            return Err(Refusal::new("Unknown or ambiguous non-empty measure.")
+                .code("DAXR1002_UNKNOWN_REFERENCE"));
+        }
+        let reference = field_dax(&json!({ "table": home, "column": name }));
+        rows = format!("FILTER({rows}, NOT(ISBLANK({reference})))");
+    }
+    if !args.is_empty() {
+        rows = format!("CALCULATETABLE({rows}, {})", args.join(", "));
+    }
+    page(model, options, &order, &columns, &rows)
+}
+
+fn page(
+    model: &Model,
+    options: &Value,
+    order: &[Value],
+    columns: &[String],
+    rows: &str,
+) -> Result<Value, Refusal> {
+    let size = options["pageSize"].as_i64().unwrap_or(100);
+    if size <= 0 {
+        return Err(Refusal::new("Expected a positive page size."));
+    }
+    // Use the same blank-first total order for the window, output and seek predicate.
+    let inner = columns
+        .iter()
+        .map(|c| format!("ISBLANK({c}), DESC, {c}, ASC"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let outer = columns
+        .iter()
+        .map(|c| format!("ISBLANK({c}) DESC, {c} ASC"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let render = |rows: &str| format!("EVALUATE TOPN({size}, {rows}, {inner})\nORDER BY {outer}");
+    let mut dax = render(rows);
+    let hash = format!("{:X}", Sha256::digest(&dax));
+    let after = &options["after"];
+    if !after.is_null() {
+        let values = list(&after["values"]);
+        if after["stateHash"] != hash || values.len() != order.len() {
+            return Err(Refusal::new(
+                "Cursor must match this slicer query and its ordered fields.",
+            )
+            .code("DAXR2031_CURSOR")
+            .hint("Restart from the first page."));
+        }
+        let mut seek = String::new();
+        for (field, value) in order.iter().zip(values).rev() {
+            let col = field_dax(field);
+            let (greater, equal) = if value.is_null() {
+                (format!("NOT(ISBLANK({col}))"), format!("ISBLANK({col})"))
+            } else {
+                let v = literal(value, type_of(model, field))?;
+                (
+                    format!("NOT(ISBLANK({col})) && {col} > {v}"),
+                    format!("{col} == {v}"),
+                )
+            };
+            seek = if seek.is_empty() {
+                greater
+            } else {
+                format!("({greater}) || ({equal} && ({seek}))")
+            };
+        }
+        dax = render(&format!("FILTER({rows}, {seek})"));
+    }
+    if !parse_query(&dax).diagnostics.is_empty() {
+        return Err(Refusal::new("Slicer query failed syntax validation.").code("DAXR2099_OUTPUT"));
+    }
+    Ok(json!({ "dax": dax, "stateHash": hash, "cursorFields": order }))
+}

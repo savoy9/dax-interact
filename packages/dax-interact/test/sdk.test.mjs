@@ -10,6 +10,25 @@ import { createEngine } from "../dist/engine.js";
 import { queries, fields, set, account, source, request, schema, read, path } from "./fixtures.mjs";
 
 const kpi = 'EVALUATE ROW("Sales", [Net sales EUR])';
+test("slicer options preserve a Fabric match-none filter and reject invalid cursors", async () => {
+  const client = new DaxClient({ schema });
+  const unhydrated = new DaxClient();
+  const options = { field: fields.type, key: fields.key, pageSize: 2 };
+  try {
+    await assert.rejects(unhydrated.buildSlicerQuery(options), /require a model schema/);
+    const empty = fromFabric(fields, { predicates: [set("month")] });
+    const page = await client.buildSlicerQuery(options, empty);
+    assert.match(page.dax, /TOPN\(2, CALCULATETABLE\(.+KEEPFILTERS\(FILTER\(ALL\('Trend Date'\[Month Start\]\), \(\(FALSE\(\)\)\)\)\)/);
+    assert.deepEqual(page.cursorFields.map(f => f.column), ["Account Type", "Key"]);
+    const after = { stateHash: page.stateHash, values: ["Retail", 42] };
+    await assert.rejects(client.buildSlicerQuery({ ...options, after }), /DAXR2031_CURSOR/);
+    await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail"] } }, empty), /DAXR2031_CURSOR/);
+    await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail", NaN] } }, empty), /finite number/);
+    const next = await client.buildSlicerQuery({ ...options, after }, empty);
+    assert.match(next.dax, /'Account'\[Key\] > 42/);
+  } finally { client.dispose(); unhydrated.dispose(); }
+});
+
 const parameterized = defineInteractiveQuery({
   dax: `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Account'[Account Type]))`,
   parameters: { Types: { kind: "filterValues", column: fields.type, default: ["Retail"], onEmpty: "useDefault" } },

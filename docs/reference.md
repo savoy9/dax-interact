@@ -74,6 +74,10 @@ For `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Acc
 
 `check --json` reports tiers, capability flags, variable classification and source diagnostics. `rewrite --json` returns `ok`, `degraded` or `refused` with timings and strategy. Refusals omit DAX. Syntax checks do not establish model-level equivalence; validate results against your own model before deployment. The test corpus uses six data-free SpaceParts templates with legacy insertion comments removed and representative, not production, metadata.
 
+### Slicer option queries
+
+Use [client.buildSlicerQuery(options, request)](../packages/dax-interact/README.md#slicer-option-queries) for a schema-checked distinct option list. The Rust equivalent is `build_slicer_query(options_json, Some(schema_json))` with the chosen `filters` inside the options object. Select the cascading filters per slicer and optionally name a `nonEmptyMeasure` for fact-backed options. Pass the last row in `cursorFields` order with the returned `stateHash` as `after` for exclusive forward paging inside the cap.
+
 ### Suggest bindings at authoring time
 
 `await client.suggestBindings(query)` returns `suggestions` and `diagnostics` without changing the query or configuration. Each suggestion includes the parameter `name` (without `@`), a proposed `binding`, `evidence`, all placeholder `spans` and a `reason`. Only a direct `TREATAS(@Types, 'Account'[Account Type])` or a comparison between a qualified column and a placeholder (either order) is eligible. Repeated uses must agree on kind and field. Existing bindings are checked, not replaced.

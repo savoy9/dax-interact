@@ -114,6 +114,14 @@ impl Model {
             .find(|c| same(&c["table"], table) && same(&c["name"], column))
     }
 
+    pub fn unique_column(&self, table: &str, column: &str) -> Option<&Value> {
+        let mut matches = list(&self.schema["columns"])
+            .iter()
+            .filter(|c| same(&c["table"], table) && same(&c["name"], column));
+        let found = matches.next()?;
+        (matches.next().is_none() && !self.is_measure(column, Some(table))).then_some(found)
+    }
+
     pub fn is_measure(&self, name: &str, table: Option<&str>) -> bool {
         list(&self.schema["measures"])
             .iter()
