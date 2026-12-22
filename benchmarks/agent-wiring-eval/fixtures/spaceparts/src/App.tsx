@@ -63,12 +63,16 @@ export function App() {
       <h2>Product Types</h2>
       <div role="group" aria-label="Product Types">{bars("Type", report.types)}</div>
       <h2>Trend</h2>
-      {report.trend.map(row => <div key={row.label}>{row.label}: {row.value}</div>)}
+      <div role="group" aria-label="Trend">
+        {report.trend.map(row => <div key={row.label}>{row.label}: {row.value}</div>)}
+      </div>
     </>}
     {report?.page === "detail" && <>
       <h2>Detail: {report.drill.value}</h2>
       <button onClick={() => setControls({ ...controls, drill: undefined })}>Back to Overview</button>
-      {report.detailRows.map(row => <div key={row.label}>{row.label}: {row.value}</div>)}
+      <div role="group" aria-label="Invoice rows">
+        {report.detailRows.map(row => <div key={row.label}>{row.label}: {row.value}</div>)}
+      </div>
       <output aria-label="Detail total">{report.detailTotals[0].value}</output>
     </>}
   </main>;

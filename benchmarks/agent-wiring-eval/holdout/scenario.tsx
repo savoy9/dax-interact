@@ -46,7 +46,14 @@ test("SpaceParts Overview and Detail interactions", async () => {
     expect(Array.from(select.selectedOptions, option => option.value)).toEqual(selected);
   }
   const busy = () => screen.getByRole("main").getAttribute("aria-busy");
-  const rows = (pattern: RegExp) => screen.queryAllByText(pattern).map(row => row.textContent);
+  function checkRows(name: string, expected: string[], pattern: RegExp) {
+    const groups = screen.queryAllByRole("group", { name });
+    expect(groups).toHaveLength(expected.length ? 1 : 0);
+    const [group] = groups;
+    if (group) expect(Array.from(group.children, row => row.textContent)).toEqual(expected);
+    // Catch orphan rows left outside their group after navigation.
+    expect(screen.queryAllByText(pattern).filter(row => !group?.contains(row))).toHaveLength(0);
+  }
   const output = (name: string, key: string) =>
     expect(screen.getByLabelText(name).textContent).toBe(String(latest.get(key)));
 
@@ -58,12 +65,12 @@ test("SpaceParts Overview and Detail interactions", async () => {
       expect(busy(), name).toBe("true");
       await waitFor(() => expect(busy(), name).toBe("false"), { timeout: 15000 });
       expect(screen.queryByRole("alert")?.textContent).toBeUndefined();
-      expect(rows(/^INV-\d+: /)).toEqual(drill
+      checkRows("Invoice rows", drill
         ? ["INV-101", "INV-102"].map(id => `${id}: ${latest.get(`Invoice:${id}`)}`)
-        : []);
-      expect(rows(/^\d{4}-\d{2}:/)).toEqual(drill
+        : [], /^INV-[^:]+:/);
+      checkRows("Trend", drill
         ? []
-        : ["2022-06", "2022-07"].map(month => `${month}: ${latest.get(`Trend:${month}`)}`));
+        : ["2022-06", "2022-07"].map(month => `${month}: ${latest.get(`Trend:${month}`)}`), /^\d{4}-\d{2}:/);
       if (drill) {
         screen.getByRole("heading", { name: `Detail: ${drill.value}` });
         expect(screen.queryByRole("combobox")).toBeNull();
