@@ -4,7 +4,34 @@ Interaction requests and rewrite behavior. See the [README](../README.md) for an
 
 ## CLI
 
-`check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. All commands accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
+`check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. `check`, `rewrite` and `bench` accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
+
+### Import a model schema
+
+`schema import` reads local files only. **Confirm the model's case sensitivity** with its owner or collation settings. Neither input records it. Replace `false` below with `true` for a case-sensitive model. The comparison suggested in the missing-flag error has not been verified on a case-sensitive model; don't rely on it alone.
+
+**Rayfin catalog (Node CLI only).** From the Rayfin project root, use the dataset ID, not the connector alias, in the path. This requires `node:sqlite` with read-only support (use Node 22.13+). Only complete `catalog_status.format_version = 3` catalogs from `@microsoft/fabric-app-semantic-model-tools` (verified with 1.4.0) are supported.
+
+```sh
+npx dax-interact schema import --catalog ".schema/models/DATASET_ID/model.sqlite" --case-sensitive false --output schema.json
+```
+
+The importer does not check freshness. To build or refresh a stale or incomplete cache, run `npx fabric-app-semantic-model-tools query-schema --alias sales --refresh` in the configured app, substituting your alias. This **external** command contacts the model and may retain an older catalog on failure. Check its result before importing again.
+
+**Four JSON files (Node or native CLI).** Use complete, unfiltered results from the same model and permissions. For example, with the app's Rayfin CLI, save the payloads, not stdout previews:
+
+```sh
+npx rayfin connector invoke sales executeQuery --input '{"query":"EVALUATE INFO.VIEW.TABLES()"}' --output-file tables.json --json
+npx rayfin connector invoke sales executeQuery --input '{"query":"EVALUATE INFO.VIEW.COLUMNS()"}' --output-file columns.json --json
+npx rayfin connector invoke sales executeQuery --input '{"query":"EVALUATE INFO.VIEW.RELATIONSHIPS()"}' --output-file relationships.json --json
+npx rayfin connector invoke sales executeQuery --input '{"query":"EVALUATE INFO.VIEW.MEASURES()"}' --output-file measures.json --json
+dax-interact schema import --tables tables.json --columns columns.json --relationships relationships.json --measures measures.json --case-sensitive false --output schema.json
+dax-interact check queries --schema schema.json --strict
+```
+
+Files are UTF-8 JSON. Rayfin's `table.columns` (`{name}`) and matching positional `table.rows`, object arrays, and object rows wrapped in `table` or `rows` are accepted. Bracketed fields work. Keep `Name`, `IsHidden` and `CalculationGroupPrecedence` (nullable) on tables; `Table`, `Name`, `DataType`, `IsHidden`, `IsKey` and `SortByColumn` (nullable) on columns; `Table` and `Name` on measures; and both endpoint tables, columns and cardinalities, `CrossFilteringBehavior` and `IsActive` on relationships. Measures and relationships may be empty. Keep raw results and the SQLite cache private; review the exported names before committing a snapshot.
+
+Output is sorted, indented JSON on stdout unless `--output FILE` is supplied. Use `--output` to replace a file atomically; shell redirection can truncate it before the command runs. Missing fields, broken references, error or truncation markers, and inconsistent row counts fail with exit 2 and no schema. An unmarked, internally consistent subset cannot be distinguished from a complete result.
 
 ## Integration
 

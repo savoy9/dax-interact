@@ -8,7 +8,10 @@ use std::{
     time::Instant,
 };
 
-const USAGE: &str = "Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]";
+mod schema;
+
+const USAGE: &str = "Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]
+       dax-interact schema import --tables FILE --columns FILE --relationships FILE --measures FILE --case-sensitive true|false [--output FILE]";
 
 fn main() -> ExitCode {
     match run() {
@@ -24,6 +27,9 @@ fn run() -> Result<u8, String> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(USAGE)?;
     let command = command.as_str();
+    if command == "schema" {
+        return schema::run(args);
+    }
     if !matches!(command, "check" | "rewrite" | "bench") {
         return Err(USAGE.into());
     }
