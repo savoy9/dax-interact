@@ -53,6 +53,7 @@ fn scope_filters(
         if !keys.is_empty() {
             let declared = p
                 .get("column")
+                .filter(|v| !v.is_null())
                 .map_or_else(|| list(&p["columns"]), std::slice::from_ref);
             let declared_own = is_own(declared)?;
             exclude |= keys.len() == 1 && declared_own;

@@ -129,6 +129,29 @@ fn cascading_is_explicit_and_excludes_display_and_key_selections_by_default() {
 }
 
 #[test]
+fn null_column_falls_back_to_columns_for_grouped_slicer_filters() {
+    let display = json!({"table":"T","column":"K"});
+    let key = json!({"table":"T","column":"X"});
+    let mut options = json!({
+        "field": display,
+        "filters": [{"kind":"set","columns":[display],"groupOnKeys":[key],"values":[17]}]
+    });
+    let schema = date_model();
+    let omitted = page(&options, &schema);
+    assert!(!omitted["dax"].as_str().unwrap().contains("TREATAS("));
+    options["filters"][0]["column"] = Value::Null;
+    assert_eq!(page(&options, &schema), omitted);
+    options["includeSelf"] = true.into();
+    let included = page(&options, &schema);
+    assert!(
+        included["dax"]
+            .as_str()
+            .unwrap()
+            .contains("KEEPFILTERS(TREATAS({ 17 }, 'T'[X]))")
+    );
+}
+
+#[test]
 fn mixed_group_keys_keep_the_entire_cascading_tuple() {
     let display = json!({"table":"T","column":"K"});
     let key = json!({"table":"T","column":"X"});
