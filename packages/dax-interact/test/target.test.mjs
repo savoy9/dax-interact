@@ -264,6 +264,46 @@ test("wrong binding default shapes cannot bypass through the client or host", as
   }
 });
 
+test("filterValues needs bound fields even with empty or omitted defaults", async t => {
+  const { client, register, calls, states } = setup(t);
+  await client.preload();
+  for (const binding of [{ kind: "filterValues", columns: [], default: [] }, { kind: "filterValues" }]) {
+    const stop = register({ query: { dax: "EVALUATE TREATAS(@Types, 'Account'[Account Type])",
+      defaultDax: query, parameters: { Types: binding } } });
+    await tick();
+    assert.deepEqual(calls, []);
+    assert.equal(states.at(-1).status, "refused");
+    stop();
+  }
+});
+
+test("list and set defaults use the effective tuple width before host dispatch", async t => {
+  const { client, register, calls, states } = setup(t);
+  const columns = [fields.type, fields.key];
+  const grouped = { kind: "set", column: fields.type, groupOnKeys: columns };
+  const template = (value, bound = columns) => ({
+    dax: 'EVALUATE CALCULATETABLE(ROW("N",1), @Slot)', defaultDax: 'EVALUATE ROW("N",1)',
+    parameters: { Slot: { kind: "filterSlot", columns: bound, onEmpty: "useDefault", default: value } },
+  });
+  const preload = t.mock.method(client, "preload");
+  for (const valid of [template([["Bike", 7]]), template({ ...grouped, values: [["Bike", 7]] }),
+    template([["Bike"]], [fields.type]), template(["Bike"], [fields.type])]) {
+    assert.equal((await client.rewrite(valid)).dax, valid.defaultDax);
+  }
+  assert.equal(preload.mock.callCount(), 0);
+  await client.preload();
+  for (const invalid of [template([["Bike"]]), template(["Bike"]), template([["Bike", 7], ["Short"]]),
+    template({ ...grouped, values: ["Bike"] }), template({ kind: "set", columns, values: [["Bike"]] }),
+    template([["Bike", 7]], [fields.type])]) {
+    const stop = register({ query: invalid });
+    await tick();
+    assert.deepEqual(calls, []);
+    assert.equal(states.at(-1).status, "refused");
+    assert.equal((await client.rewrite(invalid)).status, "refused");
+    stop();
+  }
+});
+
 test("invalid nested defaults cannot execute defaultDax", async t => {
   const { client, register, calls, states } = setup(t);
   await client.preload();

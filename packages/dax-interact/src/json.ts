@@ -66,8 +66,15 @@ function value(input: Scalar | Values | Predicate | undefined) {
   return "kind" in input ? predicate(input) : values(input);
 }
 
+function checkWidth(rows: Values, width: number) {
+  if (rows.some(row => (Array.isArray(row) ? row.length : 1) !== width))
+    throw new TypeError("Default tuple width must match the number of columns.");
+}
+
 function bindingDefault(b: Binding) {
   const input = b.default;
+  const width = ("columns" in b && b.columns?.length) || (b.column ? 1 : 0);
+  if (b.kind === "filterValues" && !width) throw new TypeError("filterValues requires bound columns.");
   if (input === undefined) return undefined;
   if (b.kind === "scalar") {
     if (input === null || typeof input === "string" || typeof input === "number" || typeof input === "boolean")
@@ -75,11 +82,20 @@ function bindingDefault(b: Binding) {
     throw new TypeError("Expected a scalar default.");
   }
   if (Array.isArray(input)) {
-    if (input.length && !b.column && !b.columns?.length) throw new TypeError("A list default requires bound columns.");
-    return values(input);
+    const rows = values(input);
+    if (rows.length && !width) throw new TypeError("A list default requires bound columns.");
+    checkWidth(rows, width);
+    return rows;
   }
-  if ((b.kind === "filterSlot" || b.kind === "filterTable") && input && typeof input === "object" && "kind" in input)
-    return predicate(input);
+  if ((b.kind === "filterSlot" || b.kind === "filterTable") && input && typeof input === "object" && "kind" in input) {
+    const projected = predicate(input);
+    if (projected.kind === "set") {
+      const fields = projected.groupOnKeys?.length || projected.columns?.length || (projected.column ? 1 : 0);
+      if (!fields || (width && fields !== width)) throw new TypeError("Default set columns must match the binding width.");
+      checkWidth(projected.values, fields);
+    }
+    return projected;
+  }
   throw new TypeError("Expected a filter default compatible with the binding.");
 }
 
