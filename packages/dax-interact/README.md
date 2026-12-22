@@ -80,6 +80,54 @@ The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}
 
 `hydrateInBackground()` maps Fabric column types `Text`, `Integer` and `True/False` to `string`, `int64` and `boolean` in the exported schema. Existing types such as `Number`, `Date` and `Currency` stay distinct. Predicates, parameter bindings and cursors also recognize the original labels in older cached schemas.
 
+## Loading a Fabric target
+
+Use Interaction Manager v1.5's resolved state, not compiled DAX filters. For example, with a host-supplied `execute` returning a promise:
+
+```ts
+import { InteractionManager } from "@microsoft/fabric-interaction-manager";
+import { DaxClient } from "dax-interact";
+import { registerFabricTarget } from "dax-interact/target";
+
+const fields = { product: { table: "Product", column: "Name", dataType: "string" } } as const;
+const manager = new InteractionManager({
+  semanticModelId: "demo", fields,
+  components: { products: { kind: "slicer" }, trend: {} },
+  rules: [{ sourceId: "products", targetId: "trend", targetEffect: "filter" }],
+});
+const options = {
+  manager, fields, targetId: "trend", client: new DaxClient(), execute,
+  query: `EVALUATE SUMMARIZECOLUMNS('Date'[Month], "Sales", [Sales])`,
+};
+const unregister = registerFabricTarget({ ...options, onState: console.log });
+// After initial load, select "Bike", change to "Helmet", then clear:
+function select(value: string) {
+  manager.replaceSourceSelection("products", [{ predicates: [
+    { type: "set", fieldId: "product", values: [{ kind: "value", value }] },
+  ] }]);
+}
+// Call select("Bike"), select("Helmet"), manager.clearSource("products") on UI events.
+// Call unregister() when the target goes away.
+```
+
+Alternatively, with React 18+ use the same options **instead** of registering manually:
+
+```tsx
+import { useFabricTarget } from "dax-interact/react";
+
+function Trend() {
+  const state = useFabricTarget(options);
+  if (state.status === "loading") return <p>Loading...</p>;
+  if (state.status === "error") return <p>{String(state.error)}</p>;
+  if (state.status === "refused") return <pre>{JSON.stringify(state.rewrite.diagnostics)}</pre>;
+  return <Chart rows={state.data} diagnostics={state.rewrite.diagnostics} />;
+}
+```
+
+Eligible initial loads and clears skip planning. Complex predicate defaults and sets whose fields cannot be matched exactly go through Core instead of executing `defaultDax` unchecked. Filter changes reuse one target-owned prepared query. Refusals and unsupported highlights never call the executor; degraded results retain diagnostics. Publish UI changes from state, not inside `execute`: newer interactions and cleanup suppress late results and errors but do not cancel a running host request.
+
+Treat options as immutable. Unregister and register again for a new template or model (supply the new model's manager and client); the hook handles replacements automatically. Keep manager and client identities stable between renders. Cleanup releases only this registration, never the shared client. Neither the base import nor `/target` imports React or the manager at runtime.
+
 ## Cross-highlight results
 
 Use `normalizeHighlightResult` in a highlight-capable Interaction Manager target loader after a successful rewrite. Pass the **applied** strategy, not the requested `auto`. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column. Use exact connector column names, including brackets when present.

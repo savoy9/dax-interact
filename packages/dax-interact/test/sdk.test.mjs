@@ -157,6 +157,52 @@ test("FILTER preserves the result alias and intersects ALL keys before SELECTCOL
   }
 });
 
+test("prepared result FILTER keeps scoped calculations separate from the interaction", async () => {
+  const model = {
+    ...dateModel,
+    columns: [...dateModel.columns, { table: "T", name: "Flag", dataType: "String" }],
+    measures: [{ table: "T", name: "Amount" }],
+  };
+  const sum = `SUM('T'[X])`;
+  const scoped = `CALCULATE([Amount], 'T'[Flag] = "a")`;
+  const flags = `'T'[Flag] IN { "a", "b" }`;
+  const select = column => ({ kind: "set", column: { table: "T", column }, values: [column === "K" ? "x" : "b"] });
+  for (const schema of [undefined, model]) {
+    const client = new DaxClient({ schema });
+    try {
+      for (const [extraKey, expression, outer] of [
+        [false, sum, `'T'[K]="x"`], [true, sum, flags], [false, scoped, flags], [true, scoped, flags],
+      ]) {
+        const keys = extraKey ? `'T'[D], 'T'[K]` : `'T'[D]`;
+        const dax = `EVALUATE FILTER(CALCULATETABLE(SUMMARIZECOLUMNS(${keys}, "V", ${expression}), ${outer}), NOT ISBLANK([V]))`;
+        assert.equal((await client.analyzeQuery(dax)).tier, "Canonical");
+        const prepared = await client.prepare(dax);
+        const filtered = await prepared.rewrite({ filters: [sinceJanuary] });
+        assert.equal(filtered.status, schema ? "ok" : "degraded", JSON.stringify(filtered.diagnostics));
+        const dual = await prepared.rewrite({ highlights: [sinceJanuary], highlightMode: "dualQuery" });
+        assert.equal(dual.dax, dax);
+        for (const output of [filtered.dax, dual.highlightDax]) {
+          assert.ok(output.includes(`'T'[D] >= dt"2024-01-01T00:00:00"`));
+          const keep = output.match(/KEEPFILTERS\(__ix_\w+\)/g);
+          assert.equal(keep.length, outer === flags ? 1 : 2);
+          assert.ok(output.endsWith(dax.replace(keys, `${keys}, ${keep[0]}`)
+            .replace(outer, outer === flags ? outer : `${outer}, ${keep[0]}`)));
+        }
+        if (expression === scoped) {
+          const conflict = await prepared.rewrite({ filters: [select("Flag")] });
+          assert.ok(!conflict.dax && !conflict.highlightDax);
+          assert.ok(conflict.diagnostics.some(d => d.code === "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+          if (!extraKey) {
+            const byKey = await prepared.rewrite({ filters: [select("K")] });
+            assert.ok(byKey.dax.includes(`TREATAS({ "x" }, 'T'[K])`));
+          }
+        }
+        prepared.release();
+      }
+    } finally { client.dispose(); }
+  }
+});
+
 test("Fabric preserves identity keys, tuple order, AND/OR, exclusions, blank, range, dates and ranking scope", async () => {
   const client = new DaxClient({ schema });
   async function emit(contribution, catalog = fields) {
@@ -324,6 +370,16 @@ test("build checks support strict warnings and match the reference CLI with and 
       await daxPlugin([file], configured).buildStart();
       assert.deepEqual(checked, [{ path: file, analysis: configuredAnalysis }]);
       if (cli) assert.deepEqual(await checkFiles([file], { ...configured, cli }), checked);
+    }
+    const invalid = { parameters: { Types: { kind: "filterValues" } } };
+    const batch = await checkQueries({ valid: parameterized, invalid: { dax: parameterized.dax, ...invalid } });
+    const diagnostic = batch[1].analysis.diagnostics.find(d => d.code === "DAXR2021_BINDING");
+    assert.equal(diagnostic.span.col, parameterized.dax.indexOf("@Types") + 1);
+    writeFileSync(config, JSON.stringify(invalid));
+    for (const input of [invalid, config]) {
+      const configured = { ...options, configs: { [file]: input } };
+      await assert.rejects(checkFiles([file], configured), /Incompatible DAX: .*DAXR2021_BINDING/);
+      if (cli) await assert.rejects(checkFiles([file], { ...configured, cli }), /Incompatible DAX: .*DAXR2021_BINDING/);
     }
     writeFileSync(config, JSON.stringify({ ...bindings, onEmty: "error" }));
     await assert.rejects(checkFiles([file], { ...options, configs: { [file]: config } }), /DAXR1004/);
