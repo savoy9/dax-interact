@@ -24,49 +24,121 @@ export function schemaJson(s: ModelSchema) {
   });
 }
 
+// Read by index into a plain array: subclasses can override both iteration and toJSON.
+export function copy<T, U>(input: readonly T[], project: (item: T) => U): U[] {
+  if (!Array.isArray(input)) throw new TypeError("Expected an array.");
+  const result: U[] = [];
+  for (let i = 0; i < input.length; i++) result.push(project(input[i]));
+  return result;
+}
+
+function optional<T, U>(input: readonly T[] | undefined, project: (item: T) => U) {
+  return input == null ? undefined : copy(input, project);
+}
+
+function values(input: Values): Values {
+  return copy(input, row => row !== null && typeof row === "object" ? copy(row, v => v) : row);
+}
+
 function predicate(p: Predicate): Predicate {
-  const common = { mode: p.mode, parameter: p.parameter, groupOnKeys: p.groupOnKeys?.map(field) };
+  const common = { mode: p.mode, parameter: p.parameter, groupOnKeys: optional(p.groupOnKeys, field) };
   const kind = p.kind;
   switch (kind) {
-    case "set": return { ...common, kind, operator: p.operator, values: p.values,
-      ...(p.columns !== undefined ? { columns: p.columns.map(field) } : { column: field(p.column) }) };
+    case "set": return { ...common, kind, operator: p.operator, values: values(p.values),
+      ...(p.columns !== undefined ? { columns: copy(p.columns, field) } : { column: field(p.column) }) };
     case "range": return { ...common, kind, column: field(p.column), lower: p.lower, upper: p.upper,
       includeLower: p.includeLower, includeUpper: p.includeUpper };
     case "blank": return { ...common, kind, column: field(p.column), operator: p.operator };
     case "text": return { ...common, kind, column: field(p.column), operator: p.operator, caseSensitive: p.caseSensitive,
-      ...(p.terms !== undefined ? { terms: p.terms, match: p.match, negated: p.negated } : { value: p.value }) };
+      ...(p.terms !== undefined ? { terms: copy(p.terms, term => term), match: p.match, negated: p.negated } : { value: p.value }) };
     case "datePart": return { ...common, kind, column: field(p.column), part: p.part,
-      ...(p.values !== undefined ? { values: p.values } : { value: p.value }) };
+      ...(p.values !== undefined ? { values: copy(p.values, v => v) } : { value: p.value }) };
     case "topN":
       if (!Number.isSafeInteger(p.count) || p.count <= 0) throw new TypeError("Top N count must be a positive safe integer.");
       return { ...common, kind, count: p.count, orderBy: p.orderBy, direction: p.direction,
-        rankingFields: p.rankingFields.map(field), incomingFilters: p.incomingFilters?.map(predicate), breakTies: p.breakTies };
-    case "anyOf": return { ...common, kind, columns: p.columns.map(field), alternatives: p.alternatives.map(row => row.map(predicate)) };
+        rankingFields: copy(p.rankingFields, field), incomingFilters: optional(p.incomingFilters, predicate), breakTies: p.breakTies };
+    case "anyOf": return { ...common, kind, columns: copy(p.columns, field),
+      alternatives: copy(p.alternatives, row => copy(row, predicate)) };
     default: throw new TypeError("Unknown predicate kind.");
   }
 }
 
 function value(input: Scalar | Values | Predicate | undefined) {
-  return input && typeof input === "object" && "kind" in input ? predicate(input) : input;
+  if (!input || typeof input !== "object") return input;
+  return !Array.isArray(input) && "kind" in input ? predicate(input) : values(input);
 }
 
-function binding(b: Binding) {
-  return { kind: b.kind, onEmpty: b.onEmpty, default: value(b.default),
-    column: "column" in b && b.column ? field(b.column) : undefined,
-    columns: "columns" in b ? b.columns?.map(field) : undefined };
+function checkWidth(rows: Values, width: number) {
+  if (rows.some(row => (Array.isArray(row) ? row.length : 1) !== width))
+    throw new TypeError("Default tuple width must match the number of columns.");
 }
 
-export function configJson({ parameters }: QueryConfig) {
+function checkField(f: Field) {
+  if (typeof f.table !== "string" || !f.table.trim() || typeof f.column !== "string" || !f.column.trim())
+    throw new TypeError("Binding fields require non-empty table and column names.");
+}
+
+function checkDefaultPredicate(p: Predicate, boundWidth = 0) {
+  p.groupOnKeys?.forEach(checkField);
+  const columns = p.kind === "topN" ? p.rankingFields : "columns" in p ? p.columns : undefined;
+  columns?.forEach(checkField);
+  if ("column" in p && p.column) checkField(p.column);
+  const width = p.groupOnKeys?.length || columns?.length || ("column" in p && p.column ? 1 : 0);
+  if (!width) throw new TypeError("A predicate default requires fields.");
+  // Empty sets are absent for binding purposes, even when the slot has a different width.
+  if (p.kind === "set" && !p.values.length) return;
+  if (boundWidth && width !== boundWidth) throw new TypeError("Default predicate width must match the binding.");
+  if (p.kind === "set") checkWidth(p.values, width);
+  if (p.kind === "topN") p.incomingFilters?.forEach(child => checkDefaultPredicate(child));
+  if (p.kind === "anyOf") p.alternatives.forEach(row => row.forEach(child => checkDefaultPredicate(child)));
+}
+
+function bindingDefault(b: Binding, width: number) {
+  const input = b.default;
+  if (b.kind === "filterValues" && !width) throw new TypeError("filterValues requires bound columns.");
+  if (input == null) return input;
+  if (b.kind === "scalar") {
+    if (typeof input === "string" || typeof input === "number" || typeof input === "boolean")
+      return input;
+    throw new TypeError("Expected a scalar default.");
+  }
+  if (Array.isArray(input)) {
+    const rows = values(input);
+    if (rows.length && !width) throw new TypeError("A list default requires bound columns.");
+    checkWidth(rows, width);
+    return rows;
+  }
+  if ((b.kind === "filterSlot" || b.kind === "filterTable") && input && typeof input === "object" && "kind" in input) {
+    const projected = predicate(input);
+    checkDefaultPredicate(projected, width);
+    return projected;
+  }
+  throw new TypeError("Expected a filter default compatible with the binding.");
+}
+
+function binding(b: Binding, runtime: boolean) {
+  const column = b.column == null ? undefined : field(b.column);
+  const columns = "columns" in b ? optional(b.columns, field) : undefined;
+  const common = { kind: b.kind, onEmpty: b.onEmpty, column, columns };
+  // Analysis must see incomplete bindings so Core can locate diagnostics in the DAX.
+  if (!runtime) return { ...common, default: value(b.default) };
+  if (column) checkField(column);
+  columns?.forEach(checkField);
+  const width = columns?.length || (column ? 1 : 0);
+  return { ...common, default: bindingDefault(b, width) };
+}
+
+export function configJson({ parameters }: QueryConfig, runtime = false) {
   return JSON.stringify({ parameters: parameters &&
-    Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b)])) }, finiteNumbers);
+    Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b, runtime)])) }, finiteNumbers);
 }
 
 export function requestJson(r: InteractionRequest) {
   return JSON.stringify({
     explain: r.explain || undefined,
-    filters: r.filters?.map(predicate), highlights: r.highlights?.map(predicate),
+    filters: optional(r.filters, predicate), highlights: optional(r.highlights, predicate),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
-    orderBy: r.orderBy?.map(key => ({ direction: key.direction,
+    orderBy: optional(r.orderBy, key => ({ direction: key.direction,
       ...(key.alias !== undefined ? { alias: key.alias } : { column: field(key.column) }) })),
     startAt: r.startAt && { values: r.startAt.values, stateHash: r.startAt.stateHash },
     parameters: r.parameters && Object.fromEntries(Object.entries(r.parameters).map(([name, v]) => [name, value(v)])),

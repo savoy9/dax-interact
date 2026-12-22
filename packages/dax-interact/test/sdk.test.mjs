@@ -371,6 +371,16 @@ test("build checks support strict warnings and match the reference CLI with and 
       assert.deepEqual(checked, [{ path: file, analysis: configuredAnalysis }]);
       if (cli) assert.deepEqual(await checkFiles([file], { ...configured, cli }), checked);
     }
+    const invalid = { parameters: { Types: { kind: "filterValues" } } };
+    const batch = await checkQueries({ valid: parameterized, invalid: { dax: parameterized.dax, ...invalid } });
+    const diagnostic = batch[1].analysis.diagnostics.find(d => d.code === "DAXR2021_BINDING");
+    assert.equal(diagnostic.span.col, parameterized.dax.indexOf("@Types") + 1);
+    writeFileSync(config, JSON.stringify(invalid));
+    for (const input of [invalid, config]) {
+      const configured = { ...options, configs: { [file]: input } };
+      await assert.rejects(checkFiles([file], configured), /Incompatible DAX: .*DAXR2021_BINDING/);
+      if (cli) await assert.rejects(checkFiles([file], { ...configured, cli }), /Incompatible DAX: .*DAXR2021_BINDING/);
+    }
     writeFileSync(config, JSON.stringify({ ...bindings, onEmty: "error" }));
     await assert.rejects(checkFiles([file], { ...options, configs: { [file]: config } }), /DAXR1004/);
   } finally {

@@ -7,7 +7,9 @@
   "files": ["dist"],
   "exports": {
     ".": "./dist/index.js",
-    "./build": "./dist/build.js"
+    "./build": "./dist/build.js",
+    "./target": "./dist/target.js",
+    "./react": "./dist/react.js"
   },
   "bin": { "dax-interact": "./dist/cli.js" },
   "scripts": {
@@ -19,15 +21,20 @@
     "bench": "node test/bench.mjs"
   },
   "peerDependencies": {
-    "@microsoft/fabric-interaction-manager": "^1.5.0"
+    "@microsoft/fabric-interaction-manager": "^1.5.0",
+    "react": ">=18"
   },
   "peerDependenciesMeta": {
-    "@microsoft/fabric-interaction-manager": { "optional": true }
+    "@microsoft/fabric-interaction-manager": { "optional": true },
+    "react": { "optional": true }
   },
   "devDependencies": {
     "@microsoft/fabric-interaction-manager": "1.5.0",
     "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
     "playwright-core": "^1.58.2",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
     "typescript": "~5.9.3",
     "vite": "^8.3.4"
   }
