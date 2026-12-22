@@ -6,6 +6,10 @@ import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 const now = () => performance.now();
 const metrics = (): TimingMetrics => ({ wasmBootMs: 0, schemaWaitMs: 0, prepareMs: 0, rewriteMs: 0, totalMs: 0 });
 type Query = string | InteractiveQuery;
+function absentOrEmpty(items: readonly unknown[] | undefined) {
+  return items === undefined || (Array.isArray(items) && items.length === 0);
+}
+
 interface Registration {
   key: string;
   dax: string;
@@ -223,7 +227,7 @@ export class DaxClient {
     const q = template(query);
     if (settings && q.parameters) throw new Error("Supply config once, before preparation.");
     const base = settings ? { dax: q.dax, defaultDax: q.defaultDax, parameters: settings.parameters } : q;
-    if (!request.filters?.length && !request.highlights?.length && !request.orderBy?.length &&
+    if (absentOrEmpty(request.filters) && absentOrEmpty(request.highlights) && absentOrEmpty(request.orderBy) &&
         !request.startAt && !Object.keys(request.parameters ?? {}).length &&
         canBypass(base)) {
       return this.finish<RewriteResult>({ status: "ok", dax: base.defaultDax ?? base.dax, diagnostics: [], metrics: timing,

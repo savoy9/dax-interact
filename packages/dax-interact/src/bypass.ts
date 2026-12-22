@@ -1,4 +1,5 @@
 import type { Binding, InteractiveQuery } from "./contracts.js";
+import { configJson } from "./json.js";
 
 function hasDefault(binding: Binding) {
   if (binding?.onEmpty === "error" || !binding) return false;
@@ -16,7 +17,14 @@ function needsBinding(dax: string) {
 }
 
 export function canBypass(base: InteractiveQuery) {
-  return base.defaultDax !== undefined
-    ? !needsBinding(base.defaultDax) && Object.values(base.parameters ?? {}).every(hasDefault)
-    : !needsBinding(base.dax) && !Object.keys(base.parameters ?? {}).length;
+  if (base.defaultDax === undefined) return !needsBinding(base.dax) && !Object.keys(base.parameters ?? {}).length;
+  if (needsBinding(base.defaultDax)) return false;
+  if (!base.parameters) return true;
+  // Route invalid defaults through normal preparation for a structured refusal.
+  try { configJson(base); }
+  catch (error) {
+    if (error instanceof TypeError) return false;
+    throw error;
+  }
+  return Object.values(base.parameters).every(hasDefault);
 }

@@ -66,9 +66,25 @@ function value(input: Scalar | Values | Predicate | undefined) {
   return "kind" in input ? predicate(input) : values(input);
 }
 
+function bindingDefault(b: Binding) {
+  const input = b.default;
+  if (input === undefined) return undefined;
+  if (b.kind === "scalar") {
+    if (input === null || typeof input === "string" || typeof input === "number" || typeof input === "boolean")
+      return input;
+    throw new TypeError("Expected a scalar default.");
+  }
+  if (Array.isArray(input)) {
+    if (!b.column && !b.columns?.length) throw new TypeError("A list default requires bound columns.");
+    return values(input);
+  }
+  if ((b.kind === "filterSlot" || b.kind === "filterTable") && input && typeof input === "object" && "kind" in input)
+    return predicate(input);
+  throw new TypeError("Expected a filter default compatible with the binding.");
+}
+
 function binding(b: Binding) {
-  return { kind: b.kind, onEmpty: b.onEmpty,
-    default: b.kind === "filterValues" && b.default !== undefined ? values(b.default) : value(b.default),
+  return { kind: b.kind, onEmpty: b.onEmpty, default: bindingDefault(b),
     column: "column" in b && b.column ? field(b.column) : undefined,
     columns: "columns" in b ? optional(b.columns, field) : undefined };
 }
@@ -83,7 +99,7 @@ export function requestJson(r: InteractionRequest) {
     explain: r.explain || undefined,
     filters: optional(r.filters, predicate), highlights: optional(r.highlights, predicate),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
-    orderBy: r.orderBy?.map(key => ({ direction: key.direction,
+    orderBy: optional(r.orderBy, key => ({ direction: key.direction,
       ...(key.alias !== undefined ? { alias: key.alias } : { column: field(key.column) }) })),
     startAt: r.startAt && { values: r.startAt.values, stateHash: r.startAt.stateHash },
     parameters: r.parameters && Object.fromEntries(Object.entries(r.parameters).map(([name, v]) => [name, value(v)])),

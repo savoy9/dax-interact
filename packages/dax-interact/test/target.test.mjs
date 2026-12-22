@@ -181,6 +181,58 @@ test("non-array collections refuse instead of clearing filters or splitting stri
   assert.equal((await plan.rewrite({ filters: [] })).dax, query);
 });
 
+test("direct rewrite rejects malformed collections but empty arrays and valid defaults stay cold", async t => {
+  const { client } = setup(t);
+  const preload = t.mock.method(client, "preload");
+  for (const request of [{}, { filters: [], highlights: [], orderBy: [] }]) {
+    assert.equal((await client.rewrite(query, request)).dax, query);
+  }
+  for (const binding of [
+    { kind: "scalar", default: 0 },
+    { kind: "filterValues", column: fields.type, default: ["Bike"] },
+    { kind: "filterTable", columns: [fields.type], default: ["Bike"] },
+    { kind: "filterSlot", default: { kind: "set", column: fields.type, values: ["Bike"] } },
+  ]) {
+    const result = await client.rewrite({ dax: "EVALUATE @Slot", defaultDax: query,
+      parameters: { Slot: { ...binding, onEmpty: "useDefault" } } });
+    assert.equal(result.dax, query);
+  }
+  assert.equal(preload.mock.callCount(), 0);
+  for (const key of ["filters", "highlights", "orderBy"]) {
+    for (const value of [{}, { length: 0 }, "", "Bike"]) {
+      const result = await client.rewrite(query, { [key]: value });
+      assert.equal(result.status, "refused");
+      assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+      assert.equal(result.dax, undefined);
+    }
+  }
+});
+
+test("wrong binding default shapes cannot bypass through the client or host", async t => {
+  const { client, register, calls, states } = setup(t);
+  await client.preload();
+  for (const binding of [
+    { kind: "filterSlot", default: "Bike" },
+    { kind: "filterTable", default: 1 },
+    { kind: "filterSlot", default: ["Bike"] },
+    { kind: "filterTable", columns: [], default: ["Bike"] },
+    { kind: "filterValues", column: fields.type, default: { kind: "set", values: ["Bike"] } },
+    { kind: "scalar", default: ["Bike"] },
+    { kind: "scalar", default: { kind: "set", column: fields.type, values: ["Bike"] } },
+  ]) {
+    const template = { dax: 'EVALUATE CALCULATETABLE(ROW("N", 1), @Slot)', defaultDax: 'EVALUATE ROW("N", 1)',
+      parameters: { Slot: { ...binding, onEmpty: "useDefault" } } };
+    const stop = register({ query: template });
+    await tick();
+    assert.deepEqual(calls, []);
+    assert.equal(states.at(-1).status, "refused");
+    const result = await client.rewrite(template);
+    assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+    assert.equal(result.dax, undefined);
+    stop();
+  }
+});
+
 test("invalid nested defaults cannot execute defaultDax", async t => {
   const { client, register, calls, states } = setup(t);
   await client.preload();
