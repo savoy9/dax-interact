@@ -121,6 +121,27 @@ test("a pre-intersected Product Type bar applies only to peers and keeps other f
   }
 });
 
+test("only targets whose effective Product Type intersection changes must reload", () => {
+  const selected = {
+    name: "Engine only", productTypes: ["Engine"], type: "Engine",
+    queries: [chart("accounts", engine), chart("product-types", engine), kpi("kpis-budget", engine), chart("trend", engine)],
+  };
+  const expanded = {
+    name: "expand", productTypes: ["Engine", "Other"], type: "Engine",
+    queries: [chart("product-types", typesSet)],
+  };
+  const { errors, steps } = gradeTrace([initial, selected, expanded]);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(steps[2], { ...expanded, page: "overview", count: 1, queryTargets: ["product-types"] });
+  assert.deepEqual(grade([initial, selected, { ...expanded, queries: [] }]), ["expand: missing product-types"]);
+
+  const disjoint = {
+    name: "disjoint", productTypes: ["Other"], type: "Engine",
+    queries: [chart("product-types", `TREATAS({"Other"},'Product Type'[Type])`)],
+  };
+  assert.deepEqual(grade([initial, selected, expanded, disjoint]), ["disjoint: missing accounts, kpis-budget, trend"]);
+});
+
 test("disjoint bar and slicer stay active until switching to Account, then Overview Reset clears all", () => {
   const other = `TREATAS({"Other"},'Product Type'[Type])`;
   const empty = `TREATAS({},'Product Type'[Type])`;

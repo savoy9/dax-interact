@@ -92,7 +92,8 @@ export function gradeTrace(steps) {
   const trace = steps.map(step => {
     const targets = step.drill ? detail : overview;
     const allowed = Object.fromEntries(targets.map(id => [id, expected(id, step)]));
-    const missing = new Set(targets.filter(id => previous[id]?.[0] !== allowed[id][0]));
+    // Separate slicer and bar predicates can change while their intersection stays the same.
+    const missing = new Set(targets.filter(id => !previous[id]?.some(form => allowed[id].includes(form))));
     const seen = new Set();
     const queryTargets = step.queries.map((query, index) => {
       const dax = normalize(query);
