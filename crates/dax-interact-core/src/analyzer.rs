@@ -2452,8 +2452,14 @@ impl Plan {
         if legacy && overridden.is_none() {
             return Some((calculation, None));
         }
+        // Only bypass the wrapper when it has no placement directive of its own.
+        let target = match self.hint(calculation) {
+            "" => summary,
+            "target" if !self.hint(summary).is_empty() => return None,
+            _ => calculation,
+        };
         Some((
-            summary,
+            target,
             Some(ResultScope {
                 table: table.to_owned(),
                 overridden,

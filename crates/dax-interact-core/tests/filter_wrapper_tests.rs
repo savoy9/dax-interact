@@ -204,6 +204,39 @@ fn grouped_result_intersects_summary_once_before_scoped_aggregation() {
 }
 
 #[test]
+fn result_wrapper_hints_control_filter_and_dual_placement() {
+    let selection = json!({"kind":"set","column":{"table":"T","column":"K"},"values":["x"]});
+    for keys in ["'T'[D]", "'T'[D], 'T'[K]"] {
+        let query = format!(
+            "EVALUATE FILTER( -- @dax-interact: ignore-filters\n CALCULATETABLE(SUMMARIZECOLUMNS({keys}, \"V\", SUM('T'[X])), 'T'[Flag]=\"a\"), NOT ISBLANK([V]))"
+        );
+        let target = query.replace("ignore-filters", "filter-target");
+        for request in [
+            json!({"filters":[selection]}),
+            json!({"highlights":[selection],"highlightMode":"dualQuery"}),
+        ] {
+            let ignored = run_rewrite(&query, &request, None);
+            assert!(
+                ignored["dax"].is_null()
+                    && ignored["highlightDax"].is_null()
+                    && has_diag(&ignored, "DAXR2004_AMBIGUOUS_FILTER_TARGET"),
+                "{ignored}"
+            );
+            let result = run_rewrite(&target, &request, None);
+            let output = if request["highlights"].is_array() {
+                assert_eq!(target, result["dax"]);
+                &result["highlightDax"]
+            } else {
+                &result["dax"]
+            };
+            let dax = output.as_str().unwrap();
+            assert!(dax.contains(r#"'T'[Flag]="a", KEEPFILTERS("#), "{dax}");
+            assert_eq!(1, dax.matches("KEEPFILTERS(").count());
+        }
+    }
+}
+
+#[test]
 fn grouped_result_rejects_uncertain_keys_and_context_overrides() {
     for query in [
         GROUPED.replace("'T'[K]", "'T'[d]"),
@@ -221,17 +254,20 @@ fn grouped_result_rejects_uncertain_keys_and_context_overrides() {
         );
     }
     let conflict = json!({"kind":"set","column":{"table":"T","column":"flag"},"values":["b"]});
-    let result = run_rewrite(
-        GROUPED,
-        &json!({"highlightMode":"dualQuery","highlights":[conflict]}),
-        None,
-    );
-    assert!(
-        result["dax"].is_null()
-            && result["highlightDax"].is_null()
-            && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"),
-        "{result}"
-    );
+    let targeted = GROUPED.replace("FILTER(", "FILTER( -- @dax-interact: filter-target\n ");
+    for query in [GROUPED, &targeted] {
+        let result = run_rewrite(
+            query,
+            &json!({"highlightMode":"dualQuery","highlights":[conflict]}),
+            None,
+        );
+        assert!(
+            result["dax"].is_null()
+                && result["highlightDax"].is_null()
+                && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"),
+            "{result}"
+        );
+    }
 }
 
 // Evaluate just the date sets in these fixtures. One nonblank row per date, K="y" on Jan 2.
