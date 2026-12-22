@@ -1,10 +1,15 @@
-import type { Binding, BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
+import type { BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
+import { canBypass } from "./bypass.js";
 import { configJson, requestJson, schemaJson } from "./json.js";
 import { createEngine } from "./engine.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 const now = () => performance.now();
 const metrics = (): TimingMetrics => ({ wasmBootMs: 0, schemaWaitMs: 0, prepareMs: 0, rewriteMs: 0, totalMs: 0 });
 type Query = string | InteractiveQuery;
+function absentOrEmpty(items: readonly unknown[] | undefined) {
+  return items == null || (Array.isArray(items) && items.length === 0);
+}
+
 interface Registration {
   key: string;
   dax: string;
@@ -15,17 +20,8 @@ interface Registration {
 function template(query: Query): InteractiveQuery {
   return typeof query === "string" ? { dax: query } : query;
 }
-function config(query: InteractiveQuery) {
-  return query.parameters ? project(() => configJson(query)) : null;
-}
-
-function hasDefault(binding: Binding) {
-  if (binding?.onEmpty === "error" || !binding) return false;
-  if (binding.kind !== "scalar" && binding.onEmpty !== "useDefault") return true;
-  const v = binding.default;
-  if (binding.onEmpty === "elide" || v == null) return false;
-  if (typeof v !== "object") return true;
-  return "kind" in v ? v.kind !== "set" || v.values.length > 0 : v.length > 0;
+function config(query: InteractiveQuery, runtime = false) {
+  return query.parameters ? project(() => configJson(query, runtime)) : null;
 }
 
 function project(serialize: () => string) {
@@ -54,12 +50,6 @@ function decode<T>(json: string): T {
 function notify<T>(observer: ((value: T) => void) | undefined, value: T) {
   try { observer?.(value); }
   catch (error) { console.error("dax-interact observer failed", error); }
-}
-
-// Skip quoted text, bracketed identifiers and DAX comments (including @dax-interact hints).
-function needsBinding(dax: string) {
-  if (!dax.includes("@")) return false;
-  return dax.replace(/"(?:""|[^"])*"|'(?:''|[^'])*'|\[(?:\]\]|[^\]])*\]|(?:--|\/\/)[^\r\n]*|\/\*[\s\S]*?\*\//g, "").includes("@");
 }
 
 type InfoTable = readonly object[] | {
@@ -174,7 +164,7 @@ export class DaxClient {
   }
 
   private registration(query: InteractiveQuery): Registration {
-    const settings = config(query);
+    const settings = config(query, true);
     const key = JSON.stringify([query.dax, settings]);
     return this.plans.get(key) ?? { key, dax: query.dax, settings, references: 0 };
   }
@@ -237,11 +227,9 @@ export class DaxClient {
     const q = template(query);
     if (settings && q.parameters) throw new Error("Supply config once, before preparation.");
     const base = settings ? { dax: q.dax, defaultDax: q.defaultDax, parameters: settings.parameters } : q;
-    if (!request.filters?.length && !request.highlights?.length && !request.orderBy?.length &&
+    if (absentOrEmpty(request.filters) && absentOrEmpty(request.highlights) && absentOrEmpty(request.orderBy) &&
         !request.startAt && !Object.keys(request.parameters ?? {}).length &&
-        (base.defaultDax !== undefined
-          ? !needsBinding(base.defaultDax) && Object.values(base.parameters ?? {}).every(hasDefault)
-          : !needsBinding(base.dax) && !Object.keys(base.parameters ?? {}).length)) {
+        canBypass(base)) {
       return this.finish<RewriteResult>({ status: "ok", dax: base.defaultDax ?? base.dax, diagnostics: [], metrics: timing,
         ...(request.explain && { explanation: { decisions: [], summary: "No active interaction; skipped the planner." } }),
         appliedStrategy: { usedSchema: false, boundParameters: Object.keys(base.parameters ?? {}), injectedSites: 0 } }, timing, start);
