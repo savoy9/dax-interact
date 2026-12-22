@@ -176,12 +176,7 @@ impl<'a, 'b> Writer<'a, 'b> {
             let unknown = plan.model.schema.is_null();
             let mut targets: Vec<_> = sites
                 .iter()
-                .filter(|s| {
-                    if forced {
-                        return s.forced;
-                    }
-                    s.evaluates || plan.syntax_target(s) || reaches(&s.tables)
-                })
+                .filter(|s| plan.filter_target(s, forced, reaches))
                 .filter(|s| mode != "nonVisual" || s.kind == "SUMMARIZECOLUMNS")
                 .collect();
             if highlight {
@@ -406,12 +401,8 @@ impl<'a, 'b> Writer<'a, 'b> {
             {
                 continue;
             }
-            let target = if ast.function(u) == "NONVISUAL" && ast.args(u).len() == 1 {
-                ast.args(u)[0]
-            } else {
-                arg
-            };
-            let mut e = ast.unwrap(target);
+            let target = self.plan.cluster_target(arg);
+            let e = ast.unwrap(target);
             if matches!(
                 ast.function(e),
                 "KEEPFILTERS"
@@ -422,15 +413,8 @@ impl<'a, 'b> Writer<'a, 'b> {
             ) {
                 continue;
             }
-            let mut seen = HashSet::new();
-            while ast.kind(e) == IdentifierName
-                && seen.insert(e)
-                && let Some(v) = self.plan.variables.get(&key(ast.name(e)))
-            {
-                e = ast.unwrap(v.expression);
-            }
             let s = ast.span(target);
-            if !self.plan.tables(e).iter().any(|t| {
+            if !self.plan.cluster_tables(target).iter().any(|t| {
                 fields
                     .iter()
                     .any(|f| key(f["table"].as_str().unwrap_or_default()) == key(t))
@@ -438,11 +422,7 @@ impl<'a, 'b> Writer<'a, 'b> {
             {
                 continue;
             }
-            if ast
-                .ancestors(call)
-                .iter()
-                .any(|&c| matches!(ast.function(c), "CALCULATE" | "CALCULATETABLE"))
-            {
+            if self.plan.nested_override(call) {
                 return Err(
                     Refusal::new("Cannot safely change nested overriding filter.").at(target),
                 );

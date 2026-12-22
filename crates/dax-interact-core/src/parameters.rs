@@ -416,7 +416,7 @@ pub fn empty(v: &Value) -> bool {
         || (v["kind"] == "set" && v["values"].as_array().is_some_and(Vec::is_empty))
 }
 
-fn argument_call(ast: &Ast, node: Id) -> Option<Id> {
+pub(crate) fn argument_call(ast: &Ast, node: Id) -> Option<Id> {
     let arg = ast.parent(node)?;
     if ast.kind(arg) != Argument {
         return None;
