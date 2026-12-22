@@ -208,6 +208,37 @@ test("direct rewrite rejects malformed collections but empty arrays and valid de
   }
 });
 
+test("empty catch-all defaults bypass initial and clear, but still accept active filters", async t => {
+  const { client, register, calls, states, select, clear } = setup(t);
+  const prepare = t.mock.method(client, "prepare");
+  const bypass = t.mock.method(client, "rewrite");
+  const template = {
+    dax: 'EVALUATE CALCULATETABLE(ROW("N",1), @Rest)', defaultDax: 'EVALUATE ROW("N",1)',
+    parameters: { Rest: { kind: "filterSlot", default: [] } },
+  };
+  const stop = register({ query: template });
+  await tick();
+  assert.deepEqual(calls, [template.defaultDax]);
+  assert.equal(prepare.mock.callCount(), 0);
+  select("Retail");
+  await prepare.mock.calls[0].result;
+  await tick();
+  assert.match(calls[1], /"Retail"/);
+  clear();
+  await tick();
+  assert.equal(calls[2], template.defaultDax);
+  assert.equal(bypass.mock.callCount(), 2);
+  stop();
+  const rest = template.parameters.Rest;
+  rest.onEmpty = "elide";
+  assert.equal((await client.rewrite(template)).dax, template.defaultDax);
+  rest.onEmpty = "useDefault";
+  register({ query: template });
+  await tick();
+  assert.equal(states.at(-1).status, "refused");
+  assert.equal(calls.length, 3);
+});
+
 test("wrong binding default shapes cannot bypass through the client or host", async t => {
   const { client, register, calls, states } = setup(t);
   await client.preload();

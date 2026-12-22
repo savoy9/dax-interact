@@ -75,7 +75,7 @@ function bindingDefault(b: Binding) {
     throw new TypeError("Expected a scalar default.");
   }
   if (Array.isArray(input)) {
-    if (!b.column && !b.columns?.length) throw new TypeError("A list default requires bound columns.");
+    if (input.length && !b.column && !b.columns?.length) throw new TypeError("A list default requires bound columns.");
     return values(input);
   }
   if ((b.kind === "filterSlot" || b.kind === "filterTable") && input && typeof input === "object" && "kind" in input)
