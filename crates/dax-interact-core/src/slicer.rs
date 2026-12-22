@@ -1,5 +1,5 @@
 use crate::*;
-use dax_core::quote_table_name;
+use dax_core::{ReferenceKind, quote_table_name};
 
 /// Build one page of distinct slicer options. `after` is exclusive, unlike START AT.
 pub fn build_slicer_query(options: &str, schema: Option<&str>) -> String {
@@ -33,6 +33,16 @@ fn resolve(model: &Model, field: &Value) -> Result<Value, Refusal> {
         resolved["dataType"] = field["dataType"].clone();
     }
     Ok(resolved)
+}
+
+fn unique_measure(model: &Model, name: &str, table: Option<&str>) -> bool {
+    model.is_measure(name, table)
+        && list(&model.schema["measures"])
+            .iter()
+            .filter(|m| same(&m["name"], name))
+            .count()
+            == 1
+        && table.is_none_or(|t| model.column(t, name).is_none())
 }
 
 fn scope_filters(
@@ -136,14 +146,7 @@ fn build(model: &Model, options: &Value) -> Result<Value, Refusal> {
     if !measure.is_null() {
         let name = measure["name"].as_str().unwrap_or_default();
         let home = measure["table"].as_str().unwrap_or_default();
-        if !model.is_measure(name, Some(home))
-            || list(&model.schema["measures"])
-                .iter()
-                .filter(|m| same(&m["name"], name))
-                .count()
-                != 1
-            || model.column(home, name).is_some()
-        {
+        if !unique_measure(model, name, Some(home)) {
             return Err(Refusal::new("Unknown or ambiguous non-empty measure.")
                 .code("DAXR1002_UNKNOWN_REFERENCE"));
         }
@@ -242,8 +245,25 @@ fn page(
         }
         dax = render(&format!("FILTER({rows}, {seek})"));
     }
-    if !parse_query(&dax).diagnostics.is_empty() {
+    let tree = parse_query(&dax);
+    if !tree.diagnostics.is_empty() {
         return Err(Refusal::new("Slicer query failed syntax validation.").code("DAXR2099_OUTPUT"));
+    }
+    // Ranking expressions can introduce references beyond the declared predicate fields.
+    if list(&options["filters"])
+        .iter()
+        .any(|p| p["kind"] == "topN")
+        && tree.references(&dax).any(|r| match r.kind {
+            ReferenceKind::Measure => !unique_measure(model, &r.name, None),
+            ReferenceKind::Column => r.qualifier.as_deref().is_some_and(|t| {
+                model.unique_column(t, &r.name).is_none()
+                    && !unique_measure(model, &r.name, Some(t))
+            }),
+            _ => false,
+        })
+    {
+        return Err(Refusal::new("Unknown or ambiguous ranking reference.")
+            .code("DAXR1002_UNKNOWN_REFERENCE"));
     }
     Ok(json!({ "dax": dax, "stateHash": hash, "cursorFields": order }))
 }

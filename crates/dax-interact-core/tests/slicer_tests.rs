@@ -129,6 +129,40 @@ fn cascading_is_explicit_and_excludes_display_and_key_selections_by_default() {
 }
 
 #[test]
+fn cascading_rankings_require_unambiguous_order_references() {
+    let mut schema = date_model();
+    schema["measures"] = json!([{"table":"T","name":"Total"}]);
+    let options = json!({
+        "field":{"table":"T","column":"K"},
+        "filters":[{
+            "kind":"topN","rankingFields":[{"table":"T","column":"D"}],
+            "count":5,"orderBy":"[Total]",
+            "incomingFilters":[{
+                "kind":"topN","rankingFields":[{"table":"T","column":"D"}],
+                "count":10,"orderBy":"SUM('T'[X])"
+            }]
+        }]
+    });
+    page(&options, &schema);
+    for (members, name) in [("columns", "x"), ("measures", "total"), ("measures", "X")] {
+        let mut ambiguous = schema.clone();
+        ambiguous[members]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"table":"T","name":name}));
+        let result = parse_json(&build_slicer_query(
+            &options.to_string(),
+            Some(&ambiguous.to_string()),
+        ));
+        assert_eq!(
+            result["diagnostics"][0]["code"],
+            "DAXR1002_UNKNOWN_REFERENCE"
+        );
+        assert!(result.get("dax").is_none());
+    }
+}
+
+#[test]
 fn null_column_falls_back_to_columns_for_grouped_slicer_filters() {
     let display = json!({"table":"T","column":"K"});
     let key = json!({"table":"T","column":"X"});

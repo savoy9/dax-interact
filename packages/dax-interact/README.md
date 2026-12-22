@@ -116,6 +116,8 @@ if (rows.length === options.pageSize) {
 
 **Cascading is authored per slicer.** Omit `request` for an independent list, pass the current request for all its filters, or pass `{ filters: chosenFilters }` for a subset. Other request properties are ignored. Only intersecting, unbound predicates are supported. Predicates targeting just the display or key are omitted unless `includeSelf: true`; mixed tuples stay intact. The IR has no source IDs, so choose filters upstream to distinguish two slicers on the same field.
 
+For a cascading `topN` predicate, column and measure references in the trusted `orderBy` expression must resolve unambiguously, including in nested `incomingFilters`.
+
 Ordinary filters follow model relationships. A Region filter does not normally narrow Customers through a shared Invoices fact table. To show customers with matching invoices, supply a model `nonEmptyMeasure` that returns **BLANK** for no matching data. It is evaluated per option under the chosen filters; zero and false count as data. No relationship is reversed and no measure is inferred.
 
 Options are distinct display values, or distinct display/key pairs with a different same-table `key`. Choose a key that identifies one option. To select one of two identical labels, use `{ kind: "set", column: options.field, groupOnKeys: [options.key], values: [selectedKey] }`. Blank displays are included by default; `includeBlank: false` excludes only BLANK, not `""`. Nonempty `search` matches a literal, case-insensitive substring of nonblank displays, including literal `*`, `?` and `~`.
