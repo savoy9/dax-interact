@@ -149,7 +149,7 @@ impl Model {
     }
 }
 
-fn same(v: &Value, expected: &str) -> bool {
+pub(crate) fn same(v: &Value, expected: &str) -> bool {
     v.as_str().is_some_and(|s| {
         s.eq_ignore_ascii_case(expected)
             || ((!s.is_ascii() || !expected.is_ascii()) && key(s) == key(expected))
