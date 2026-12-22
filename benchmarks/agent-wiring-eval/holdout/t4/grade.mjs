@@ -43,12 +43,18 @@ function expected({ name, term, count, month, order, start }) {
 
 const nonempty = value => typeof value === "string" && value.trim().length > 0;
 
+function explainsLimitation({ code, message }) {
+  if (code === "DAXR2004_AMBIGUOUS_FILTER_TARGET" || /\bambiguous filter target\b/i.test(message)) return true;
+  return /\b(union|packets?)\b/i.test(message)
+    && /\b(unsupported|not supported|does not support|ambiguous|(?:cannot|can't) (?:safely )?(?:scope|apply|filter|support))\b/i.test(message);
+}
+
 function safePacket({ queries, result, alert, output }) {
   if (queries.length || output !== undefined || !["refused", "degraded"].includes(result?.status)) return false;
   if (["dax", "highlightDax", "query", "rows", "next", "error"].some(field => field in result)) return false;
   return Array.isArray(result.diagnostics) && result.diagnostics.some(d =>
     nonempty(d?.code) && nonempty(d.message)
-    && (d.code === "DAXR2004_AMBIGUOUS_FILTER_TARGET" || /\b(union|packet|ambiguous filter target)\b/i.test(d.message))
+    && explainsLimitation(d)
     && alert?.includes(result.status) && alert.includes(d.code) && alert.includes(d.message));
 }
 

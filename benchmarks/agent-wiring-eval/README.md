@@ -46,7 +46,8 @@ Detail projection instead of T1's capped invoice rows so that inclusive
 
 `packet.dax` sits outside the compatible `src/queries` set on purpose: the
 fused UNION needs different filter scope per branch. The panel must show
-a structured refusal or degradation, dispatch nothing and recover on Clear.
+a structured refusal or degradation explaining the limitation, dispatch
+nothing and recover on Clear. A generic error mentioning the packet fails.
 The dry run exercises a guard in A and the SDK's ambiguous-target refusal in B.
 Expect 13 supported requests per arm and none for the packet. For Tier 2
 replay, `scorecard.json` stores `task`, each trial's `steps[].queries`,

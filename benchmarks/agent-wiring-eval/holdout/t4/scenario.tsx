@@ -2,23 +2,33 @@
 import { writeFileSync } from "node:fs";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
+import type { Request, Result } from "./src/controls";
 import { load } from "./src/load";
-import { executeQuery } from "./src/salesModel";
 import { cases } from "./cases.mjs";
 
-const queries = vi.hoisted(() => [] as string[]);
+// Snapshot both boundaries before the loader can mutate rows or reuse a cursor.
+type Rows = Extract<Result, { status: "ok" }>["rows"];
+const responses = vi.hoisted(() => [] as { query: string; rows?: Rows }[]);
+const requests = vi.hoisted(() => [] as Request[]);
 vi.mock(import("./src/salesModel"), async importOriginal => {
   const model = await importOriginal();
-  return { executeQuery: vi.fn<typeof executeQuery>(async input => {
-    const offset = queries.push(input.query) - 1;
+  return { executeQuery: async input => {
+    const offset = responses.push({ query: input.query }) - 1;
     const result = await model.executeQuery(input);
     if (result.status === "error") return result;
     // Expose stale measures without changing account labels or Detail cursor keys.
     const rows = result.table.rows.map(([key, value]) => [key, Number(value) + offset]);
+    responses[offset].rows = structuredClone(rows);
     return { ...result, table: { ...result.table, rows } };
+  } };
+});
+vi.mock(import("./src/load"), async importOriginal => {
+  const original = await importOriginal();
+  return { load: vi.fn<typeof load>((dax, request) => {
+    requests.push(structuredClone(request));
+    return original.load(dax, request);
   }) };
 });
-vi.mock("./src/load", { spy: true });
 
 test("advanced interactions and packet safety", async () => {
   const loader = vi.mocked(load).mock;
@@ -41,26 +51,24 @@ test("advanced interactions and packet safety", async () => {
       if (name === "packet") {
         expect.soft(loader.calls[index]?.[0]).toMatch(/\bUNION\s*\(/i);
       } else {
-        const response = vi.mocked(executeQuery).mock.settledResults[start];
         const loaded = loader.settledResults[index];
-        const rows = response?.type === "fulfilled" && response.value.status === "success"
-          ? response.value.table.rows : undefined;
+        const rows = responses[start]?.rows;
         expect.soft(rows, `${name}: connector response`).toBeDefined();
         if (rows && loaded?.type === "fulfilled" && loaded.value?.status === "ok")
           expect.soft(loaded.value.rows, `${name}: loaded rows`).toEqual(
-            loader.calls[index][1].target === "detail" ? rows.slice(0, 2) : rows);
+            requests[index].target === "detail" ? rows.slice(0, 2) : rows);
       }
     } finally {
       const settled = loader.settledResults[index];
-      const request = loader.calls[index]?.[1];
+      const request = requests[index];
       steps.push({
-        name, queries: queries.slice(start),
+        name, queries: responses.slice(start).map(response => response.query),
         cursor: request?.target === "detail" ? request.cursor ?? null : undefined,
-        result: settled?.type === "fulfilled" ? settled.value : undefined,
+        result: settled?.type === "fulfilled" ? structuredClone(settled.value) : undefined,
         alert: screen.queryByRole("alert")?.textContent,
         output: screen.queryByRole("status")?.textContent,
       });
-      start = queries.length;
+      start = responses.length;
       writeFileSync("capture.json", JSON.stringify(steps));
     }
   }

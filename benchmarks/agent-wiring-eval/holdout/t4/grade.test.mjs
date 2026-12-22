@@ -59,3 +59,14 @@ test("packet accepts visible refusal or degradation, never dispatched, masked or
   }
   assert.match(gradeT4([]).errors.join("\n"), /packet: missing/);
 });
+
+test("packet diagnostics must explain the limitation, not mask a connector error", () => {
+  function check(code, message) {
+    const result = { status: "degraded", diagnostics: [{ code, message }] };
+    return gradeStep(spec("packet"), { name: "packet", queries: [], result, alert: `degraded: ${code}: ${message}` });
+  }
+  assert.equal(check("LIMIT", "Fused UNION packets are not supported."), undefined);
+  assert.equal(check("DAXR2004_AMBIGUOUS_FILTER_TARGET", "Cannot infer filter scope here."), undefined);
+  assert.match(check("LOAD_FAILED", "Network error while loading packet."), /refusal/);
+  assert.match(check("LOAD_FAILED", "Failed to execute UNION."), /refusal/);
+});
