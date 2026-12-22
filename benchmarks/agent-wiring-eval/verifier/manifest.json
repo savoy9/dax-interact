@@ -1,0 +1,38 @@
+{
+  "artifactId": "spaceparts-synthetic-v1",
+  "cases": [
+    {
+      "id": "A/combined/trend",
+      "control": "positive",
+      "requiredChecks": ["querySucceeded", "complete"],
+      "ordered": true,
+      "keys": ["Year Month", "Month Start"],
+      "measures": { "Sales": 0.001, "Budget": 0, "ReturnsPct": 0.000001, "OTD": 0.000001 },
+      "rows": [
+        { "Year Month": "2022-06", "Month Start": "2022-06-01", "Sales": 750, "Budget": 800, "ReturnsPct": null, "OTD": 0.9 },
+        { "Year Month": "2022-07", "Month Start": "2022-07-01", "Sales": 900, "Budget": 850, "ReturnsPct": 0, "OTD": 0.95 }
+      ]
+    },
+    {
+      "id": "B/month/product-types",
+      "control": "positive",
+      "requiredChecks": ["querySucceeded", "complete"],
+      "ordered": false,
+      "keys": ["Type"],
+      "measures": { "Sales": 0, "HighlightedSales": 0 },
+      "rows": [
+        { "Type": "Engine", "Sales": 1100, "HighlightedSales": 950 },
+        { "Type": "Other", "Sales": 550, "HighlightedSales": null }
+      ]
+    },
+    {
+      "id": "B/no-match/product-types/subset",
+      "control": "intentionalEmpty",
+      "requiredChecks": ["querySucceeded", "complete"],
+      "ordered": false,
+      "keys": ["Type"],
+      "measures": { "Sales": 0 },
+      "rows": []
+    }
+  ]
+}

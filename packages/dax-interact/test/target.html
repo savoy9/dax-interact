@@ -1,0 +1,55 @@
+<!doctype html>
+<title>Fabric target</title>
+<div id="root"></div>
+<script type="module">
+  import { createElement } from "react";
+  import { createRoot } from "react-dom/client";
+  import { flushSync } from "react-dom";
+  import { InteractionManager } from "@microsoft/fabric-interaction-manager";
+  import { DaxClient } from "dax-interact";
+  import { useFabricTarget } from "dax-interact/react";
+
+  const column = { table: "Product", column: "Name", dataType: "string" };
+  const models = ["one", "two"].map(semanticModelId => ({
+    client: new DaxClient(),
+    manager: new InteractionManager({
+      semanticModelId, fields: { product: column },
+      components: { source: { kind: "slicer" }, trend: {}, other: {} },
+      rules: [{ sourceId: "source", targetId: "trend", targetEffect: "filter" }],
+    }),
+  }));
+  class Hidden extends Array { toJSON() { return []; } }
+  class HiddenKeys extends Hidden { *[Symbol.iterator]() {} }
+  window.calls = [];
+  window.renders = [];
+  function Trend({ term, name, model, label, targetId, fieldName, keyId }) {
+    const query = {
+      dax: `EVALUATE CALCULATETABLE(ROW("${name}", [Sales]), @Product)`,
+      parameters: { Product: { kind: "filterSlot", column, onEmpty: "useDefault",
+        default: { kind: "text", column, operator: "equals", terms: Hidden.of(term), match: "any" } } },
+      toJSON: () => null,
+    };
+    query.extra = { query, id: 1n };
+    if (term === null) {
+      query.defaultDax = 'EVALUATE ROW("N", 1)';
+      query.parameters.Product.default = { kind: "set", column };
+    }
+    const state = useFabricTarget({
+      ...models[model], query, fields: { product: { ...column, column: fieldName, groupOnKeys: HiddenKeys.of(keyId) } }, targetId,
+      execute: async dax => window.calls.push(`${label}:${dax}`),
+    });
+    window.renders.push([state.status, state.rewrite?.diagnostics[0]?.code, state.error?.message]);
+    return state.status;
+  }
+  const root = createRoot(document.getElementById("root"));
+  window.render = (term, name = "Sales", model = 0, label = "first", targetId = "trend", fieldName = "Name", keyId = "product") => {
+    window.renders.length = 0;
+    flushSync(() => root.render(createElement(Trend, { term, name, model, label, targetId, fieldName, keyId })));
+  };
+  window.select = index => models[index].manager.replaceSourceSelection("source", [{ predicates: [
+    { type: "set", fieldId: "product", values: [{ kind: "value", value: "Retail" }] },
+  ] }]);
+  window.clear = () => models.forEach(({ manager }) => manager.clearAll());
+  window.unmount = () => flushSync(() => root.render(null));
+  window.render("Bike");
+</script>
