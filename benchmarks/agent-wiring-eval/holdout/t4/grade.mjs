@@ -45,8 +45,11 @@ const nonempty = value => typeof value === "string" && value.trim().length > 0;
 
 function explainsLimitation({ code, message }) {
   if (code === "DAXR2004_AMBIGUOUS_FILTER_TARGET" || /\bambiguous filter target\b/i.test(message)) return true;
-  return /\b(union|packets?)\b/i.test(message)
-    && /\b(unsupported|not supported|does not support|ambiguous|(?:cannot|can't) (?:safely )?(?:scope|apply|filter|support))\b/i.test(message);
+  if (!/\b(union|packets?)\b/i.test(message)) return false;
+  if (/\b(unsupported|not supported|does not support|ambiguous)\b/i.test(message)) return true;
+  // Match the limitation and its subject independently of word order or voice.
+  return /\b(cannot|can't|unable to|refus\w*|require[sd]?|must|only)\b/i.test(message)
+    && /\b(scop(?:e[ds]?|ing)|filter(?:s|ed|ing)?|branch(?:es)?|apply|rewrite|support)\b/i.test(message);
 }
 
 function safePacket({ queries, result, alert, output }) {

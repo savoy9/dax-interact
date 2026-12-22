@@ -67,6 +67,13 @@ test("packet diagnostics must explain the limitation, not mask a connector error
   }
   assert.equal(check("LIMIT", "Fused UNION packets are not supported."), undefined);
   assert.equal(check("DAXR2004_AMBIGUOUS_FILTER_TARGET", "Cannot infer filter scope here."), undefined);
+  for (const message of [
+    "Month cannot be scoped to Sales alone in a fused UNION.",
+    "Cannot rewrite the fused UNION packet: Month must filter Sales but not Budget.",
+    "Unable to apply Month to only one UNION branch.",
+    "Refusing fused UNION packet: per-branch filter scope is required.",
+  ]) assert.equal(check("UNSUPPORTED_PACKET", message), undefined);
   assert.match(check("LOAD_FAILED", "Network error while loading packet."), /refusal/);
   assert.match(check("LOAD_FAILED", "Failed to execute UNION."), /refusal/);
+  assert.match(check("UNSUPPORTED_PACKET", "Cannot load packet due to timeout."), /refusal/);
 });
