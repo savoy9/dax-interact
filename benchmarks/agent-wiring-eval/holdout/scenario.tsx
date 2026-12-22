@@ -2,7 +2,6 @@
 import { writeFileSync } from "node:fs";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
-import { App } from "./src/App";
 import { executeQuery } from "./src/salesModel";
 
 vi.mock("./src/salesModel", { spy: true });
@@ -57,11 +56,16 @@ test("SpaceParts Overview and Detail interactions", async () => {
   const output = (name: string, key: string) =>
     expect(screen.getByLabelText(name).textContent).toBe(String(latest.get(key)));
 
-  async function step(name: string, state: State, act: () => void) {
+  async function step(name: string, state: State, act?: () => void) {
     const start = requests.length;
     const { month: period = "", systems = [], productTypes = [], account = "", type = "", drill } = state;
     try {
-      act();
+      if (act) act();
+      else {
+        // Module-level prefetches belong to the initial step, before render.
+        const { App } = await import("./src/App");
+        render(<App />);
+      }
       expect(busy(), name).toBe("true");
       await waitFor(() => expect(busy(), name).toBe("false"), { timeout: 15000 });
       expect(screen.queryByRole("alert")?.textContent).toBeUndefined();
@@ -118,7 +122,7 @@ test("SpaceParts Overview and Detail interactions", async () => {
 
   const account = "Macrohard Systems";
   const june = { month: "2022-06" };
-  await step("initial", {}, () => render(<App />));
+  await step("initial", {});
   await step("month", june, changeMonth(june.month));
   await step("combined", { ...june, account }, click(account));
   await step("toggle off", june, click(account));

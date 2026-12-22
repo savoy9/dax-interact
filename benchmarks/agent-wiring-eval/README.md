@@ -63,6 +63,7 @@ library usage. Review the agent's choice of APIs separately.
 For Tier 2 replay, `scorecard.json` contains `trials[].steps[]` in action order.
 Each step records `name`, `page`, the expected slicer, bar and optional `drill`
 state, `count`, and the original `queries` strings in connector call order.
+The initial step includes requests made during app module initialization before render.
 `queryTargets` at the same indices identify template filenames without `.dax`
 (`null` for an unrecognized request). Caching does not synthesize requests.
 
