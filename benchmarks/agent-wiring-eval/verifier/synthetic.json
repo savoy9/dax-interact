@@ -1,0 +1,40 @@
+{
+  "artifactId": "spaceparts-synthetic-v1",
+  "records": [
+    {
+      "id": "A/combined/trend",
+      "skipped": false,
+      "checks": { "querySucceeded": true, "complete": true },
+      "appliedStrategy": "crossFilter",
+      "requestCount": 1,
+      "clientTtqMs": 3,
+      "serverDurationMs": null,
+      "rows": [
+        { "Year Month": "2022-06", "Month Start": "2022-06-01", "Sales": 750.0001, "Budget": 800, "ReturnsPct": null, "OTD": 0.9 },
+        { "Year Month": "2022-07", "Month Start": "2022-07-01", "Sales": 900, "Budget": 850, "ReturnsPct": 0, "OTD": 0.95 }
+      ]
+    },
+    {
+      "id": "B/month/product-types",
+      "skipped": false,
+      "checks": { "querySucceeded": true, "complete": true },
+      "appliedStrategy": "singleQuery",
+      "requestCount": 1,
+      "clientTtqMs": 2,
+      "rows": [
+        { "Type": "Other", "Sales": 550, "HighlightedSales": null },
+        { "Type": "Engine", "Sales": 1100, "HighlightedSales": 950 }
+      ]
+    },
+    {
+      "id": "B/no-match/product-types/subset",
+      "skipped": false,
+      "checks": { "querySucceeded": true, "complete": true },
+      "appliedStrategy": "dualQuery",
+      "requestCount": 2,
+      "clientTtqMs": 4,
+      "serverDurationMs": null,
+      "rows": []
+    }
+  ]
+}
