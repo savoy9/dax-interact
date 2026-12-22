@@ -440,6 +440,7 @@ impl Plan {
 
 impl Plan {
     fn collect_declarations(&mut self) {
+        let mut resets = vec![];
         for n in self.ast.descendants(self.ast.root()) {
             match self.ast.kind(n) {
                 MeasureDefinition => {
@@ -496,19 +497,7 @@ impl Plan {
                     }
                 }
                 CallExpression => match self.ast.function(n) {
-                    "REMOVEFILTERS" | "ALL" => self.diagnostic(
-                        "DAXR3010_FILTER_RESET",
-                        &format!(
-                            "{} can clear interactions.",
-                            self.ast
-                                .children(n)
-                                .first()
-                                .map_or("", |&id| self.ast.text(id))
-                        ),
-                        "Check the intended filter scope.",
-                        n,
-                        "warning",
-                    ),
+                    "REMOVEFILTERS" | "ALL" => resets.push(n),
                     "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
                     | "GROUPBY" | "DATATABLE" => self
                         .locals
@@ -523,6 +512,140 @@ impl Plan {
                 },
                 _ => {}
             }
+        }
+        for reset in resets {
+            if self.scoped_reset(reset) {
+                continue;
+            }
+            let args = self.ast.args(reset);
+            let target = if args.is_empty() {
+                "all tables".to_owned()
+            } else {
+                args.iter()
+                    .map(|&a| self.ast.text(a))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            self.diagnostic(
+                "DAXR3010_FILTER_RESET",
+                &format!(
+                    "{} can clear interactions on {target}.",
+                    self.ast.function(reset)
+                ),
+                "Check the intended filter scope.",
+                reset,
+                "warning",
+            );
+        }
+    }
+
+    // Follow the reset's result, not arbitrary descendants of a filter or denominator.
+    // A shared VAR is safe only when every consumer has a recognized role.
+    fn scoped_reset(&self, reset: Id) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum Role {
+            Modifier,
+            Table,
+            Scalar,
+        }
+        use Role::*;
+
+        let ast = &self.ast;
+        let role = if ast.function(reset) == "ALL" && !ast.args(reset).is_empty() {
+            Table
+        } else {
+            Modifier
+        };
+        let mut pending = vec![(reset, role)];
+        let mut seen = HashSet::new();
+        while let Some((node, role)) = pending.pop() {
+            let expr = self.consumer_expression(node);
+            let Some(parent) = ast.parent(expr) else {
+                return false;
+            };
+            if matches!(
+                ast.kind(parent),
+                VariableDeclaration | QueryVariableDefinition
+            ) {
+                let uses = ast.var_uses(parent);
+                if uses.is_empty() {
+                    return false;
+                }
+                if seen.insert((parent, role)) {
+                    pending.extend(uses.iter().map(|&id| (id, role)));
+                }
+                continue;
+            }
+            if role == Scalar && ast.kind(parent) == BinaryExpression {
+                if self.operator(parent) == "/"
+                    && let [left, right] = ast.children(parent)[..]
+                    && right == expr
+                    && self.comparison_value(left)
+                {
+                    continue;
+                }
+                return false;
+            }
+            let Some(call) = parameters::argument_call(ast, expr) else {
+                return false;
+            };
+            let args = ast.args(call);
+            match (role, ast.function(call)) {
+                (Table, "SUMMARIZECOLUMNS" | "ADDMISSINGITEMS")
+                    if parameters::is_filter_argument(ast, expr) => {}
+                (Table, "FILTER" | "TREATAS" | "KEEPFILTERS" | "NONVISUAL")
+                    if args.first() == Some(&expr) =>
+                {
+                    pending.push((call, Table))
+                }
+                (Modifier | Table, "CALCULATE" | "CALCULATETABLE")
+                    if parameters::is_filter_argument(ast, expr) =>
+                {
+                    pending.push((
+                        call,
+                        if ast.function(call) == "CALCULATE" {
+                            Scalar
+                        } else {
+                            Table
+                        },
+                    ));
+                }
+                (Table, "COUNTROWS" | "SUMX" | "AVERAGEX" | "MINX" | "MAXX")
+                    if args.first() == Some(&expr) =>
+                {
+                    pending.push((call, Scalar))
+                }
+                (Scalar, "DIVIDE")
+                    if args.get(1) == Some(&expr)
+                        && !ast.has_omitted_argument(call)
+                        && self.comparison_value(args[0]) => {}
+                (Table, "RANKX") if args.first() == Some(&expr) => {
+                    // RANKX(table, expression, [value], ...) defaults value to expression.
+                    let mut slots = ast.tree.argument_slots(ast::node(call));
+                    let Some(Some(expression)) = slots.nth(1) else {
+                        return false;
+                    };
+                    let value = slots.next().flatten().unwrap_or(expression);
+                    if !self.comparison_value(value.index()) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn comparison_value(&self, expr: Id) -> bool {
+        let value = self.resolve_input(expr);
+        match self.ast.kind(value) {
+            BracketedName | QualifiedName => self.evaluates(value),
+            CallExpression if aggregate(self.ast.function(value)) => {
+                matches!(self.ast.args(value).as_slice(), [arg] if matches!(
+                    self.ast.kind(*arg), QualifiedName | QuotedName | IdentifierName
+                ) && self.ast.var_declaration(*arg).is_none())
+            }
+            _ => false,
         }
     }
 

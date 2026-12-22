@@ -313,12 +313,90 @@ fn add_missing_items_filters_both_stages_without_wrapping() {
         &json!({ "filters": [date_filter()] }),
         None,
     );
+    assert!(!has_diag(&direct, "DAXR3010_FILTER_RESET"));
     assert!(
         direct["dax"]
             .as_str()
             .unwrap()
             .contains("KEEPFILTERS(ALL('Trend Date')), KEEPFILTERS(TREATAS(")
     );
+}
+
+#[test]
+fn filter_resets_follow_only_known_filter_and_comparison_uses() {
+    let schema = schema_value();
+    for query in [
+        fixture("02-pbi-style.dax"),
+        concat!(
+            "DEFINE VAR TotalSales = CALCULATE([Net sales EUR], REMOVEFILTERS('Customers'))\n",
+            "EVALUATE ROW(\"Share\", [Net sales EUR] / (TotalSales), ",
+            "\"Other\", DIVIDE(SUM('Invoices'[Net Invoice Value]), TotalSales, 0))"
+        ).into(),
+        r#"EVALUATE ROW("Share", DIVIDE(COUNTROWS('Customers'), COUNTROWS(ALL('Customers'))))"#.into(),
+        concat!(
+            "EVALUATE VAR population = FILTER(ALL('Customers'), 'Customers'[Key] > 0)\n",
+            "RETURN ROW(\"Rank\", RANKX(population, [Net sales EUR], , DESC, DENSE))"
+        ).into(),
+        concat!(
+            "EVALUATE VAR dates = ALL('Trend Date') VAR windowDates = FILTER((dates), 'Trend Date'[Month Start] > 0)\n",
+            "RETURN SUMMARIZECOLUMNS('Trend Date'[Year Month], NONVISUAL(windowDates), \"Sales\", [Net sales EUR])"
+        ).into(),
+    ] {
+        let result = run_analyze(&query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+        assert!(!has_diag(&result, "DAXR3010_FILTER_RESET"), "{query}: {result}");
+    }
+}
+
+#[test]
+fn filter_resets_warn_on_displayed_unknown_and_mixed_uses() {
+    let schema = schema_value();
+    for query in [
+        r#"EVALUATE ROW("All", CALCULATE([Net sales EUR], ALL('Customers')))"#,
+        r#"EVALUATE CALCULATETABLE(VALUES('Customers'[Key]), ALL('Customers'))"#,
+        r#"EVALUATE ROW("Count", COUNTROWS(FILTER(ALL('Customers'), 'Customers'[Key] > 0)))"#,
+        r#"EVALUATE ROW("Inverted", DIVIDE(CALCULATE([Net sales EUR], ALL('Customers')), [Net sales EUR]))"#,
+        r#"EVALUATE ROW("Constant", 1 / CALCULATE([Net sales EUR], ALL('Customers')))"#,
+        r#"EVALUATE ROW("Rank", RANKX(ALL('Customers'), [Net sales EUR], 1))"#,
+        r#"EVALUATE ROW("Unknown", CUSTOM(ALL('Customers')))"#,
+        r#"EVALUATE VAR t = ALL('Customers') RETURN SUMMARIZECOLUMNS(t, "N", COUNTROWS(t))"#,
+        r#"EVALUATE VAR t = CALCULATE([Net sales EUR], ALL('Customers')) RETURN ROW("Share", [Net sales EUR] / t, "Total", t)"#,
+        r#"EVALUATE VAR t = CALCULATE([Net sales EUR], ALL('Customers')) RETURN ROW("Same", t / t)"#,
+        r#"EVALUATE ROW("Unused", VAR t = ALL('Customers') RETURN 1)"#,
+    ] {
+        let result = run_analyze(query, None, Some(&schema));
+        let resets: Vec<_> = diagnostics(&result)
+            .iter()
+            .filter(|d| d["code"] == "DAXR3010_FILTER_RESET")
+            .collect();
+        assert_eq!(resets.len(), 1, "{query}: {result}");
+        assert_eq!(resets[0]["severity"], "warning");
+        assert!(
+            resets[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("'Customers'")
+        );
+        assert_eq!(span_slice(query, &resets[0]["span"]), "ALL('Customers')");
+    }
+}
+
+#[test]
+fn filter_reset_messages_identify_columns_and_global_scope_despite_hints() {
+    for hint in ["filter-target", "ignore-filters"] {
+        let query = format!(
+            "EVALUATE -- @dax-interact: {hint}\nVAR t = CALCULATE([Net sales EUR], REMOVEFILTERS('Customers'[Key], 'Customers'[Account Name]))\nRETURN ROW(\"Total\", t, \"Global\", CALCULATE([Net sales EUR], ALL()))"
+        );
+        let result = run_analyze(&query, None, Some(&schema_value()));
+        let messages: Vec<_> = diagnostics(&result)
+            .iter()
+            .filter(|d| d["code"] == "DAXR3010_FILTER_RESET")
+            .map(|d| d["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(messages.len(), 2, "{result}");
+        assert!(messages[0].contains("'Customers'[Key], 'Customers'[Account Name]"));
+        assert!(messages[1].contains("all tables"));
+    }
 }
 
 #[test]

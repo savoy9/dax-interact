@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DaxClient } from "dax-interact";
+import { daxPlugin } from "dax-interact/build";
 import { path, read, schema } from "./fixtures.mjs";
 
 function cli(status, ...args) {
@@ -110,6 +111,47 @@ test("check recurses in order, enforces strict warnings and distinguishes input 
   assert.deepEqual(diagnostic.span, { line: 1, col: 10, length: 8 });
   assert.ok(diagnostic.fixHint.length);
   assert.match(cli(1, "bench", file, "--request", path("request.json")).stderr, /DAXR/);
+});
+
+test("strict Node, native and Vite checks agree on filter resets", async t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-resets-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "query.dax");
+  const options = { schema: path("schema.json"), strict: true };
+  const readme = readFileSync(new URL("../../../README.md", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const trend = readme.split("```dax\n")[1].split("```")[0];
+  for (const [query, status] of [
+    [trend, 0],
+    [`EVALUATE ROW("Share", DIVIDE([Net sales EUR], CALCULATE([Net sales EUR], REMOVEFILTERS('Customers'))))`, 0],
+    [`EVALUATE ROW("Rank", RANKX(ALL('Customers'[Key]), [Net sales EUR]))`, 0],
+    [`EVALUATE ROW("Total", CALCULATE([Net sales EUR], ALL('Customers')))`, 1],
+    [`EVALUATE ROW("Count", COUNTROWS(ALL('Customers')))`, 1],
+  ]) {
+    writeFileSync(file, query);
+    const args = ["check", file, "--schema", options.schema, "--strict", "--json"];
+    const results = JSON.parse(cli(status, ...args).stdout);
+    const resets = results[0].analysis.diagnostics.filter(d => d.code === "DAXR3010_FILTER_RESET");
+    assert.equal(resets.length, status, query);
+    if (process.env.DAX_INTERACT_CLI) {
+      const native = spawnSync(process.env.DAX_INTERACT_CLI, args, { encoding: "utf8" });
+      assert.equal(native.status, status, native.stderr || native.stdout);
+      assert.deepEqual(JSON.parse(native.stdout), results);
+    }
+    const check = daxPlugin([file], options).buildStart();
+    if (status) await assert.rejects(check, /DAXR3010_FILTER_RESET/);
+    else await check;
+  }
+
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const result = await client.rewrite(trend, {
+    filters: [{ kind: "set", column: { table: "Trend Date", column: "Year Month" }, values: ["2026-01"] }],
+  });
+  assert.match(result.dax, /VAR __ix_f1 = TREATAS\(\{ "2026-01" \}, 'Trend Date'\[Year Month\]\)/);
+  assert.match(result.dax, /KEEPFILTERS\(FILTER\(\s+ALL\('Trend Date'\),.*?\)\),\s+KEEPFILTERS\(__ix_f1\), "Sales"/s);
+  assert.equal(result.dax.match(/KEEPFILTERS\(__ix_f1\)/g).length, 3);
+  // Pre-classification rewrite of the README example, including its final newline.
+  assert.equal(result.stateHash, "3CEEF7BC13979D6BCECCCA8619B5EF2FE103D9D6A8A5E18416D8A2EB46C7F6B9");
 });
 
 test("separate and inline bindings preserve numeric tokens across the CLI boundary", t => {
