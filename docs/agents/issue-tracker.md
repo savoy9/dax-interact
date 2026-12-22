@@ -20,6 +20,16 @@ Issues in this repository enter the tracker from two paths:
 
 Infer the repo from `git remote -v` (`savoy9/dax-interact`); `gh` does this automatically when run inside a clone, or pass `--repo savoy9/dax-interact`.
 
+## Claiming work
+
+These rules apply to every session, including ones the user starts by hand.
+
+- **An assignee means claimed.** Claim before any work on an issue, including implementing, design or grilling discussion, or queuing it behind other work: `gh issue edit <n> --add-assignee @me`. All sessions run as `@savoy9`, so also comment with the session name (and branch, if any); the comment says who holds the claim.
+- **Another session's claim**: don't start work on the issue; ask the user.
+- **Release** when you stop without finishing or want to hand the issue to the software factory: `gh issue edit <n> --remove-assignee @me`, with a short comment. The factory skips assigned issues for both triage and building.
+- **PRs**: the software factory finishes, reviews and auto-merges only PRs labelled `factory`, and leaves other PRs alone. Its own PRs get the label; add it to another PR only to hand that PR to the factory.
+- **Stale claims** (no activity for 3 days) are reported by the factory's weekly retro and never released automatically.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_
@@ -48,5 +58,5 @@ Used by `/wayfinder`. The **map** is a single issue with **child** issues as tic
 - **Child ticket**: an issue linked to the map as a GitHub sub-issue (`gh api` on the sub-issues endpoint). Where sub-issues aren't enabled, add the child to a task list in the map body and put `Part of #<map>` at the top of the child body. Labels: `wayfinder:<type>` (`research`/`prototype`/`grilling`/`task`). Once claimed, the ticket is assigned to the driving dev.
 - **Blocking**: GitHub's **native issue dependencies**, the canonical, UI-visible representation. Add an edge with `gh api --method POST repos/savoy9/dax-interact/issues/<child>/dependencies/blocked_by -F issue_id=<blocker-db-id>`, where `<blocker-db-id>` is the blocker's numeric **database id** (`gh api repos/savoy9/dax-interact/issues/<n> --jq .id`, _not_ the `#number` or `node_id`). GitHub reports `issue_dependencies_summary.blocked_by` (open blockers only, the live gate). Where dependencies aren't available, fall back to a `Blocked by #N` line at the top of the child body. A ticket is unblocked when every blocker is closed.
 - **Frontier query**: list the map's open children (`gh issue list --state open`, scoped to the map's sub-issues / task list), drop any with an open blocker (`issue_dependencies_summary.blocked_by > 0`, or an open issue in the `Blocked by` line) or an assignee; first in map order wins.
-- **Claim**: `gh issue edit <n> --add-assignee @me`, the session's first write.
+- **Claim**: `gh issue edit <n> --add-assignee @me`, the session's first write, followed by the claim comment (see [Claiming work](#claiming-work)).
 - **Resolve**: `gh issue comment <n> --body "<answer>"`, then `gh issue close <n>`, then append a context pointer (gist + link) to the map's Decisions-so-far.

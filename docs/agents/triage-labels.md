@@ -14,13 +14,16 @@ The engineering skills speak in terms of five canonical triage roles. This file 
 
 When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the corresponding label string from this table.
 
-## Automated PR merge label
+## Automated PR labels
 
 | Label                | Color     | Meaning                                                           |
 | -------------------- | --------- | ----------------------------------------------------------------- |
 | `automerge:approved` | `#5319e7` | Approved by automated review for auto-merge (non-holdout PRs)     |
+| `factory`            | `#0b7285` | PR is owned by the software factory: it may finish, review and merge it |
 
 ## Triage decision flow (`needs-triage` fork)
+
+Triage leaves claimed (assigned) issues alone; see [Claiming work](issue-tracker.md#claiming-work).
 
 Every newly filed or unlabelled issue starts in `needs-triage` and is routed to one mutually exclusive outcome:
 
