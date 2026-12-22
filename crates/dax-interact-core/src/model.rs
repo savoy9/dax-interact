@@ -180,6 +180,14 @@ impl Row {
     }
 }
 
+pub(crate) fn info_field(key: &str) -> String {
+    key.rsplit('[')
+        .next()
+        .unwrap()
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
 fn rows(
     payload: &Value,
     convert: impl Fn(Row) -> Result<Value, String>,
@@ -197,12 +205,7 @@ fn rows(
                 if value.is_null() {
                     continue;
                 }
-                let name = key
-                    .rsplit('[')
-                    .next()
-                    .unwrap()
-                    .trim_end_matches(']')
-                    .to_ascii_lowercase();
+                let name = info_field(key);
                 let text = match value {
                     Value::String(s) => s.clone(),
                     Value::Bool(true) => "True".into(),
