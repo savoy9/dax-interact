@@ -60,6 +60,30 @@ for (const [reason, change, message] of [
   });
 }
 
+for (const ordered of [true, false]) {
+  test(`decimal tolerance includes only the closed interval (ordered=${ordered})`, () => {
+    const { cases, records, run } = sample();
+    cases[0].ordered = ordered;
+    for (const [expected, tolerance, low, high, below, above] of [
+      [0.9, 0.000001, 0.899999, 0.900001, 0.8999989999999999, 0.9000010000000002],
+      [0.3, 0.1, 0.2, 0.4, 0.19999999999999998, 0.4000000000000001],
+      [-3e-7, 1e-7, -4e-7, -2e-7, -4.0000001e-7, -1.9999999e-7],
+      [0.3, 0, 0.3, 0.3, 0.29999999999999993, 0.30000000000000004],
+    ]) {
+      cases[0].rows[0].OTD = expected;
+      cases[0].measures.OTD = tolerance;
+      for (const value of [low, high]) {
+        records[0].rows[0].OTD = value;
+        assert.equal(run().pass, true);
+      }
+      for (const value of [below, above]) {
+        records[0].rows[0].OTD = value;
+        assert.throws(run, /mismatch/);
+      }
+    }
+  });
+}
+
 test("swapping sales across groups fails despite equal counts, totals and keys", () => {
   const { records, run } = sample();
   const [a, b] = records[1].rows;

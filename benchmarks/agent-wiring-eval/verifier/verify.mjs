@@ -36,6 +36,21 @@ function matchesUnordered(expected, actual, equal) {
   return expected.every(row => assign(row, new Set()));
 }
 
+function withinTolerance(expected, actual, tolerance) {
+  if (expected === actual) return true;
+  if (expected === null || actual === null || tolerance === 0) return false;
+
+  // Subtract the round-trip decimals at a common scale, not their binary approximations.
+  const decimals = [expected, actual, tolerance].map(value => {
+    const [mantissa, exponent = "0"] = String(value).split("e");
+    const [whole, fraction = ""] = mantissa.split(".");
+    return { digits: BigInt(whole + fraction), power: Number(exponent) - fraction.length };
+  });
+  const scale = Math.min(...decimals.map(value => value.power));
+  const [a, b, limit] = decimals.map(({ digits, power }) => digits * 10n ** BigInt(power - scale));
+  return a - b <= limit && b - a <= limit;
+}
+
 function compare({ keys, measures, ordered, control, rows }, actual) {
   requireThat(Array.isArray(keys) && object(measures) && Object.keys(measures).length &&
     Object.values(measures).every(nonnegative) && typeof ordered === "boolean", "invalid comparison policy");
@@ -55,8 +70,7 @@ function compare({ keys, measures, ordered, control, rows }, actual) {
   requireThat(rows.every(valid) && actual.every(valid), "invalid row columns or types");
   const equal = (a, b) => keys.every(key => a[key] === b[key]) &&
     Object.entries(measures).every(([name, tolerance]) =>
-      a[name] === b[name] || (a[name] !== null && b[name] !== null &&
-        Math.abs(a[name] - b[name]) <= tolerance));
+      withinTolerance(a[name], b[name], tolerance));
   if (ordered) {
     rows.forEach((row, i) => requireThat(equal(row, actual[i]), `ordered row ${i + 1} mismatch`));
   } else {
