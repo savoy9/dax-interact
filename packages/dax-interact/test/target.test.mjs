@@ -24,7 +24,7 @@ function setup(t, highlight = false, options = { schema }) {
     return stop;
   };
   const select = value => manager.replaceSourceSelection("source", [{ predicates: [set("type", value)] }]);
-  return { client, register, states, calls, select, clear: () => manager.clearSource("source") };
+  return { manager, client, register, states, calls, select, clear: () => manager.clearSource("source") };
 }
 
 test("initial and clear bypass; each target releases only its own prepared query", async t => {
@@ -267,7 +267,12 @@ test("wrong binding default shapes cannot bypass through the client or host", as
 test("filterValues needs bound fields even with empty or omitted defaults", async t => {
   const { client, register, calls, states } = setup(t);
   await client.preload();
-  for (const binding of [{ kind: "filterValues", columns: [], default: [] }, { kind: "filterValues" }]) {
+  for (const binding of [
+    { kind: "filterValues", columns: [], default: [] }, { kind: "filterValues" },
+    { kind: "filterValues", column: {} }, { kind: "filterValues", column: { table: "Account" } },
+    { kind: "filterValues", columns: [{}] }, { kind: "filterValues", columns: [fields.type, { table: " ", column: "Key" }] },
+    { kind: "filterValues", column: { table: "Account", column: 1 } },
+  ]) {
     const stop = register({ query: { dax: "EVALUATE TREATAS(@Types, 'Account'[Account Type])",
       defaultDax: query, parameters: { Types: binding } } });
     await tick();
@@ -302,6 +307,46 @@ test("list and set defaults use the effective tuple width before host dispatch",
     assert.equal((await client.rewrite(invalid)).status, "refused");
     stop();
   }
+});
+
+test("nested default sets use their own widths and empty sets are absent", async t => {
+  const { manager, client, register, calls, states, clear } = setup(t);
+  const columns = [fields.type, fields.key];
+  const template = (value, bound = columns, onEmpty = "elide") => ({
+    dax: 'EVALUATE CALCULATETABLE(ROW("N",1), @Slot)', defaultDax: 'EVALUATE ROW("N",1)',
+    parameters: { Slot: { kind: "filterSlot", columns: bound, onEmpty, default: value } },
+  });
+  const empty = { kind: "set", column: fields.type, values: [] };
+  const prepare = t.mock.method(client, "prepare");
+  const stop = register({ query: template(empty) });
+  await tick();
+  assert.deepEqual(calls, ['EVALUATE ROW("N",1)']);
+  assert.equal(prepare.mock.callCount(), 0);
+  manager.replaceSourceSelection("source", [{ predicates: [set("type", "Retail"), set("key", 7)] }]);
+  await prepare.mock.calls[0].result;
+  await tick();
+  assert.match(calls[1], /"Retail"/);
+  clear();
+  await tick();
+  assert.equal(calls[2], calls[0]);
+  stop();
+  const short = { kind: "set", columns, values: [["Bike"]] };
+  const top = { kind: "topN", rankingFields: [fields.key], count: 2, orderBy: "[Net sales EUR]", incomingFilters: [short] };
+  for (const invalid of [
+    template(empty, columns, "useDefault"),
+    template(top, [fields.key], "useDefault"),
+    template({ kind: "anyOf", columns, alternatives: [[short]] }, columns, "useDefault"),
+    template({ kind: "text", column: fields.type, operator: "equals", value: "Bike" }, columns, "useDefault"),
+    template({ ...top, incomingFilters: [{ kind: "set", column: {}, values: ["Bike"] }] }, [fields.key], "useDefault"),
+  ]) {
+    const unregister = register({ query: invalid });
+    await tick();
+    assert.equal(calls.length, 3);
+    assert.equal(states.at(-1).status, "refused");
+    unregister();
+  }
+  const valid = template({ ...top, incomingFilters: [{ ...short, values: [["Bike", 7]] }] }, [fields.key], "useDefault");
+  assert.equal((await client.rewrite(valid)).dax, valid.defaultDax);
 });
 
 test("invalid nested defaults cannot execute defaultDax", async t => {

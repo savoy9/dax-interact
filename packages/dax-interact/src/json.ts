@@ -73,9 +73,28 @@ function checkWidth(rows: Values, width: number) {
     throw new TypeError("Default tuple width must match the number of columns.");
 }
 
-function bindingDefault(b: Binding) {
+function checkField(f: Field) {
+  if (typeof f.table !== "string" || !f.table.trim() || typeof f.column !== "string" || !f.column.trim())
+    throw new TypeError("Binding fields require non-empty table and column names.");
+}
+
+function checkDefaultPredicate(p: Predicate, boundWidth = 0) {
+  p.groupOnKeys?.forEach(checkField);
+  const columns = p.kind === "topN" ? p.rankingFields : "columns" in p ? p.columns : undefined;
+  columns?.forEach(checkField);
+  if ("column" in p && p.column) checkField(p.column);
+  const width = p.groupOnKeys?.length || columns?.length || ("column" in p && p.column ? 1 : 0);
+  if (!width) throw new TypeError("A predicate default requires fields.");
+  // Empty sets are absent for binding purposes, even when the slot has a different width.
+  if (p.kind === "set" && !p.values.length) return;
+  if (boundWidth && width !== boundWidth) throw new TypeError("Default predicate width must match the binding.");
+  if (p.kind === "set") checkWidth(p.values, width);
+  if (p.kind === "topN") p.incomingFilters?.forEach(child => checkDefaultPredicate(child));
+  if (p.kind === "anyOf") p.alternatives.forEach(row => row.forEach(child => checkDefaultPredicate(child)));
+}
+
+function bindingDefault(b: Binding, width: number) {
   const input = b.default;
-  const width = ("columns" in b && b.columns?.length) || (b.column ? 1 : 0);
   if (b.kind === "filterValues" && !width) throw new TypeError("filterValues requires bound columns.");
   if (input === undefined) return undefined;
   if (b.kind === "scalar") {
@@ -91,20 +110,19 @@ function bindingDefault(b: Binding) {
   }
   if ((b.kind === "filterSlot" || b.kind === "filterTable") && input && typeof input === "object" && "kind" in input) {
     const projected = predicate(input);
-    if (projected.kind === "set") {
-      const fields = projected.groupOnKeys?.length || projected.columns?.length || (projected.column ? 1 : 0);
-      if (!fields || (width && fields !== width)) throw new TypeError("Default set columns must match the binding width.");
-      checkWidth(projected.values, fields);
-    }
+    checkDefaultPredicate(projected, width);
     return projected;
   }
   throw new TypeError("Expected a filter default compatible with the binding.");
 }
 
 function binding(b: Binding) {
-  return { kind: b.kind, onEmpty: b.onEmpty, default: bindingDefault(b),
-    column: "column" in b && b.column ? field(b.column) : undefined,
-    columns: "columns" in b ? optional(b.columns, field) : undefined };
+  const column = b.column === undefined ? undefined : field(b.column);
+  const columns = "columns" in b ? optional(b.columns, field) : undefined;
+  if (column) checkField(column);
+  columns?.forEach(checkField);
+  const width = columns?.length || (column ? 1 : 0);
+  return { kind: b.kind, onEmpty: b.onEmpty, default: bindingDefault(b, width), column, columns };
 }
 
 export function configJson({ parameters }: QueryConfig) {
