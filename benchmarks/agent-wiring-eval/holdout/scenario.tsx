@@ -151,4 +151,12 @@ test("SpaceParts Overview and Detail interactions", async () => {
   await step("reset detail", {}, click("Reset"));
   await step("drill after reset", { drill: { field: "Type", value: "Other" } }, click("Detail: Other"));
   await step("back after reset", {}, click("Back to Overview"));
+
+  const resetContext = { ...june, systems, productTypes: ["Other"] };
+  await step("month before overview reset", june, changeMonth(june.month));
+  await step("systems before overview reset", { ...june, systems }, choose("System", ...systems));
+  await step("restrict to Other", resetContext, choose("Product Type", "Other"));
+  await step("disjoint product bar", { ...resetContext, type: "Engine" }, click("Engine"));
+  await step("switch to account bar", { ...resetContext, account }, click(account));
+  await step("reset populated overview", {}, click("Reset"));
 }, 60000);

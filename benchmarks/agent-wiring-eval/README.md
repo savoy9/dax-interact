@@ -17,7 +17,7 @@ The runner writes `scorecard.json` (including each emitted DAX string) and
 `scorecard.md` under `benchmarks/agent-wiring-eval/scorecard` or `--out DIR`.
 It exits nonzero if either arm fails. Dry-run substitutes deterministic edits
 for the coding agent, **not** for the interaction manager, CLI, WASM, app or
-grader. Expect each arm to pass 35 steps with 225 requests (31 Overview steps
+grader. Expect each arm to pass 41 steps with 267 requests (37 Overview steps
 at seven requests each and four Detail steps at two each), with six `.dax`
 files changed in A and zero in B. These are smoke results, not agent pass rates.
 Dry-run also checks the reference manager's handling of overlapping batches;
@@ -41,7 +41,9 @@ check src/queries` in B. Schema-unavailable warnings are expected offline.
 
 The jsdom grader drives the [shared task](task.md) through single and combined
 slicers, independent clears, switches within and between charts, drill-through,
-Back and Reset. It spies on the Rayfin `executeQuery` boundary and varies the
+Back and Reset. The final sequence selects Other in the slicer and Engine
+in the chart, switches directly to a Key Account, then resets Overview with
+all three slicers and a bar selected. It spies on the Rayfin `executeQuery` boundary and varies the
 returned display values to catch stale renders in every row of both charts
 and Trend, the KPIs, invoice rows and totals. It checks each chart's complete
 bar and drill-button order and rejects leftover Overview controls, charts or
@@ -50,7 +52,10 @@ once on page entry and once when its filter context changes. Unchanged
 targets may skip a request. Duplicates,
 inactive-page requests and unexpected queries fail. The grader compares the
 nine templates with target-specific predicates, allowing different filter and
-set orders, plain or `KEEPFILTERS` arguments and shared SDK variables. This is
+set orders, plain or `KEEPFILTERS` arguments and shared SDK variables.
+Product Type predicates may be separate or pre-intersected; disjoint sets
+must not clear the filter. Invoice filters may wrap the input, the entire
+`SELECTCOLUMNS` expression or both, but cannot filter materialized rows after `TOPN`. This is
 not a general DAX equivalence proof, live numerical parity or verification of
 library usage. Review the agent's choice of APIs separately.
 

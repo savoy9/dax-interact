@@ -13,7 +13,7 @@ const templates = Object.fromEntries([...overview, ...detail]
 
 // Inline the SDK's shared set variables, then compare whole argument lists independent
 // of source order. Keep the surrounding DAX intact so misplaced predicates still fail.
-const set = /TREATAS \( \{ ("[^"]*"(?: , "[^"]*")*) \} , '[^']+' \[[^\]]+\] \)/;
+const set = /TREATAS \( \{ (?:("[^"]*"(?: , "[^"]*")*) )?\} , '[^']+' \[[^\]]+\] \)/;
 const definition = new RegExp(`^VAR (__ix_f\\d+) = (${set.source}) `);
 const argumentsList = new RegExp(`${set.source}(?: , ${set.source})*`, "g");
 
@@ -37,7 +37,7 @@ function normalize(query) {
   }
   return dax.replace(new RegExp(`KEEPFILTERS \\( (${set.source}) \\)`, "g"), "$1")
     .replace(new RegExp(set.source, "g"), (term, values) =>
-      term.replace(values, values.split(" , ").sort().join(" , ")))
+      values ? term.replace(values, values.split(" , ").sort().join(" , ")) : term)
     .replace(argumentsList, args => args.split(/ , (?=TREATAS )/).sort().join(" , "));
 }
 
@@ -50,19 +50,32 @@ function expected(id, { month, systems, productTypes, account, type, drill }) {
   }
   if (month && id !== "trend") add("'Date'[Year Month]", [month]);
   add("'Regions'[System]", systems);
-  add("'Product Type'[Type]", productTypes);
   const key = drill?.field === "KeyAccount" ? drill.value : account;
   const product = drill?.field === "Type" ? drill.value : type;
   if (key && id !== "accounts") add("'Customers'[Key Account Name]", [key]);
-  if (product && id !== "product-types") add("'Product Type'[Type]", [product]);
+  const field = "'Product Type'[Type]";
+  const peer = product && id !== "product-types";
+  const alternatives = [];
+  if (peer && productTypes?.length) {
+    // Only these two sources share a field. A disjoint intersection is still active.
+    const value = productTypes.includes(product) ? `"${product}"` : "";
+    alternatives.push(...render(id, raw, [...filters, compact(`TREATAS({${value}},${field})`)]));
+  }
+  if (peer) add(field, [product]);
+  add(field, productTypes);
   if (!filters.length) return [raw];
-  const args = filters.sort().join(" , ");
+  return [...render(id, raw, filters), ...alternatives];
+}
+
+function render(id, raw, filters) {
+  const args = [...filters].sort().join(" , ");
   if (id === "kpis-budget" || id === "invoice-kpis")
     return [`${raw.slice(0, -1)}, ${args} )`];
   if (id === "invoice-lines") {
     const rows = raw.replace("CALCULATETABLE ( 'Invoices' )", `CALCULATETABLE ( 'Invoices' , ${args} )`);
-    return [rows, rows.replace("SELECTCOLUMNS", "CALCULATETABLE ( SELECTCOLUMNS")
-      .replace(" ORDER BY", ` , ${args} ) ORDER BY`)];
+    const outer = query => query.replace("SELECTCOLUMNS", "CALCULATETABLE ( SELECTCOLUMNS")
+      .replace(" ORDER BY", ` , ${args} ) ORDER BY`);
+    return [rows, outer(rows), outer(raw)];
   }
   const chart = raw.replace('"Sales"', `${args} , "Sales"`);
   return id === "trend" ? [chart, chart.replace(/\[Trend (?:start|end) month\]/g,

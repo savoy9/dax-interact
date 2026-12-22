@@ -108,6 +108,60 @@ test("slicers reach both charts; a Product Type bar additionally filters only pe
   }
 });
 
+test("a pre-intersected Product Type bar applies only to peers and keeps other fields", () => {
+  const args = `${systemSet}, ${engine}`;
+  const step = {
+    name: "intersect", systems: ["East", "West"], productTypes: ["Engine", "Other"], type: "Engine",
+    queries: [chart("accounts", args), chart("product-types", `${systemSet}, ${typesSet}`),
+      kpi("kpis-budget", args), chart("trend", args)],
+  };
+  assert.deepEqual(grade([initial, step]), []);
+  for (const wrong of [chart("accounts", engine), chart("product-types", args), chart("trend", `${args}, ${engine}`)]) {
+    assert.match(grade([initial, { ...step, queries: [...step.queries, wrong] }]).join("\n"), /unexpected/);
+  }
+});
+
+test("disjoint bar and slicer stay active until switching to Account, then Overview Reset clears all", () => {
+  const other = `TREATAS({"Other"},'Product Type'[Type])`;
+  const empty = `TREATAS({},'Product Type'[Type])`;
+  const slicers = `${filter}, ${systemSet}, ${other}`;
+  const conflict = {
+    name: "conflict", month: "2022-06", systems: ["East", "West"], productTypes: ["Other"], type: "Engine",
+    queries: [chart("accounts", `${slicers}, ${engine}`), chart("product-types", slicers),
+      kpi("kpis-budget", `${filter}, ${systemSet}, ${empty}`), chart("trend", `${systemSet}, ${empty}`)],
+  };
+  const switched = {
+    ...conflict, name: "switch", type: "", account: "Orbit",
+    queries: [chart("accounts", slicers), chart("product-types", `${slicers}, ${accountSet}`),
+      kpi("kpis-budget", `${slicers}, ${accountSet}`), chart("trend", `${systemSet}, ${other}, ${accountSet}`)],
+  };
+  assert.deepEqual(grade([initial, conflict, switched, initial]), []);
+  for (const args of [systemSet, `${systemSet}, ${other}`, `${systemSet}, ${engine}`]) {
+    const queries = [...conflict.queries.slice(0, -1), chart("trend", args)];
+    assert.match(grade([initial, { ...conflict, queries }]).join("\n"), /missing trend/);
+  }
+  const retained = { ...switched, queries: [conflict.queries[0], ...switched.queries.slice(1)] };
+  assert.match(grade([initial, conflict, retained]).join("\n"), /switch: missing accounts/);
+  assert.match(grade([initial, conflict, switched, { ...initial, queries: switched.queries }]).join("\n"),
+    /initial: missing accounts/);
+});
+
+test("outer CALCULATETABLE reaches the invoice input; a post-cap FILTER does not", () => {
+  const args = `${accountSet}, ${engine}`;
+  const outer = query("invoice-lines").replace("SELECTCOLUMNS", "CALCULATETABLE(SELECTCOLUMNS")
+    .replace("ORDER BY", `, ${args}) ORDER BY`);
+  const step = {
+    name: "outer", account: "Orbit", productTypes: ["Engine", "Other"], drill: { field: "Type", value: "Engine" },
+    queries: [outer, kpi("invoice-kpis", args)],
+  };
+  assert.deepEqual(grade([step]), []);
+  const postCap = query("invoice-lines").replace("TOPN(", "FILTER(TOPN(")
+    .replace('"BillingDocument"', `RELATED('Product Type'[Type]) = "Engine"), "BillingDocument"`);
+  for (const rows of [postCap, outer.replace(args, engine), outer.replace("500", "501")]) {
+    assert.match(grade([{ ...step, queries: [rows, step.queries[1]] }]).join("\n"), /missing invoice-lines/);
+  }
+});
+
 test("Detail requires both queries with drill, slicers and opposite bar before the row cap", () => {
   const args = `${filter}, ${systemSet}, ${typesSet}, ${engine}, ${accountSet}`;
   const rows = query("invoice-lines").replace("'Invoices')", `'Invoices', ${args})`);
@@ -136,7 +190,10 @@ test("SDK shared variables apply to both invoice scopes and cannot conceal a sta
     queries: [rows, kpi("invoice-kpis", accountSet)],
   };
   assert.deepEqual(grade([drill]), []);
-  for (const broken of [rows.replace("Orbit", "Macrohard Systems"), rows.replace(`, ${ref}`, ""),
+  const outerOnly = rows.replace(`, ${ref}`, "");
+  assert.deepEqual(grade([{ ...drill, queries: [outerOnly, drill.queries[1]] }]), []);
+  for (const broken of [rows.replace("Orbit", "Macrohard Systems"), rows.replaceAll(`, ${ref}`, ""),
+    rows.replace(ref, engine),
     rows.replace("__ix_f1", "__ix_f2")]) {
     assert.match(grade([{ ...drill, queries: [broken, drill.queries[1]] }]).join("\n"), /missing invoice-lines/);
   }
