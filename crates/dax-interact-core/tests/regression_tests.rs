@@ -334,6 +334,7 @@ fn filter_resets_follow_only_known_filter_and_comparison_uses() {
             "\"Other\", DIVIDE(SUM('Invoices'[Net Invoice Value]), TotalSales, 0))"
         ).into(),
         r#"EVALUATE ROW("Share", DIVIDE(COUNTROWS('Customers'), COUNTROWS(ALL('Customers'))))"#.into(),
+        r#"EVALUATE ROW("Share", [Net sales EUR] / CALCULATE([Net sales EUR], REMOVEFILTERS()))"#.into(),
         concat!(
             "EVALUATE VAR population = FILTER(ALL('Customers'), 'Customers'[Key] > 0)\n",
             "RETURN ROW(\"Rank\", RANKX(population, [Net sales EUR], , DESC, DENSE))"
@@ -346,6 +347,38 @@ fn filter_resets_follow_only_known_filter_and_comparison_uses() {
         let result = run_analyze(&query, None, Some(&schema));
         assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
         assert!(!has_diag(&result, "DAXR3010_FILTER_RESET"), "{query}: {result}");
+    }
+}
+
+#[test]
+fn filter_reset_comparison_requires_a_filtered_numerator_through_aliases() {
+    for (declaration, alias) in [("", "n"), ("VAR aliasN = (n)\n", "aliasN")] {
+        for (hint, warn) in [("-- @dax-interact: ignore-filters", true), ("", false)] {
+            let query = format!(
+                "DEFINE\n{hint}\nVAR n = [Net sales EUR]\n{declaration}EVALUATE ROW(\"Share\", DIVIDE({alias}, CALCULATE([Net sales EUR], ALL('Customers'))))"
+            );
+            let result = run_analyze(&query, None, Some(&schema_value()));
+            assert_eq!(
+                has_diag(&result, "DAXR3010_FILTER_RESET"),
+                warn,
+                "{query}: {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn filter_reset_comparison_requires_the_reset_table_to_reach_the_aggregate() {
+    for (table, warn) in [("Regions", true), ("Invoices", false), ("Customers", false)] {
+        let query = format!(
+            r#"EVALUATE ROW("Share", DIVIDE(COUNTROWS('{table}'), COUNTROWS(ALL('Customers'))))"#
+        );
+        let result = run_analyze(&query, None, Some(&schema_value()));
+        assert_eq!(
+            has_diag(&result, "DAXR3010_FILTER_RESET"),
+            warn,
+            "{query}: {result}"
+        );
     }
 }
 
@@ -379,6 +412,9 @@ fn filter_resets_warn_on_displayed_unknown_and_mixed_uses() {
         r#"EVALUATE ROW("Inverted", DIVIDE(CALCULATE([Net sales EUR], ALL('Customers')), [Net sales EUR]))"#,
         r#"EVALUATE ROW("Constant", 1 / CALCULATE([Net sales EUR], ALL('Customers')))"#,
         r#"EVALUATE ROW("Rank", RANKX(ALL('Customers'), [Net sales EUR], 1))"#,
+        r#"EVALUATE ROW("Rank", RANKX(ALL('Customers'), [Net sales EUR], COUNTROWS('Regions')))"#,
+        r#"EVALUATE ROW("Share", SUM('Regions'[Key]) / CALCULATE([Net sales EUR], ALL('Customers')))"#,
+        "DEFINE VAR n = [Net sales EUR]\nVAR aliasN = n\nEVALUATE -- @dax-interact: filter-target\nROW(\"Rank\", RANKX(ALL('Customers'), [Net sales EUR], aliasN))",
         r#"EVALUATE ROW("Unknown", CUSTOM(ALL('Customers')))"#,
         r#"EVALUATE VAR t = ALL('Customers') RETURN ROW("N", COUNTROWS(SUMMARIZECOLUMNS('Customers'[Key], t)))"#,
         r#"EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS('Customers'[Key], ALL('Customers')))"#,

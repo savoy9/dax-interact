@@ -104,7 +104,7 @@ Reuse the prepared query across interactions and dispose the client only on tear
 npx dax-interact check queries --schema schema.json --strict
 ```
 
-`--strict` fails on warnings. In the trend example, `ALL('Trend Date')` supplies rows for the date window. A selection on that same table still intersects the window, so the query passes with a schema. A percent-of-total denominator or `RANKX` population also passes when the numerator or current value still responds to interactions.
+`--strict` fails on warnings. In the trend example, `ALL('Trend Date')` supplies rows for the date window. A selection on that same table still intersects the window, so the query passes with a schema. A percent-of-total denominator or `RANKX` population also passes when the numerator or current value still responds to interactions. For a `VAR`, placement must reach its initializer, not just the expression that reads it. For an explicit aggregate like `COUNTROWS('Regions')`, customer selections must be able to reach `Regions` in the model for a customer reset to be exempt.
 
 By contrast, `CALCULATE([Sales], ALL('Customers'))` as a displayed value warns even for a deliberate total. A nested `SUMMARIZECOLUMNS` also warns if the interaction reaches only an outer `ROW` and cannot intersect the inner reset. `DAXR3010_FILTER_RESET` names the affected table or columns (or all tables for a global reset). Unrecognized uses and variables shared with a displayed total still warn. `filter-target` and `ignore-filters` control placement, not warning suppression.
 

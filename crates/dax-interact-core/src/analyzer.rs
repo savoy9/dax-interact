@@ -597,7 +597,7 @@ impl Plan {
                 if self.operator(parent) == "/"
                     && let [left, right] = ast.children(parent)[..]
                     && right == expr
-                    && self.comparison_value(left)
+                    && self.comparison_value(left, reset)
                 {
                     continue;
                 }
@@ -636,7 +636,7 @@ impl Plan {
                 (Scalar, "DIVIDE")
                     if args.get(1) == Some(&expr)
                         && !ast.has_omitted_argument(call)
-                        && self.comparison_value(args[0]) => {}
+                        && self.comparison_value(args[0], reset) => {}
                 (Table, "RANKX") if args.first() == Some(&expr) => {
                     // RANKX(table, expression, [value], ...) defaults value to expression.
                     let mut slots = ast.tree.argument_slots(ast::node(call));
@@ -644,7 +644,7 @@ impl Plan {
                         return false;
                     };
                     let value = slots.next().flatten().unwrap_or(expression);
-                    if !self.comparison_value(value.index()) {
+                    if !self.comparison_value(value.index(), reset) {
                         return false;
                     }
                 }
@@ -664,7 +664,6 @@ impl Plan {
         else {
             return false;
         };
-        let forced = self.sites.iter().any(|s| s.forced);
         let tables = self.tables(reset);
         let target = self.cluster_target(arg);
         let kept = self.ast.function(self.ast.unwrap(target)) == "KEEPFILTERS";
@@ -673,12 +672,20 @@ impl Plan {
         }
         let cluster = self.cluster_tables(target);
         !tables.is_empty()
-            && tables.iter().all(|table| {
-                (kept || cluster.iter().any(|t| eq(t, table)))
-                    && self.filter_target(site, forced, |targets| {
-                        targets.iter().any(|t| self.model.reaches(table, t))
-                    })
-            })
+            && tables
+                .iter()
+                .all(|table| kept || cluster.iter().any(|t| eq(t, table)))
+            && self.receives_filters_from(site, &tables)
+    }
+
+    fn receives_filters_from(&self, site: &Site, tables: &[String]) -> bool {
+        let forced = self.sites.iter().any(|s| s.forced);
+        self.filter_target(site, forced, |targets| {
+            !tables.is_empty()
+                && tables
+                    .iter()
+                    .all(|table| targets.iter().any(|t| self.model.reaches(table, t)))
+        })
     }
 
     pub(crate) fn nested_override(&self, call: Id) -> bool {
@@ -711,14 +718,30 @@ impl Plan {
         self.tables(e)
     }
 
-    fn comparison_value(&self, expr: Id) -> bool {
+    fn comparison_value(&self, expr: Id, reset: Id) -> bool {
         let value = self.resolve_input(expr);
+        let tables = self.tables(reset);
+        // A VAR is evaluated at its initializer, not where an alias is read.
+        if !self.sites.iter().any(|site| {
+            self.ast.span(site.node).contains(self.ast.span(value))
+                && self.receives_filters_from(site, &tables)
+        }) {
+            return false;
+        }
         match self.ast.kind(value) {
             BracketedName | QualifiedName => self.evaluates(value),
             CallExpression if aggregate(self.ast.function(value)) => {
-                matches!(self.ast.args(value).as_slice(), [arg] if matches!(
-                    self.ast.kind(*arg), QualifiedName | QuotedName | IdentifierName
-                ) && self.ast.var_declaration(*arg).is_none())
+                let [arg] = self.ast.args(value)[..] else {
+                    return false;
+                };
+                matches!(
+                    self.ast.kind(arg),
+                    QualifiedName | QuotedName | IdentifierName
+                ) && self.ast.var_declaration(arg).is_none()
+                    && !tables.is_empty()
+                    && tables
+                        .iter()
+                        .all(|table| self.model.reaches(table, self.ast.name(arg)))
             }
             _ => false,
         }
