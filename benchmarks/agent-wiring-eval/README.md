@@ -1,4 +1,4 @@
-# SpaceParts agent wiring: starter T1
+# SpaceParts agent wiring: T1 Overview and Detail
 
 Run from the repository root with Git, Node 22.18+, npm and the
 [Rust WASM build tools](../../packages/dax-interact/README.md#browser-worker-and-node-setup).
@@ -17,7 +17,8 @@ The runner writes `scorecard.json` (including each emitted DAX string) and
 `scorecard.md` under `benchmarks/agent-wiring-eval/scorecard` or `--out DIR`.
 It exits nonzero if either arm fails. Dry-run substitutes deterministic edits
 for the coding agent, **not** for the interaction manager, CLI, WASM, app or
-grader. Expect both arms to pass with five requests per step, four `.dax`
+grader. Expect each arm to pass 35 steps with 225 requests (31 Overview steps
+at seven requests each and four Detail steps at two each), with six `.dax`
 files changed in A and zero in B. These are smoke results, not agent pass rates.
 Dry-run also checks the reference manager's handling of overlapping batches;
 agent trials are not required to use its private modules or scheduling.
@@ -38,19 +39,32 @@ checks that Vite emitted the packaged WASM asset unchanged, runs the original ap
 (`tsc -b`, `vite build`, `vitest run`) and additionally runs `dax-interact
 check src/queries` in B. Schema-unavailable warnings are expected offline.
 
-The jsdom grader drives the controls and spies on the Rayfin `executeQuery`
-boundary. It compares every request against the original five templates with
-the expected target-specific filters, allowing both filter orders, plain
-or `KEEPFILTERS` arguments and the SDK's shared Trend variable. Unchanged
-targets may skip a request. This is a narrow behavioral check, not a general
-DAX equivalence proof, live numerical parity or verification of library usage.
-Review the agent's choice of APIs separately.
+The jsdom grader drives the [shared task](task.md) through single and combined
+slicers, independent clears, switches within and between charts, drill-through,
+Back and Reset. It spies on the Rayfin `executeQuery` boundary and varies the
+returned display values to catch stale renders in every row of both charts
+and Trend, the KPIs, invoice rows and totals. It checks each chart's complete
+bar and drill-button order and rejects leftover Overview controls, charts or
+KPIs on Detail. Each visible target must load
+once on page entry and once when its filter context changes. Unchanged
+targets may skip a request. Duplicates,
+inactive-page requests and unexpected queries fail. The grader compares the
+nine templates with target-specific predicates, allowing different filter and
+set orders, plain or `KEEPFILTERS` arguments and shared SDK variables. This is
+not a general DAX equivalence proof, live numerical parity or verification of
+library usage. Review the agent's choice of APIs separately.
+
+For Tier 2 replay, `scorecard.json` contains `trials[].steps[]` in action order.
+Each step records `name`, `page`, the expected slicer, bar and optional `drill`
+state, `count`, and the original `queries` strings in connector call order.
+`queryTargets` at the same indices identify template filenames without `.dax`
+(`null` for an unrecognized request). Caching does not synthesize requests.
 
 ## Unwired baseline
 
 The [MIT-licensed SpaceParts app](https://github.com/savoy9/AlexsPublicPowerBIStuff/tree/d1fd8f6429701818ecff305f8031a6c69427dba7/Rayfin%20Performance/SpaceParts/app)
-is the source of the Overview queries and report structure. The fixture keeps
-the Month, Key Accounts, Product Types, KPI and Trend slice, removes insertion
+is the source of the Overview and Detail queries and report structure. The fixture
+keeps the slicers, bars, KPIs, Trend, invoice rows and totals, removes insertion
 markers and manager wiring, and replaces auth, live data and chart dependencies
 with native controls and fixed Rayfin-shaped display tables. No external checkout
 is used. To run this fixture alone, use the following commands; peers are

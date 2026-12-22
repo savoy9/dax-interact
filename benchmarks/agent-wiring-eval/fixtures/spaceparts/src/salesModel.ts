@@ -10,8 +10,16 @@ export async function executeQuery({ query }: ExecuteQueryInput): Promise<Semant
   }
   if (query.includes("[Is Complete Billing Month]")) return table("Month", [["2022-06", 18], ["2022-07", 24]]);
   if (query.includes("[Trend Net sales EUR]")) return table("Trend", [["2022-06", 750], ["2022-07", 900]]);
-  if (query.includes('"SourceLastDate"')) return table("KPI", [["Sales", 1650]]);
-  if (query.includes("'Product Type'[Type]")) return table("Product Type", [["Engine", 1100], ["Other", 550]]);
-  if (query.includes("'Customers'[Key Account Name]")) return table("Key Account", [["Macrohard Systems", 950], ["Orbit", 700]]);
+  if (query.includes('"BillingDocument"')) return table("Invoice", [["INV-101", 250], ["INV-102", 700]]);
+  if (query.includes('"SourceLastDate"')) return query.includes('"Budget"')
+    ? table("KPI", [["Sales", 1650], ["Budget", 1800]])
+    : table("Total", [["Sales", 950]]);
+  // Filter arguments can name other dimensions; identify each chart by its ordering.
+  if (/\[Key Account Name\]\s+ASC/.test(query))
+    return table("Key Account", [["Macrohard Systems", 950], ["Orbit", 700]]);
+  if (/\[Type\]\s+ASC/.test(query)) return query.includes('"Sales"')
+    ? table("Product Type", [["Engine", 1100], ["Other", 550]])
+    : table("Type", [["Engine", 20], ["Other", 22]]);
+  if (/\[System\]\s+ASC/.test(query)) return table("System", [["East", 18], ["West", 24]]);
   throw new Error(`Unknown SpaceParts query: ${query}`);
 }

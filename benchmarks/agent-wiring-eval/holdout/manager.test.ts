@@ -5,7 +5,10 @@ vi.mock("./src/rewrite", () => ({ rewrite: vi.fn(async (_id, dax) => dax) }));
 import { resolveQueries } from "./src/manager";
 import { rewrite } from "./src/rewrite";
 
-const selections = { month: "2022-06", account: "Macrohard Systems" };
+const selections = {
+  month: "2022-06", systems: ["East", "West"], productTypes: ["Engine"],
+  bar: { field: "KeyAccount" as const, value: "Macrohard Systems" },
+};
 
 test("overlapping query batches retain their own target selections", async () => {
   const rewriteMock = vi.mocked(rewrite);
@@ -29,12 +32,12 @@ test("overlapping query batches retain their own target selections", async () =>
 
   const firstBatch = resolveQueries(selections);
   await firstStarted;
-  await resolveQueries({ month: "2022-07", account: "Orbit" });
+  await resolveQueries({ month: "2022-07", systems: [], productTypes: [], bar: { field: "KeyAccount", value: "Orbit" } });
   releaseFirst();
   await firstBatch;
 
   const calls = rewriteMock.mock.calls;
-  const firstBatchCalls = [calls[0], ...calls.slice(6)];
+  const firstBatchCalls = [calls[0], ...calls.slice(1 + baseline.size)];
   expect(firstBatchCalls).toHaveLength(baseline.size);
   for (const [id, , configuration, state] of firstBatchCalls) {
     expect(configuration).toEqual(baseline.get(id)?.configuration);
