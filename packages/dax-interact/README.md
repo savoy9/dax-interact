@@ -124,7 +124,7 @@ function Trend() {
 }
 ```
 
-Eligible initial loads and clears skip planning. Filter changes reuse one target-owned prepared query. Refusals and unsupported highlights never call the executor; degraded results retain diagnostics. Publish UI changes from state, not inside `execute`: newer interactions and cleanup suppress late results and errors but do not cancel a running host request.
+Eligible initial loads and clears skip planning. Complex predicate defaults and sets whose fields cannot be matched exactly go through Core instead of executing `defaultDax` unchecked. Filter changes reuse one target-owned prepared query. Refusals and unsupported highlights never call the executor; degraded results retain diagnostics. Publish UI changes from state, not inside `execute`: newer interactions and cleanup suppress late results and errors but do not cancel a running host request.
 
 Treat options as immutable. Unregister and register again for a new template or model (supply the new model's manager and client); the hook handles replacements automatically. Keep manager and client identities stable between renders. Cleanup releases only this registration, never the shared client. Neither the base import nor `/target` imports React or the manager at runtime.
 

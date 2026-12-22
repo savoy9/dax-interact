@@ -7,7 +7,7 @@ const now = () => performance.now();
 const metrics = (): TimingMetrics => ({ wasmBootMs: 0, schemaWaitMs: 0, prepareMs: 0, rewriteMs: 0, totalMs: 0 });
 type Query = string | InteractiveQuery;
 function absentOrEmpty(items: readonly unknown[] | undefined) {
-  return items === undefined || (Array.isArray(items) && items.length === 0);
+  return items == null || (Array.isArray(items) && items.length === 0);
 }
 
 interface Registration {
@@ -20,8 +20,8 @@ interface Registration {
 function template(query: Query): InteractiveQuery {
   return typeof query === "string" ? { dax: query } : query;
 }
-function config(query: InteractiveQuery) {
-  return query.parameters ? project(() => configJson(query)) : null;
+function config(query: InteractiveQuery, runtime = false) {
+  return query.parameters ? project(() => configJson(query, runtime)) : null;
 }
 
 function project(serialize: () => string) {
@@ -164,7 +164,7 @@ export class DaxClient {
   }
 
   private registration(query: InteractiveQuery): Registration {
-    const settings = config(query);
+    const settings = config(query, true);
     const key = JSON.stringify([query.dax, settings]);
     return this.plans.get(key) ?? { key, dax: query.dax, settings, references: 0 };
   }

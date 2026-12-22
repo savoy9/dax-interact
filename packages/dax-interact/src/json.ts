@@ -33,7 +33,7 @@ export function copy<T, U>(input: readonly T[], project: (item: T) => U): U[] {
 }
 
 function optional<T, U>(input: readonly T[] | undefined, project: (item: T) => U) {
-  return input === undefined ? undefined : copy(input, project);
+  return input == null ? undefined : copy(input, project);
 }
 
 function values(input: Values): Values {
@@ -65,7 +65,7 @@ function predicate(p: Predicate): Predicate {
 
 function value(input: Scalar | Values | Predicate | undefined) {
   if (!input || typeof input !== "object") return input;
-  return "kind" in input ? predicate(input) : values(input);
+  return !Array.isArray(input) && "kind" in input ? predicate(input) : values(input);
 }
 
 function checkWidth(rows: Values, width: number) {
@@ -96,9 +96,9 @@ function checkDefaultPredicate(p: Predicate, boundWidth = 0) {
 function bindingDefault(b: Binding, width: number) {
   const input = b.default;
   if (b.kind === "filterValues" && !width) throw new TypeError("filterValues requires bound columns.");
-  if (input === undefined) return undefined;
+  if (input == null) return input;
   if (b.kind === "scalar") {
-    if (input === null || typeof input === "string" || typeof input === "number" || typeof input === "boolean")
+    if (typeof input === "string" || typeof input === "number" || typeof input === "boolean")
       return input;
     throw new TypeError("Expected a scalar default.");
   }
@@ -116,18 +116,21 @@ function bindingDefault(b: Binding, width: number) {
   throw new TypeError("Expected a filter default compatible with the binding.");
 }
 
-function binding(b: Binding) {
-  const column = b.column === undefined ? undefined : field(b.column);
+function binding(b: Binding, runtime: boolean) {
+  const column = b.column == null ? undefined : field(b.column);
   const columns = "columns" in b ? optional(b.columns, field) : undefined;
+  const common = { kind: b.kind, onEmpty: b.onEmpty, column, columns };
+  // Analysis must see incomplete bindings so Core can locate diagnostics in the DAX.
+  if (!runtime) return { ...common, default: value(b.default) };
   if (column) checkField(column);
   columns?.forEach(checkField);
   const width = columns?.length || (column ? 1 : 0);
-  return { kind: b.kind, onEmpty: b.onEmpty, default: bindingDefault(b, width), column, columns };
+  return { ...common, default: bindingDefault(b, width) };
 }
 
-export function configJson({ parameters }: QueryConfig) {
+export function configJson({ parameters }: QueryConfig, runtime = false) {
   return JSON.stringify({ parameters: parameters &&
-    Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b)])) }, finiteNumbers);
+    Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b, runtime)])) }, finiteNumbers);
 }
 
 export function requestJson(r: InteractionRequest) {

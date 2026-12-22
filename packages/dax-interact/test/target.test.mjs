@@ -184,7 +184,7 @@ test("non-array collections refuse instead of clearing filters or splitting stri
 test("direct rewrite rejects malformed collections but empty arrays and valid defaults stay cold", async t => {
   const { client } = setup(t);
   const preload = t.mock.method(client, "preload");
-  for (const request of [{}, { filters: [], highlights: [], orderBy: [] }]) {
+  for (const request of [{}, { filters: [], highlights: [], orderBy: [] }, { filters: null, highlights: null, orderBy: null }]) {
     assert.equal((await client.rewrite(query, request)).dax, query);
   }
   for (const binding of [
@@ -292,6 +292,7 @@ test("list and set defaults use the effective tuple width before host dispatch",
   });
   const preload = t.mock.method(client, "preload");
   for (const valid of [template([["Bike", 7]]), template({ ...grouped, values: [["Bike", 7]] }),
+    template({ kind: "set", columns: [fields.key, fields.type], values: [[7, "Bike"]] }),
     template([["Bike"]], [fields.type]), template(["Bike"], [fields.type])]) {
     assert.equal((await client.rewrite(valid)).dax, valid.defaultDax);
   }
@@ -346,7 +347,51 @@ test("nested default sets use their own widths and empty sets are absent", async
     unregister();
   }
   const valid = template({ ...top, incomingFilters: [{ ...short, values: [["Bike", 7]] }] }, [fields.key], "useDefault");
-  assert.equal((await client.rewrite(valid)).dax, valid.defaultDax);
+  assert.match((await client.rewrite(valid)).dax, /TOPN.*"Bike"/s);
+});
+
+test("optional null collections and a null filter default behave like omitted members", async t => {
+  const { client } = setup(t);
+  const template = { dax: 'EVALUATE CALCULATETABLE(ROW("N",1), @Slot)',
+    parameters: { Slot: { kind: "filterSlot", columns: null, default: null } } };
+  const analysis = await client.analyzeQuery(template);
+  assert.notEqual(analysis.tier, "Incompatible");
+  const plan = await client.prepare(template);
+  const cleared = await plan.rewrite({ filters: null, highlights: null, orderBy: null });
+  assert.equal(cleared.dax, (await plan.rewrite()).dax);
+  assert.equal(cleared.status, "ok");
+  const top = { kind: "topN", rankingFields: [fields.key], count: 2, orderBy: "[Net sales EUR]" };
+  const expected = await plan.rewrite({ filters: [top] });
+  assert.match(expected.dax, /TOPN/);
+  assert.equal((await plan.rewrite({ filters: [{ ...top, groupOnKeys: null, incomingFilters: null }] })).dax, expected.dax);
+});
+
+test("unverified defaults cannot dispatch defaultDax on initial load or clear", async t => {
+  const { client, register, calls, states, select, clear } = setup(t);
+  await client.preload();
+  const column = fields.type;
+  const wrong = { kind: "set", column: fields.key, values: [7] };
+  const text = { kind: "text", column, operator: "equals", terms: [], match: "any" };
+  for (const value of [wrong, { kind: "range", column }, text, Object.assign([], { kind: "text" }),
+    { kind: "anyOf", columns: [column], alternatives: [[wrong]] },
+    { kind: "anyOf", columns: [column], alternatives: [[{ ...wrong, column, values: ["Bike"], parameter: "Other" }]] },
+  ]) {
+    const before = calls.length;
+    const stop = register({ query: { dax: 'EVALUATE CALCULATETABLE(ROW("N",1), @Slot)', defaultDax: query,
+      parameters: { Slot: { kind: "filterSlot", column, onEmpty: "useDefault", default: value } } } });
+    await tick();
+    assert.equal(states.at(-1).status, "refused", JSON.stringify(value));
+    assert.equal(calls.length, before);
+    select("Retail");
+    await tick();
+    const selected = calls.length;
+    clear();
+    await tick();
+    assert.equal(states.at(-1).status, "refused");
+    assert.equal(calls.length, selected);
+    assert.ok(!calls.includes(query));
+    stop();
+  }
 });
 
 test("invalid nested defaults cannot execute defaultDax", async t => {
