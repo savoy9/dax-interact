@@ -141,7 +141,11 @@ export function slicerJson(o: SlicerOptions, request: InteractionRequest) {
     field: field(o.field), key: o.key && field(o.key), filters: optional(request.filters, predicate),
     includeSelf: o.includeSelf, includeBlank: o.includeBlank, search: o.search, pageSize: o.pageSize,
     nonEmptyMeasure: nonEmptyMeasure && { table: nonEmptyMeasure.table, name: nonEmptyMeasure.name },
-    after: after && { values: copy(after.values, v => v), stateHash: after.stateHash },
+    after: after && { values: copy(after.values, v => {
+      if (Number.isInteger(v) && !Number.isSafeInteger(v))
+        throw new TypeError("Slicer cursor integers must be safe integers.");
+      return v;
+    }), stateHash: after.stateHash },
   }, finiteNumbers);
 }
 

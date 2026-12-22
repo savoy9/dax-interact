@@ -7,7 +7,11 @@ pub fn build_slicer_query(options: &str, schema: Option<&str>) -> String {
         let options = contracts::read_json(options, "slicer")?;
         let schema = contracts::read_optional(schema, "schema")?;
         if schema.is_null() {
-            return Err("Slicer options require a model schema.".into());
+            return Ok(contracts::failure(
+                "DAXR3001_SCHEMA_UNAVAILABLE",
+                "Slicer options require a model schema.",
+                "Supply a model schema or retry hydration.",
+            ));
         }
         let model = Model::new(&schema)?;
         Ok(build(&model, &options)
@@ -24,7 +28,11 @@ fn resolve(model: &Model, field: &Value) -> Result<Value, Refusal> {
                 .code("DAXR1002_UNKNOWN_REFERENCE"),
         );
     };
-    Ok(json!({ "table": c["table"], "column": c["name"] }))
+    let mut resolved = json!({ "table": c["table"], "column": c["name"] });
+    if known_data_type(c["dataType"].as_str()).is_none() && field["dataType"].is_string() {
+        resolved["dataType"] = field["dataType"].clone();
+    }
+    Ok(resolved)
 }
 
 fn scope_filters(
@@ -41,7 +49,7 @@ fn scope_filters(
     let mut scoped = Vec::new();
     for p in predicates {
         let mut exclude = is_own(&fields(p))?;
-        if !list(&p["groupOnKeys"]).is_empty() {
+        if list(&p["groupOnKeys"]).len() == 1 {
             let declared = p
                 .get("column")
                 .map_or_else(|| list(&p["columns"]), std::slice::from_ref);
@@ -109,7 +117,9 @@ fn build(model: &Model, options: &Value) -> Result<Value, Refusal> {
         order.push(resolve(model, &json!({ "table": table, "column": sort }))?);
     }
     for f in identity {
-        if !order.iter().any(|o| matches(o, &f)) {
+        if let Some(sort) = order.iter_mut().find(|o| matches(o, &f)) {
+            *sort = f;
+        } else {
             order.push(f);
         }
     }
@@ -141,6 +151,31 @@ fn build(model: &Model, options: &Value) -> Result<Value, Refusal> {
         rows = format!("CALCULATETABLE({rows}, {})", args.join(", "));
     }
     page(model, options, &order, &columns, &rows)
+}
+
+fn cursor_literal(value: &Value, ty: Option<&str>) -> Result<String, Refusal> {
+    let ty = known_data_type(ty).map(str::to_ascii_lowercase);
+    let compatible = match ty.as_deref() {
+        Some("int64") => {
+            value.is_i64() || contracts::raw_number(value).is_some_and(|s| s.parse::<i64>().is_ok())
+        }
+        Some("double" | "decimal" | "number" | "currency") => {
+            value.is_number() || contracts::raw_number(value).is_some()
+        }
+        Some("boolean") => value.is_boolean(),
+        Some("string" | "date" | "datetime" | "date/time") => value.is_string(),
+        None => true,
+        _ => false,
+    };
+    let mismatch = || {
+        Refusal::new("Cursor value does not match its ordered field.")
+            .code("DAXR2031_CURSOR")
+            .hint("Use the last row in cursorFields order.")
+    };
+    if !compatible {
+        return Err(mismatch());
+    }
+    literal(value, ty.as_deref()).map_err(|_| mismatch())
 }
 
 fn page(
@@ -184,7 +219,7 @@ fn page(
             let (greater, equal) = if value.is_null() {
                 (format!("NOT(ISBLANK({col}))"), format!("ISBLANK({col})"))
             } else {
-                let v = literal(value, type_of(model, field))?;
+                let v = cursor_literal(value, type_of(model, field))?;
                 (
                     format!("NOT(ISBLANK({col})) && {col} > {v}"),
                     format!("{col} == {v}"),

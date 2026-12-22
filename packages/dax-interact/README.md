@@ -122,6 +122,8 @@ Options are distinct display values, or distinct display/key pairs with a differ
 
 Pages default to 100 rows. `cursorFields` lists the returned columns in ascending order: display `SortByColumn` if present, display, then key, without duplicates. Each sorts blanks first. For object rows, read the last row in that order and preserve `null` for BLANK. `after` is **exclusive** and applied before `TOPN`, unlike rewrite's inclusive `startAt`. Restart without `after` when inputs change. A short or empty page ends the list.
 
+Cursor values must match the ordered column types. If the schema lacks a known type, supply a `dataType` hint on `field` or `key` (for example, `"date"` for ISO dates). The SDK rejects integers outside JavaScript's safe integer range because rounding can skip or repeat options.
+
 ## Loading a Fabric target
 
 Use Interaction Manager v1.5's resolved state, not compiled DAX filters. For example, with a host-supplied `execute` returning a promise:

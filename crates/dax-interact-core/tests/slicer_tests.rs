@@ -129,6 +129,90 @@ fn cascading_is_explicit_and_excludes_display_and_key_selections_by_default() {
 }
 
 #[test]
+fn mixed_group_keys_keep_the_entire_cascading_tuple() {
+    let display = json!({"table":"T","column":"K"});
+    let key = json!({"table":"T","column":"X"});
+    let date = json!({"table":"T","column":"D"});
+    let options = json!({
+        "field": display, "key": key,
+        "filters": [
+            {"kind":"set","column":display,"groupOnKeys":[key,date],"values":[[17,"2024-01-01"]]},
+            {"kind":"set","column":display,"groupOnKeys":[date],"values":["2024-02-01"]},
+            {"kind":"set","column":display,"groupOnKeys":[key,display],"values":[[17,"Lee"]]}
+        ]
+    });
+    let result = page(&options, &date_model());
+    let dax = result["dax"].as_str().unwrap();
+    assert_eq!(dax.matches("TREATAS(").count(), 1);
+    assert!(
+        dax.contains(r#"KEEPFILTERS(TREATAS({ (17, dt"2024-01-01T00:00:00") }, 'T'[X], 'T'[D]))"#)
+    );
+}
+
+#[test]
+fn untyped_cursor_fields_use_authored_hints_even_when_the_key_is_the_sort_column() {
+    let mut schema = date_model();
+    schema["columns"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("dataType");
+    schema["columns"][1]["sortByColumn"] = "D".into();
+    let date = json!({"table":"t","column":"d","dataType":"date"});
+    let label = json!({"table":"T","column":"K","dataType":"date"});
+    for (mut options, values) in [
+        (json!({"field":date}), json!(["2024-01-01"])),
+        (
+            json!({"field":label,"key":date}),
+            json!(["2024-01-01", "Lee"]),
+        ),
+    ] {
+        let first = page(&options, &schema);
+        assert_eq!(
+            first["cursorFields"][0],
+            json!({"table":"T","column":"D","dataType":"date"})
+        );
+        options["after"] = json!({"stateHash":first["stateHash"],"values":values});
+        let next = page(&options, &schema);
+        let dax = next["dax"].as_str().unwrap();
+        assert!(dax.contains(r#"'T'[D] > dt"2024-01-01T00:00:00""#));
+        if !options["key"].is_null() {
+            assert!(dax.contains(r#"'T'[K] > "Lee""#));
+        }
+    }
+}
+
+#[test]
+fn cursor_values_must_match_each_ordered_type() {
+    for (ty, valid, invalid) in [
+        ("Integer", json!(17), json!("oops")),
+        ("Int64", json!(i64::MAX), json!(1.5)),
+        ("Double", json!(1.5), json!(true)),
+        ("True/False", json!(false), json!(1)),
+        ("Text", json!(""), json!(12)),
+        ("Date", json!("2024-02-29"), json!("2024-02-30")),
+        ("DateTime", json!("2024-01-01"), json!(123)),
+    ] {
+        let mut schema = date_model();
+        schema["columns"][2]["dataType"] = ty.into();
+        schema["columns"][1]["sortByColumn"] = "X".into();
+        let mut options = json!({"field":{"table":"T","column":"K"}});
+        let first = page(&options, &schema);
+        options["after"] = json!({"stateHash":first["stateHash"],"values":[valid,"Lee"]});
+        page(&options, &schema);
+        options["after"]["values"][0] = invalid;
+        let refused = parse_json(&build_slicer_query(
+            &options.to_string(),
+            Some(&schema.to_string()),
+        ));
+        assert_eq!(
+            refused["diagnostics"][0]["code"], "DAXR2031_CURSOR",
+            "{ty}: {refused}"
+        );
+        assert!(refused.get("dax").is_none());
+    }
+}
+
+#[test]
 fn missing_or_ambiguous_references_and_invalid_windows_never_emit_dax() {
     let field = account_type_field();
     let schema = schema_value();
@@ -157,5 +241,11 @@ fn missing_or_ambiguous_references_and_invalid_windows_never_emit_dax() {
         ));
         assert_eq!(result["status"], "refused", "{result}");
         assert!(result.get("dax").is_none());
+        if model.is_none() {
+            assert_eq!(
+                result["diagnostics"][0]["code"],
+                "DAXR3001_SCHEMA_UNAVAILABLE"
+            );
+        }
     }
 }

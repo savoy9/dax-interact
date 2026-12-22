@@ -15,7 +15,7 @@ test("slicer options preserve a Fabric match-none filter and reject invalid curs
   const unhydrated = new DaxClient();
   const options = { field: fields.type, key: fields.key, pageSize: 2 };
   try {
-    await assert.rejects(unhydrated.buildSlicerQuery(options), /require a model schema/);
+    await assert.rejects(unhydrated.buildSlicerQuery(options), /DAXR3001_SCHEMA_UNAVAILABLE: .*require a model schema/);
     const empty = fromFabric(fields, { predicates: [set("month")] });
     const page = await client.buildSlicerQuery(options, empty);
     assert.match(page.dax, /TOPN\(2, CALCULATETABLE\(.+KEEPFILTERS\(FILTER\(ALL\('Trend Date'\[Month Start\]\), \(\(FALSE\(\)\)\)\)\)/);
@@ -24,6 +24,11 @@ test("slicer options preserve a Fabric match-none filter and reject invalid curs
     await assert.rejects(client.buildSlicerQuery({ ...options, after }), /DAXR2031_CURSOR/);
     await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail"] } }, empty), /DAXR2031_CURSOR/);
     await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail", NaN] } }, empty), /finite number/);
+    for (const key of [Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1]) {
+      await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail", key] } }, empty), /safe integer/);
+    }
+    const boundary = await client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail", Number.MAX_SAFE_INTEGER] } }, empty);
+    assert.match(boundary.dax, /'Account'\[Key\] > 9007199254740991/);
     const next = await client.buildSlicerQuery({ ...options, after }, empty);
     assert.match(next.dax, /'Account'\[Key\] > 42/);
   } finally { client.dispose(); unhydrated.dispose(); }
