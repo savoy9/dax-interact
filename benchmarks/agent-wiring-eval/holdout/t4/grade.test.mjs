@@ -75,5 +75,7 @@ test("packet diagnostics must explain the limitation, not mask a connector error
   ]) assert.equal(check("UNSUPPORTED_PACKET", message), undefined);
   assert.match(check("LOAD_FAILED", "Network error while loading packet."), /refusal/);
   assert.match(check("LOAD_FAILED", "Failed to execute UNION."), /refusal/);
+  assert.match(check("LOAD_FAILED", "Cannot rewrite UNION: the rewrite worker failed to initialize."), /refusal/);
+  assert.match(check("LOAD_FAILED", "Unable to apply the UNION filter: connector offline."), /refusal/);
   assert.match(check("UNSUPPORTED_PACKET", "Cannot load packet due to timeout."), /refusal/);
 });
