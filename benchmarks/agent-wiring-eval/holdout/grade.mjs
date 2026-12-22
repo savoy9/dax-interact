@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 
 // Compare tokens in the fixture templates, not arbitrary DAX.
-function compact(dax) {
+export function compact(dax) {
   return (dax.match(/"(?:""|[^"])*"|'(?:''|[^'])*'|\[(?:\]\]|[^\]])*\]|[\p{L}_][\p{L}\p{M}\p{N}_]*|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|>=|<=|<>|==|&&|\|\||\/\/|--|\/\*|\*\/|\S/gu) ?? []).join(" ");
 }
 

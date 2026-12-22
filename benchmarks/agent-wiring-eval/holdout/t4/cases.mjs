@@ -1,0 +1,16 @@
+export const cases = [
+  { name: "baseline", button: "Clear" },
+  { name: "blank", button: "(Blank)" },
+  { name: "clear blank", button: "Clear" },
+  { name: "contains", button: "contains", term: "RoHa" },
+  { name: "prefix", button: "startsWith", term: "mAc" },
+  { name: "rank", button: "Top N", month: "2022-06", count: 3 },
+  { name: "rescope", button: "Top N", month: "2022-07", count: 3 },
+  { name: "resize", button: "Top N", month: "2022-07", count: 2 },
+  { name: "descending", button: "Detail desc", order: "DESC", ids: [418, 309], next: 205 },
+  { name: "descending next", button: "Next", order: "DESC", ids: [205, 101], start: 205 },
+  { name: "ascending", button: "Detail asc", order: "ASC", ids: [101, 205], next: 309 },
+  { name: "ascending next", button: "Next", order: "ASC", ids: [309, 418], start: 309 },
+  { name: "packet", button: "Fused packet" },
+  { name: "recovery", button: "Clear" },
+];

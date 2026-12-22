@@ -1,0 +1,7 @@
+EVALUATE
+SELECTCOLUMNS(
+    'Invoices',
+    "RowId", 'Invoices'[Ingestion Row Id],
+    "Quantity", 'Invoices'[Net Invoice Quantity]
+)
+ORDER BY [RowId] ASC

@@ -21,5 +21,17 @@ export async function executeQuery({ query }: ExecuteQueryInput): Promise<Semant
     ? table("Product Type", [["Engine", 1100], ["Other", 550]])
     : table("Type", [["Engine", 20], ["Other", 22]]);
   if (/\[System\]\s+ASC/.test(query)) return table("System", [["East", 18], ["West", 24]]);
+  if (query.includes("[Ingestion Row Id]")) {
+    const rows = [[101, 6], [205, 1], [309, 4], [418, 2]];
+    if (/ORDER\s+BY\s+\[RowId\]\s+DESC/i.test(query)) rows.reverse();
+    const start = /START\s+AT\s+(\d+)/i.exec(query);
+    const offset = start ? rows.findIndex(([id]) => id === Number(start[1])) : 0;
+    if (offset < 0) throw new Error("Unknown Detail cursor.");
+    return {
+      status: "success", requestId: "detail",
+      table: { columns: [{ name: "RowId", dataType: "Double" }, { name: "Quantity", dataType: "Double" }],
+        rows: rows.slice(offset) },
+    };
+  }
   throw new Error(`Unknown SpaceParts query: ${query}`);
 }

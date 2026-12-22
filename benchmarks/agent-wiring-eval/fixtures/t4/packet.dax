@@ -1,0 +1,5 @@
+EVALUATE
+UNION(
+    ROW("Visual", "Sales", "Value", [Net sales EUR]),
+    ROW("Visual", "Budget", "Value", [Budget EUR])
+)

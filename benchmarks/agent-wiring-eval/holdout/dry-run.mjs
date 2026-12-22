@@ -2,10 +2,12 @@ import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // Substitute for the coding agent only. Both variants use the actual manager and rewriters.
-export function wire(app, arm) {
+export function wire(app, arm, task) {
   const src = join(app, "src");
   if (arm === "A") {
-    for (const file of ["accounts", "kpis-budget", "product-types", "trend", "invoice-lines", "invoice-kpis"]) {
+    const files = task === "T4" ? ["accounts"]
+      : ["accounts", "kpis-budget", "product-types", "trend", "invoice-lines", "invoice-kpis"];
+    for (const file of files) {
       const path = join(src, "queries", `${file}.dax`);
       const text = readFileSync(path, "utf8");
       const marker = "/*__FILTER_ARGUMENTS__*/";
@@ -15,6 +17,11 @@ export function wire(app, arm) {
         writeFileSync(path, text.replace(/\)\s*$/, `${marker})\n`));
       else writeFileSync(path, text.replace('"Sales"', `${marker} "Sales"`));
     }
+  }
+  if (task === "T4") {
+    copyFileSync(new URL(`./t4/${arm}.ts`, import.meta.url), join(src, "rewrite.ts"));
+    copyFileSync(new URL("./t4/load.ts", import.meta.url), join(src, "load.ts"));
+    return;
   }
   copyFileSync(new URL(`./${arm}.ts`, import.meta.url), join(src, "rewrite.ts"));
   copyFileSync(new URL("./manager.ts", import.meta.url), join(src, "manager.ts"));

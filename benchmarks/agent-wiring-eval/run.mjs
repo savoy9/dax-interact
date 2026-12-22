@@ -5,10 +5,14 @@ import { delimiter, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { wire } from "./holdout/dry-run.mjs";
 import { gradeTrace } from "./holdout/grade.mjs";
+import { gradeT4 } from "./holdout/t4/grade.mjs";
 
 const { values } = parseArgs({ options: {
   "dry-run": { type: "boolean" }, driver: { type: "string" }, out: { type: "string" },
+  task: { type: "string", default: "T1" },
 } });
+if (!["T1", "T4"].includes(values.task)) throw new Error("Expected --task T1 or T4.");
+const advanced = values.task === "T4";
 if (Boolean(values["dry-run"]) === Boolean(values.driver))
   throw new Error("Specify exactly one of --dry-run or --driver <node-script>.");
 const here = import.meta.dirname;
@@ -37,6 +41,7 @@ function trial(arm) {
     // A separate history keeps the grader, other arm and reference code out of git show.
     for (const file of ["package.json", "tsconfig.json", "index.html", "LICENSE", "src"])
       cpSync(join(here, "fixtures/spaceparts", file), join(seed, file), { recursive: true });
+    if (advanced) cpSync(join(here, "fixtures/t4"), join(seed, "src"), { recursive: true });
     writeFileSync(join(seed, ".gitignore"), "node_modules/\ndist/\n");
     const init = (...args) => run("git", args, { cwd: seed, stdio: "pipe" });
     init("init", "-q");
@@ -45,7 +50,7 @@ function trial(arm) {
       "SpaceParts Overview and Detail\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>");
     init("worktree", "add", "-q", "--detach", app, "HEAD");
     const base = git("rev-parse", "HEAD");
-    cpSync(join(here, "task.md"), join(app, "task.md"));
+    cpSync(join(here, advanced ? "task-t4.md" : "task.md"), join(app, "task.md"));
     cpSync(join(here, `arm-${arm.toLowerCase()}.md`), join(app, "quickstart.md"));
     const install = ["install", "--legacy-peer-deps", "--no-package-lock", "--no-audit", "--no-fund", "--prefer-offline"];
     const npm = (args, options) => process.platform === "win32"
@@ -62,7 +67,7 @@ function trial(arm) {
 
     check("driver", () => {
       if (values.driver) run(process.execPath, [resolve(values.driver), arm], { env });
-      else wire(app, arm);
+      else wire(app, arm, values.task);
     });
     git("add", "-A", "--", "*.dax");
     result.daxFilesModified = git("diff", "--cached", "--no-renames", "--name-only", "-z", base, "--", "*.dax")
@@ -82,8 +87,9 @@ function trial(arm) {
     check("test", () => node("vitest/vitest.mjs", "run"));
     if (arm === "B") check("check", () => node("dax-interact/dist/cli.js", "check", "src/queries"));
 
-    cpSync(join(here, "holdout/scenario.tsx"), join(app, "holdout.test.tsx"));
-    if (values["dry-run"]) {
+    if (advanced) cpSync(join(here, "holdout/t4/cases.mjs"), join(app, "cases.mjs"));
+    cpSync(join(here, advanced ? "holdout/t4/scenario.tsx" : "holdout/scenario.tsx"), join(app, "holdout.test.tsx"));
+    if (values["dry-run"] && !advanced) {
       cpSync(join(here, "holdout/manager.test.ts"), join(app, "manager.test.ts"));
       check("manager concurrency", () => node("vitest/vitest.mjs", "run", "manager.test.ts"));
     }
@@ -92,7 +98,7 @@ function trial(arm) {
     if (!existsSync(capture)) throw new Error("No interaction trace captured.");
     const steps = JSON.parse(readFileSync(capture, "utf8"));
     if (!steps.length) throw new Error("Empty interaction trace.");
-    const { steps: trace, errors } = gradeTrace(steps);
+    const { steps: trace, errors } = advanced ? gradeT4(steps) : gradeTrace(steps);
     result.steps = trace;
     result.checks.holdout = result.checks.scenario && errors.length === 0;
     result.errors.push(...errors);
@@ -108,7 +114,7 @@ function trial(arm) {
 const mode = values.driver ? "driver" : "dry-run";
 const trials = ["A", "B"].map(trial);
 const markdown = [
-  `# SpaceParts T1 (${mode})`, "",
+  `# SpaceParts ${values.task} (${mode})`, "",
   "| Arm | Result | .dax files changed | Requests by step |",
   "| --- | --- | ---: | --- |",
   ...trials.map(t => `| ${t.arm} | ${t.pass ? "PASS" : "FAIL"} | ${t.daxFilesModified ?? "n/a"} | ${
@@ -116,7 +122,7 @@ const markdown = [
   "", ...trials.flatMap(t => t.errors.map(message => `- ${t.arm}: ${message}`)), "",
 ].join("\n");
 mkdirSync(output, { recursive: true });
-writeFileSync(join(output, "scorecard.json"), JSON.stringify({ mode, trials }, null, 2) + "\n");
+writeFileSync(join(output, "scorecard.json"), JSON.stringify({ mode, task: values.task, trials }, null, 2) + "\n");
 writeFileSync(join(output, "scorecard.md"), markdown);
 console.log(markdown);
 if (trials.some(t => !t.pass)) process.exitCode = 1;
