@@ -9,9 +9,13 @@ import { cases } from "./cases.mjs";
 const queries = vi.hoisted(() => [] as string[]);
 vi.mock(import("./src/salesModel"), async importOriginal => {
   const model = await importOriginal();
-  return { executeQuery: vi.fn<typeof executeQuery>(input => {
-    queries.push(input.query);
-    return model.executeQuery(input);
+  return { executeQuery: vi.fn<typeof executeQuery>(async input => {
+    const offset = queries.push(input.query) - 1;
+    const result = await model.executeQuery(input);
+    if (result.status === "error") return result;
+    // Expose stale measures without changing account labels or Detail cursor keys.
+    const rows = result.table.rows.map(([key, value]) => [key, Number(value) + offset]);
+    return { ...result, table: { ...result.table, rows } };
   }) };
 });
 vi.mock("./src/load", { spy: true });
@@ -43,7 +47,8 @@ test("advanced interactions and packet safety", async () => {
           ? response.value.table.rows : undefined;
         expect.soft(rows, `${name}: connector response`).toBeDefined();
         if (rows && loaded?.type === "fulfilled" && loaded.value?.status === "ok")
-          expect.soft(loaded.value.rows).toEqual(loader.calls[index][1].target === "detail" ? rows.slice(0, 2) : rows);
+          expect.soft(loaded.value.rows, `${name}: loaded rows`).toEqual(
+            loader.calls[index][1].target === "detail" ? rows.slice(0, 2) : rows);
       }
     } finally {
       const settled = loader.settledResults[index];

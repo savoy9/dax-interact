@@ -37,7 +37,9 @@ Both arms receive the [same task](task-t4.md) and an unwired Advanced panel
 overlaid on the unwired app, independent of any prior T1 solution. The hidden
 jsdom scenario drives blank selection and clearing, mixed-case substring and
 prefix searches, Top-N under changing Month and count, and two Detail pages
-in each direction. It checks the actual connector requests against the inline
+in each direction. The connector spy varies Sales and Quantity per request
+to catch stale results without changing account labels or Detail cursor keys.
+It checks the actual connector requests against the inline
 and SDK template variants, not arbitrary equivalent DAX. T4 uses an uncapped
 Detail projection instead of T1's capped invoice rows so that inclusive
 `START AT` can advance to the first unseen key.
