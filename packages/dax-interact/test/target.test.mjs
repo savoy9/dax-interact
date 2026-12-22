@@ -5,7 +5,7 @@ import { InteractionManager } from "@microsoft/fabric-interaction-manager";
 import { DaxClient } from "dax-interact";
 import { registerFabricTarget } from "dax-interact/target";
 import { configJson, requestJson } from "../dist/json.js";
-import { fields, schema, set } from "./fixtures.mjs";
+import { fields, request, schema, set } from "./fixtures.mjs";
 
 const query = `EVALUATE SUMMARIZECOLUMNS('Trend Date'[Month Start], "Sales", [Net sales EUR])`;
 function setup(t, highlight = false, options = { schema }) {
@@ -320,6 +320,14 @@ test("invalid nested defaults cannot execute defaultDax", async t => {
     assert.deepEqual(calls, []);
     stop();
   }
+});
+
+test("a custom iterator cannot remove indexed filters from a prepared rewrite", async t => {
+  class Hidden extends Array { *[Symbol.iterator]() {} }
+  const { client } = setup(t);
+  const plan = await client.prepare(query);
+  const result = await plan.rewrite({ filters: Hidden.of(request.filters[0]) });
+  assert.match(result.dax, /"Key Account"/);
 });
 
 test("inherited toJSON cannot hide tuple defaults, columns or nested predicates", () => {

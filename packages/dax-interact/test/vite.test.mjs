@@ -85,6 +85,10 @@ test("packed ESM works in Node, Vite pages and module workers without a plugin",
       window.select(1);
     });
     assert.match(await expectCalls(5), /^latest:.*"Retail"/s);
+    await page.evaluate(() => window.render("Helmet", "Updated", 1, "latest", "trend", "Name", "missing"));
+    assert.equal(await first(), "loading");
+    assert.match(await page.evaluate(() => window.renders.at(-1)[2]), /Missing group-on key/);
+    assert.equal(await page.evaluate(() => window.calls.length), 5);
     await page.evaluate(() => {
       window.unmount();
       window.clear();

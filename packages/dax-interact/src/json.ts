@@ -24,10 +24,12 @@ export function schemaJson(s: ModelSchema) {
   });
 }
 
-// Array.from strips inherited toJSON, but would also coerce objects to [] and strings to characters.
-function copy<T, U>(input: readonly T[], project: (item: T) => U): U[] {
+// Read by index into a plain array: subclasses can override both iteration and toJSON.
+export function copy<T, U>(input: readonly T[], project: (item: T) => U): U[] {
   if (!Array.isArray(input)) throw new TypeError("Expected an array.");
-  return Array.from(input, project);
+  const result: U[] = [];
+  for (let i = 0; i < input.length; i++) result.push(project(input[i]));
+  return result;
 }
 
 function optional<T, U>(input: readonly T[] | undefined, project: (item: T) => U) {

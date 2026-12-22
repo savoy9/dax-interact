@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { configJson } from "./json.js";
+import { configJson, copy } from "./json.js";
 import { registerFabricTarget, type FabricTargetOptions, type FabricTargetState } from "./target.js";
 
 // Inline templates and field maps should not resubscribe on every state update.
@@ -18,7 +18,7 @@ export function useFabricTarget<T>(options: FabricTargetOptions<T>): FabricTarge
   const template = queryKey(query);
   const mapping = JSON.stringify(Object.entries(fields).map(([id, field]) => field.kind === "measure"
     ? [id, field.table, field.measure]
-    : [id, field.table, field.column, field.dataType, field.groupOnKeys && Array.from(field.groupOnKeys)]));
+    : [id, field.table, field.column, field.dataType, field.groupOnKeys && copy(field.groupOnKeys, key => key)]));
   const latest = useRef(options);
   const registration = useMemo(() => ({ manager, client, targetId, query, fields }),
     [manager, client, targetId, template, mapping]);
