@@ -166,6 +166,18 @@ impl Plan {
         })
     }
 
+    pub(crate) fn filter_target(
+        &self,
+        site: &Site,
+        forced: bool,
+        reaches: impl FnOnce(&[String]) -> bool,
+    ) -> bool {
+        if forced {
+            return site.forced;
+        }
+        site.evaluates || self.syntax_target(site) || reaches(&site.tables)
+    }
+
     pub(crate) fn syntax_target(&self, site: &Site) -> bool {
         self.model.schema.is_null()
             && (Some(site.node) == self.output && site.kind == "SUMMARIZECOLUMNS"
@@ -314,7 +326,7 @@ impl Plan {
             }
         }
         if parsed {
-            self.collect_declarations();
+            let resets = self.collect_declarations();
             for (name, binding) in names {
                 self.validate_binding(name, binding);
             }
@@ -359,6 +371,7 @@ impl Plan {
                 self.classify_top_variables();
             }
             self.finish_sites();
+            self.diagnose_resets(resets);
         }
         self.dynamic_sort_sites = self
             .sites
@@ -439,7 +452,7 @@ impl Plan {
 }
 
 impl Plan {
-    fn collect_declarations(&mut self) {
+    fn collect_declarations(&mut self) -> Vec<Id> {
         let mut resets = vec![];
         for n in self.ast.descendants(self.ast.root()) {
             match self.ast.kind(n) {
@@ -513,6 +526,10 @@ impl Plan {
                 _ => {}
             }
         }
+        resets
+    }
+
+    fn diagnose_resets(&mut self, resets: Vec<Id>) {
         for reset in resets {
             if self.scoped_reset(reset) {
                 continue;
@@ -592,7 +609,8 @@ impl Plan {
             let args = ast.args(call);
             match (role, ast.function(call)) {
                 (Table, "SUMMARIZECOLUMNS" | "ADDMISSINGITEMS")
-                    if parameters::is_filter_argument(ast, expr) => {}
+                    if parameters::is_filter_argument(ast, expr)
+                        && self.intersects_reset(call, expr, reset) => {}
                 (Table, "FILTER" | "TREATAS" | "KEEPFILTERS" | "NONVISUAL")
                     if args.first() == Some(&expr) =>
                 {
@@ -634,6 +652,63 @@ impl Plan {
             }
         }
         true
+    }
+
+    // A filter argument alone is insufficient: an outer ROW can receive the
+    // interaction without the nested summary ever getting KEEPFILTERS.
+    fn intersects_reset(&self, call: Id, arg: Id, reset: Id) -> bool {
+        let Some(site) = self
+            .sites
+            .iter()
+            .find(|s| s.node == call && s.kind == self.ast.function(call))
+        else {
+            return false;
+        };
+        let forced = self.sites.iter().any(|s| s.forced);
+        let tables = self.tables(reset);
+        let target = self.cluster_target(arg);
+        let kept = self.ast.function(self.ast.unwrap(target)) == "KEEPFILTERS";
+        if !kept && self.nested_override(call) {
+            return false;
+        }
+        let cluster = self.cluster_tables(target);
+        !tables.is_empty()
+            && tables.iter().all(|table| {
+                (kept || cluster.iter().any(|t| eq(t, table)))
+                    && self.filter_target(site, forced, |targets| {
+                        targets.iter().any(|t| self.model.reaches(table, t))
+                    })
+            })
+    }
+
+    pub(crate) fn nested_override(&self, call: Id) -> bool {
+        self.ast
+            .ancestors(call)
+            .iter()
+            .any(|&c| matches!(self.ast.function(c), "CALCULATE" | "CALCULATETABLE"))
+    }
+
+    pub(crate) fn cluster_target(&self, arg: Id) -> Id {
+        let u = self.ast.unwrap(arg);
+        if self.ast.function(u) == "NONVISUAL"
+            && let [inner] = self.ast.args(u)[..]
+        {
+            inner
+        } else {
+            arg
+        }
+    }
+
+    pub(crate) fn cluster_tables(&self, target: Id) -> Vec<String> {
+        let mut e = self.ast.unwrap(target);
+        let mut seen = HashSet::new();
+        while self.ast.kind(e) == IdentifierName
+            && seen.insert(e)
+            && let Some(v) = self.variables.get(&key(self.ast.name(e)))
+        {
+            e = self.ast.unwrap(v.expression);
+        }
+        self.tables(e)
     }
 
     fn comparison_value(&self, expr: Id) -> bool {

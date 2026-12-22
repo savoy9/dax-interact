@@ -126,6 +126,7 @@ test("strict Node, native and Vite checks agree on filter resets", async t => {
     [`EVALUATE ROW("Rank", RANKX(ALL('Customers'[Key]), [Net sales EUR]))`, 0],
     [`EVALUATE ROW("Total", CALCULATE([Net sales EUR], ALL('Customers')))`, 1],
     [`EVALUATE ROW("Count", COUNTROWS(ALL('Customers')))`, 1],
+    [`EVALUATE ROW("N", COUNTROWS(SUMMARIZECOLUMNS('Customers'[Key], ALL('Customers'))))`, 1],
   ]) {
     writeFileSync(file, query);
     const args = ["check", file, "--schema", options.schema, "--strict", "--json"];

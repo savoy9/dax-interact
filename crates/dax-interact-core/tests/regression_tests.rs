@@ -327,6 +327,7 @@ fn filter_resets_follow_only_known_filter_and_comparison_uses() {
     let schema = schema_value();
     for query in [
         fixture("02-pbi-style.dax"),
+        "EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS('Customers'[Key], KEEPFILTERS(ALL('Customers'))))".into(),
         concat!(
             "DEFINE VAR TotalSales = CALCULATE([Net sales EUR], REMOVEFILTERS('Customers'))\n",
             "EVALUATE ROW(\"Share\", [Net sales EUR] / (TotalSales), ",
@@ -349,6 +350,26 @@ fn filter_resets_follow_only_known_filter_and_comparison_uses() {
 }
 
 #[test]
+fn filter_reset_warns_when_the_outer_row_receives_the_interaction() {
+    let query =
+        r#"EVALUATE ROW("N", COUNTROWS(SUMMARIZECOLUMNS('Customers'[Key], ALL('Customers'))))"#;
+    let result = success(
+        query,
+        &json!({"filters": [{"kind": "set", "column": {"table": "Customers", "column": "Key"}, "values": [7]}]}),
+        None,
+    );
+    assert!(has_diag(&result, "DAXR3010_FILTER_RESET"), "{result}");
+    assert_eq!(
+        result["dax"],
+        r#"EVALUATE CALCULATETABLE(ROW("N", COUNTROWS(SUMMARIZECOLUMNS('Customers'[Key], ALL('Customers')))), KEEPFILTERS(TREATAS({ 7 }, 'Customers'[Key])))"#
+    );
+    assert_eq!(
+        result["stateHash"],
+        "1AE8309CEE86EFECBFDF013C290639C665DB4EE3DF704B811BED869814FCD26E"
+    );
+}
+
+#[test]
 fn filter_resets_warn_on_displayed_unknown_and_mixed_uses() {
     let schema = schema_value();
     for query in [
@@ -359,6 +380,11 @@ fn filter_resets_warn_on_displayed_unknown_and_mixed_uses() {
         r#"EVALUATE ROW("Constant", 1 / CALCULATE([Net sales EUR], ALL('Customers')))"#,
         r#"EVALUATE ROW("Rank", RANKX(ALL('Customers'), [Net sales EUR], 1))"#,
         r#"EVALUATE ROW("Unknown", CUSTOM(ALL('Customers')))"#,
+        r#"EVALUATE VAR t = ALL('Customers') RETURN ROW("N", COUNTROWS(SUMMARIZECOLUMNS('Customers'[Key], t)))"#,
+        r#"EVALUATE CALCULATETABLE(SUMMARIZECOLUMNS('Customers'[Key], ALL('Customers')))"#,
+        r#"EVALUATE SUMMARIZECOLUMNS('Regions'[Key], ALL('Customers'))"#,
+        "EVALUATE -- @dax-interact: ignore-filters\nSUMMARIZECOLUMNS('Customers'[Key], ALL('Customers'))",
+        "EVALUATE -- @dax-interact: filter-target\nVAR t = VALUES('Regions'[Key]) RETURN NATURALINNERJOIN(t, SUMMARIZECOLUMNS('Customers'[Key], ALL('Customers')))",
         r#"EVALUATE VAR t = ALL('Customers') RETURN SUMMARIZECOLUMNS(t, "N", COUNTROWS(t))"#,
         r#"EVALUATE VAR t = CALCULATE([Net sales EUR], ALL('Customers')) RETURN ROW("Share", [Net sales EUR] / t, "Total", t)"#,
         r#"EVALUATE VAR t = CALCULATE([Net sales EUR], ALL('Customers')) RETURN ROW("Same", t / t)"#,
