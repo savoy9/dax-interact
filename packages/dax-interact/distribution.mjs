@@ -46,8 +46,7 @@ function crateNotice(pkg) {
 }
 
 function notices(cargo) {
-  const rustc = process.env.RUSTC || process.env.CARGO_BUILD_RUSTC || "rustc";
-  const sysroot = execFileSync(rustc, ["--print", "sysroot"], { encoding: "utf8" }).trim();
+  const sysroot = execFileSync(cargo.rustc, ["--print", "sysroot"], { encoding: "utf8" }).trim();
   const docs = join(sysroot, "share/doc/rust");
   const licenses = ["MIT", "Apache-2.0", "LLVM-exception", "Unicode-3.0", "BSD-2-Clause"];
   const text = [

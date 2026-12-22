@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { metadata } from "../cargo.mjs";
@@ -13,7 +13,7 @@ function fixture(t) {
   return root;
 }
 
-test("WASM compilation keeps Cargo's effective flags and remaps paths", t => {
+function wasmFixture(t) {
   const root = fixture(t);
   cpSync("cargo.mjs", join(root, "cargo.mjs"));
   mkdirSync(join(root, ".cargo"));
@@ -24,6 +24,44 @@ version = "0.1.0"
 edition = "2024"
 [lib]
 crate-type = ["cdylib"]`);
+  writeFileSync(join(root, "src/lib.rs"), "");
+  const env = { ...process.env, CARGO_NET_OFFLINE: "true", CARGO_BUILD_JOBS: "1", CARGO_TARGET_DIR: join(root, "target") };
+  delete env.RUSTFLAGS;
+  delete env.CARGO_ENCODED_RUSTFLAGS;
+  delete env.CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS;
+  execFileSync("cargo", ["generate-lockfile"], { cwd: root, env });
+  return { root, env };
+}
+
+test("notices use Cargo's configured build.rustc without a rustc on PATH", t => {
+  const { root, env } = wasmFixture(t);
+  cpSync("distribution.mjs", join(root, "distribution.mjs"));
+  const sysroot = execFileSync(metadata().rustc, ["--print", "sysroot"], { encoding: "utf8" }).trim();
+  symlinkSync(sysroot, join(root, "toolchain"), "junction");
+  const compiler = join(root, "toolchain", "bin", process.platform === "win32" ? "rustc.exe" : "rustc");
+  mkdirSync(join(root, "package/dist"), { recursive: true });
+  writeFileSync(join(root, ".cargo/config.toml"), `[build]\nrustc=${JSON.stringify(compiler)}\n`);
+  delete env.RUSTC;
+  delete env.CARGO_BUILD_RUSTC;
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { compileWasm, metadata } from "./cargo.mjs";
+    import { writeNotices, verifyDistribution } from "./distribution.mjs";
+    const cargo = metadata();
+    assert.equal(cargo.rustc, process.argv[1]);
+    compileWasm(cargo);
+    const pack = metadata();
+    process.chdir("package");
+    process.env.PATH = "";
+    writeNotices(cargo);
+    verifyDistribution(".", pack);
+  `, compiler], { cwd: root, env, stdio: "pipe" });
+  assert.deepEqual(readFileSync(join(root, "package/dist/COPYRIGHT-library.html")),
+    readFileSync(join(sysroot, "share/doc/rust/COPYRIGHT-library.html")));
+});
+
+test("WASM compilation keeps Cargo's effective flags and remaps paths", t => {
+  const { root, env } = wasmFixture(t);
   writeFileSync(join(root, "src/lib.rs"), `
 #[cfg(not(kept))]
 compile_error!("lost configured flag");
@@ -33,11 +71,6 @@ compile_error!("incorrect Cargo flag precedence");
 pub extern "C" fn source() -> *const u8 { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/path.rs")).as_ptr() }
 `);
   writeFileSync(join(root, "path.rs"), "file!()");
-  const env = { ...process.env, CARGO_NET_OFFLINE: "true", CARGO_BUILD_JOBS: "1", CARGO_TARGET_DIR: join(root, "target") };
-  delete env.RUSTFLAGS;
-  delete env.CARGO_ENCODED_RUSTFLAGS;
-  delete env.CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS;
-  execFileSync("cargo", ["generate-lockfile"], { cwd: root, env });
   for (const [config, overrides] of [
     ['[build]\nrustflags=["--cfg","kept"]', {}],
     ['[build]\nrustflags="--cfg dropped"\n[target.wasm32-unknown-unknown]\nrustflags="--cfg kept"', {}],
