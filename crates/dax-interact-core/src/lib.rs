@@ -314,7 +314,7 @@ pub fn rewrite_value(dax: &str, request: &Value, schema: &Value) -> Result<Value
     Ok(run(&plan, &request, elapsed_ms(start)))
 }
 
-fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
+fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
     let start = Instant::now();
     let ast = &plan.ast;
     let mut diagnostics = list(&plan.analysis["diagnostics"]).to_vec();
@@ -429,10 +429,7 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
             text: String,
         }
 
-        let build = |subset: bool,
-                     trace: &mut Option<RewriteTrace<'a>>,
-                     sites: &mut usize|
-         -> Result<BuiltOutput, Refusal> {
+        let mut build = |filters: Vec<Filter>, subset: bool| -> Result<BuiltOutput, Refusal> {
             if let Some(t) = trace.as_mut() {
                 t.output = Some(if mode == Some("dualQuery") && subset {
                     "highlightDax"
@@ -441,13 +438,13 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
                 });
             }
             let mut w = Writer::new(plan, request, trace.as_mut());
-            let remaining = w.bind(filters.clone())?;
+            let remaining = w.bind(filters)?;
             w.inject(&remaining, if subset { &highlights } else { &[] })?;
             if mode == Some("singleQuery") {
                 w.pair(&highlights)?;
             }
             w.sort()?;
-            *sites += w.injected;
+            sites += w.injected;
             let text = w.render(None)?;
             Ok(BuiltOutput {
                 key_types: w.key_types,
@@ -458,12 +455,12 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
             })
         };
 
-        let mut first = build(mode == Some("highlightOnly"), &mut trace, &mut sites)?;
-        let second = if mode == Some("dualQuery") {
-            Some(build(true, &mut trace, &mut sites)?)
-        } else {
-            None
-        };
+        let no_filters = filters.is_empty();
+        let second_filters = (mode == Some("dualQuery")).then(|| filters.clone());
+        let mut first = build(filters, mode == Some("highlightOnly"))?;
+        let second = second_filters
+            .map(|filters| build(filters, true))
+            .transpose()?;
         let mut digest = Sha256::new();
         if second.is_some() {
             digest.update(format!("{}:", first.text.encode_utf16().count()));
@@ -521,7 +518,7 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
             if ast.child(eval, NodeKind::StartAtClause).is_some()
                 && cursor.is_null()
                 && list(&request["orderBy"]).is_empty()
-                && filters.is_empty()
+                && no_filters
                 && highlights.is_empty()
                 && plan.parameters.is_empty()
             {
