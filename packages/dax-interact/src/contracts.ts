@@ -52,6 +52,23 @@ export interface InteractiveQuery extends QueryConfig { dax: string; defaultDax?
 export function defineInteractiveQuery<const Q extends InteractiveQuery>(query: Q): Q { return query; }
 export type SortKey = ({ alias: string; column?: never } | { column: Field; alias?: never }) & { direction?: Direction };
 export interface Cursor { values: readonly Scalar[]; stateHash: string }
+export interface SlicerOptions {
+  field: Field;
+  key?: Field;
+  includeSelf?: boolean;
+  nonEmptyMeasure?: ModelMeasure;
+  search?: string;
+  includeBlank?: boolean;
+  pageSize?: number;
+  /** Exclusive cursor from the last row of the previous page. */
+  after?: Cursor;
+}
+export interface SlicerQuery {
+  dax: string;
+  stateHash: string;
+  /** Returned columns in order; use their values as the next cursor. */
+  cursorFields: Field[];
+}
 export interface InteractionRequest {
   /** Collect shareable planner decisions for this rewrite only. */
   explain?: boolean;

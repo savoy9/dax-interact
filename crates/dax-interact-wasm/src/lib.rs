@@ -71,6 +71,11 @@ impl WasmEngine {
         engine::rewrite(dax, request, schema.as_deref())
     }
 
+    #[wasm_bindgen(js_name = buildSlicerQuery)]
+    pub fn build_slicer_query(&self, options: &str, schema: Option<String>) -> String {
+        engine::build_slicer_query(options, schema.as_deref())
+    }
+
     #[wasm_bindgen(js_name = analyzeQuery)]
     pub fn analyze_query(
         &self,

@@ -7,6 +7,7 @@ mod model;
 mod parameters;
 mod schema_diff;
 mod schema_import;
+mod slicer;
 mod sorting;
 mod suggestions;
 mod writer;
@@ -23,6 +24,7 @@ pub use schema_diff::{check_failed, diff_schema};
 pub use schema_import::import_schema;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+pub use slicer::build_slicer_query;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
