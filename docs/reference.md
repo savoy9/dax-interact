@@ -33,6 +33,21 @@ Files are UTF-8 JSON. Rayfin's `table.columns` (`{name}`) and matching positiona
 
 Output is sorted, indented JSON on stdout unless `--output FILE` is supplied. Use `--output` to replace a file atomically; shell redirection can truncate it before the command runs. Missing fields, broken references, error or truncation markers, and inconsistent row counts fail with exit 2 and no schema. An unmarked, internally consistent subset cannot be distinguished from a complete result.
 
+### Compare model schemas
+
+Use `schema diff` in the native or Node CLI to check the same queries against two local snapshots. Pass one file or a directory of `.dax` files (searched recursively). As with `check`, `--config` applies to a single file only.
+
+```sh
+dax-interact schema diff old.json new.json queries
+dax-interact schema diff old.json new.json query.dax --config config.json --strict --json
+```
+
+The report lists added, removed and modified tables, columns, measures and relationships, plus changes to `caseSensitive` and `collation`. Array order does not matter. Names identify tables, table/name pairs identify members, and both endpoints identify relationships. A rename normally appears as a removal and an addition.
+
+Only queries whose tier or diagnostics change appear, in path order. `BREAK` means a query newly fails `check` or drops to a weaker tier (strongest first: `Canonical`, `Hybrid`, `Parameterized`, `Incompatible`). `--strict` counts warnings as failures on both sides. `CHANGE` covers other differences, including fixes and changed errors on an already incompatible query. Exit **1** if any query breaks, **0** otherwise, or **2** for usage or input errors. A clean diff does not prove that query results are unchanged.
+
+`--json` writes `{objects, queries, breaking}` to stdout. Each object change has `kind`, `change` (`added`, `removed`, `modified`), `old` and `new` metadata, with `null` for an absent object. Each query has `path`, `breaking`, and `old` and `new` results containing `tier` and the full `check` diagnostics. The top-level `breaking` flag is true if any query breaks.
+
 ## Integration
 
 Supply bindings at preparation, not on prepared rewrites. For one-shot calls use `client.rewrite(dax, request)` with optional `request.config`. The Rust core's `build_schema_from_info_views` takes four JSON strings of row arrays (tables, columns, relationships, measures), optionally wrapped in `table`/`rows`. Bracketed field names are accepted. Supply the model's `caseSensitive` flag explicitly; the SDK defaults to false. Without schema, analysis is syntax-only and successful engine rewrites report `degraded`.

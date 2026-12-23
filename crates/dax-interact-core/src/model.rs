@@ -1,6 +1,16 @@
 use crate::*;
 use std::collections::VecDeque;
 
+pub(crate) const SCHEMA_KEYS: &[(&str, &[&str])] = &[
+    ("tables", &["name"]),
+    ("columns", &["table", "name"]),
+    ("measures", &["table", "name"]),
+    (
+        "relationships",
+        &["fromTable", "fromColumn", "toTable", "toColumn"],
+    ),
+];
+
 pub fn known_data_type(ty: Option<&str>) -> Option<&str> {
     let ty = ty?;
     match ty.to_ascii_lowercase().as_str() {

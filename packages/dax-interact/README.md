@@ -28,6 +28,8 @@ npx dax-interact schema import --tables tables.json --columns columns.json --rel
 
 Refresh a stale cache separately with `npx fabric-app-semantic-model-tools query-schema --alias sales --refresh` (replace `sales` with the connector alias). Check that refresh succeeded before importing. See [schema import](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#import-a-model-schema) for the Rayfin export commands and required fields.
 
+Run `npx dax-interact schema diff old.json new.json queries --json` to [compare model schemas](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#compare-model-schemas) against one file or a directory. Omit `--json` for text. Exit 1 means at least one query newly fails `check` or drops to a weaker tier. Add `--strict` to count warnings as failures.
+
 ## Browser, worker and Node setup
 
 Import the SDK directly from a page, module worker or Node. Vite 6–8 require no plugin, public directory or special CORS credentials. Deploy the full build under the configured base. For unbundled ESM, keep the single `.wasm` file adjacent to the generated JavaScript.

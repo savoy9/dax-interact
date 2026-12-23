@@ -1,4 +1,6 @@
-use dax_interact_core::{PreparedQueryRegistry, analyze_query, request_fields, rewrite};
+use dax_interact_core::{
+    PreparedQueryRegistry, analyze_query, check_failed, diff_schema, request_fields, rewrite,
+};
 use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::BTreeMap,
@@ -11,7 +13,8 @@ use std::{
 mod schema;
 
 const USAGE: &str = "Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]
-       dax-interact schema import --tables FILE --columns FILE --relationships FILE --measures FILE --case-sensitive true|false [--output FILE]";
+       dax-interact schema import --tables FILE --columns FILE --relationships FILE --measures FILE --case-sensitive true|false [--output FILE]
+       dax-interact schema diff OLD NEW PATH [--config FILE] [--strict] [--json]";
 
 fn main() -> ExitCode {
     match run() {
@@ -26,21 +29,32 @@ fn main() -> ExitCode {
 fn run() -> Result<u8, String> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(USAGE)?;
-    let command = command.as_str();
-    if command == "schema" {
-        return schema::run(args);
-    }
-    if !matches!(command, "check" | "rewrite" | "bench") {
+    let diff = match command.as_str() {
+        "schema" => match args.next().as_deref() {
+            Some("import") => return schema::import(args),
+            Some("diff") => Some((args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?)),
+            _ => return Err(USAGE.into()),
+        },
+        "check" | "rewrite" | "bench" => None,
+        _ => return Err(USAGE.into()),
+    };
+    let checking = command == "check" || diff.is_some();
+    let path = args.next().ok_or(USAGE)?;
+    if let Some((old, new)) = &diff
+        && [old, new, &path]
+            .iter()
+            .any(|p| p.is_empty() || p.starts_with("--"))
+    {
         return Err(USAGE.into());
     }
-    let path = args.next().ok_or(USAGE)?;
     let mut options = BTreeMap::new();
     while let Some(key) = args.next() {
         let value = match key.as_str() {
             "--json" => Some(String::new()),
-            "--strict" if command == "check" => Some(String::new()),
-            "--config" | "--schema" => args.next(),
-            "--request" if command != "check" => args.next(),
+            "--strict" if checking => Some(String::new()),
+            "--config" => args.next(),
+            "--schema" if diff.is_none() => args.next(),
+            "--request" if !checking => args.next(),
             "--iterations" if command == "bench" => args.next(),
             _ => None,
         }
@@ -58,14 +72,26 @@ fn run() -> Result<u8, String> {
     let schema = document("--schema")?;
     let schema = schema.as_deref().map(RawValue::get);
     let config = document("--config")?;
-    if command == "check" {
-        return check(
-            &path,
-            config.as_deref().map(RawValue::get),
-            schema,
-            json,
-            options.contains_key("--strict"),
-        );
+    if checking {
+        let config = config.as_deref().map(RawValue::get);
+        let strict = options.contains_key("--strict");
+        let paths = query_paths(&path, config)?;
+        if let Some((old, new)) = diff {
+            let (breaking, output) = diff_schema(
+                &read(&old)?,
+                &read(&new)?,
+                paths
+                    .into_iter()
+                    .map(|path| read(&path).map(|dax| (path, dax)))
+                    .collect::<Result<_, _>>()?,
+                config,
+                strict,
+                json,
+            )?;
+            println!("{output}");
+            return Ok(u8::from(breaking));
+        }
+        return check(paths, config, schema, json, strict);
     }
 
     let file = options.get("--request").ok_or("--request is required.")?;
@@ -210,13 +236,7 @@ fn collect_queries(
     Ok(())
 }
 
-fn check(
-    path: &str,
-    config: Option<&str>,
-    schema: Option<&str>,
-    json: bool,
-    strict: bool,
-) -> Result<u8, String> {
+fn query_paths(path: &str, config: Option<&str>) -> Result<Vec<String>, String> {
     let mut paths = Vec::new();
     if Path::new(path).is_dir() {
         if config.is_some() {
@@ -231,17 +251,21 @@ fn check(
     } else {
         paths.push(path.to_owned());
     }
+    Ok(paths)
+}
+
+fn check(
+    paths: Vec<String>,
+    config: Option<&str>,
+    schema: Option<&str>,
+    json: bool,
+    strict: bool,
+) -> Result<u8, String> {
     let mut results = Vec::new();
     let mut failed = false;
     for path in paths {
         let analysis = decode(&analyze_query(&read(&path)?, config, schema))?;
-        failed |= analysis["tier"] == "Incompatible"
-            || strict
-                && analysis["diagnostics"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|d| d["severity"] == "warning");
+        failed |= check_failed(&analysis, strict);
         results.push(json!({"path":path,"analysis":analysis}));
     }
     if json {
