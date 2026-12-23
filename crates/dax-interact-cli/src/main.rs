@@ -2,18 +2,14 @@ use dax_interact_core::{
     PreparedQueryRegistry, analyze_query, check_failed, diff_schema, request_fields, rewrite,
 };
 use serde_json::{Value, json, value::RawValue};
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    time::Instant,
-};
+use std::{collections::BTreeMap, env, fs, process::ExitCode, time::Instant};
 
 mod explain;
+mod project;
 mod schema;
 
-const USAGE: &str = "Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]
+const USAGE: &str = "Usage: dax-interact check [PATH] [--config FILE] [--schema FILE] [--strict] [--json]
+       dax-interact rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--json] [--iterations N]
        dax-interact explain CODE [--json]
        dax-interact schema import --tables FILE --columns FILE --relationships FILE --measures FILE --case-sensitive true|false [--output FILE]
        dax-interact schema diff OLD NEW PATH [--config FILE] [--strict] [--json]";
@@ -42,14 +38,20 @@ fn run() -> Result<u8, String> {
         _ => return Err(USAGE.into()),
     };
     let checking = command == "check" || diff.is_some();
-    let path = args.next().ok_or(USAGE)?;
-    if let Some((old, new)) = &diff
-        && [old, new, &path]
-            .iter()
-            .any(|p| p.is_empty() || p.starts_with("--"))
-    {
-        return Err(USAGE.into());
-    }
+    let mut args = args.peekable();
+    let path = if command == "check" {
+        args.next_if(|arg| !arg.starts_with("--"))
+    } else {
+        let path = args.next().ok_or(USAGE)?;
+        if let Some((old, new)) = &diff
+            && [old, new, &path]
+                .iter()
+                .any(|p| p.is_empty() || p.starts_with("--"))
+        {
+            return Err(USAGE.into());
+        }
+        Some(path)
+    };
     let mut options = BTreeMap::new();
     while let Some(key) = args.next() {
         let value = match key.as_str() {
@@ -78,8 +80,8 @@ fn run() -> Result<u8, String> {
     if checking {
         let config = config.as_deref().map(RawValue::get);
         let strict = options.contains_key("--strict");
-        let paths = query_paths(&path, config)?;
         if let Some((old, new)) = diff {
+            let paths = project::query_paths(path.as_deref().ok_or(USAGE)?, config.is_some())?;
             let (breaking, output) = diff_schema(
                 &read(&old)?,
                 &read(&new)?,
@@ -94,9 +96,10 @@ fn run() -> Result<u8, String> {
             println!("{output}");
             return Ok(u8::from(breaking));
         }
-        return check(paths, config, schema, json, strict);
+        return check(path.as_deref(), config, schema, json, strict);
     }
 
+    let path = path.ok_or(USAGE)?;
     let file = options.get("--request").ok_or("--request is required.")?;
     let mut request = request_fields(&read(file)?).map_err(|e| format!("{file}: {e}"))?;
     let embedded = request.remove("config").filter(|v| v.get() != "null");
@@ -143,7 +146,10 @@ fn run() -> Result<u8, String> {
 }
 
 fn read(path: &str) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("File not found: {path}"),
+        _ => format!("{path}: {e}"),
+    })?;
     // File.ReadAllText defaults to UTF-8 and replaces malformed sequences, even after a BOM.
     Ok(match bytes.as_slice() {
         [0xff, 0xfe, 0, 0, rest @ ..] | [0, 0, 0xfe, 0xff, rest @ ..] => {
@@ -214,64 +220,31 @@ fn diagnostics(result: &Value) {
     }
 }
 
-fn collect_queries(
-    dir: &Path,
-    paths: &mut Vec<String>,
-    ancestors: &mut Vec<PathBuf>,
-) -> std::io::Result<()> {
-    // Preserve each visible alias, but never follow a link back into its own ancestry.
-    let target = dir.canonicalize()?;
-    if ancestors.contains(&target) {
-        return Ok(());
-    }
-    ancestors.push(target);
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_queries(&path, paths, ancestors)?;
-        } else if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext == "dax" || cfg!(windows) && ext.eq_ignore_ascii_case("dax"))
-        {
-            paths.push(path.to_string_lossy().into_owned());
-        }
-    }
-    ancestors.pop();
-    Ok(())
-}
-
-fn query_paths(path: &str, config: Option<&str>) -> Result<Vec<String>, String> {
-    let mut paths = Vec::new();
-    if Path::new(path).is_dir() {
-        if config.is_some() {
-            return Err("--config applies to a single query file, not a directory.".into());
-        }
-        collect_queries(Path::new(path), &mut paths, &mut Vec::new())
-            .map_err(|e| format!("{path}: {e}"))?;
-        if paths.is_empty() {
-            return Err("No .dax files found.".into());
-        }
-        paths.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    } else {
-        paths.push(path.to_owned());
-    }
-    Ok(paths)
-}
-
 fn check(
-    paths: Vec<String>,
+    path: Option<&str>,
     config: Option<&str>,
     schema: Option<&str>,
     json: bool,
     strict: bool,
 ) -> Result<u8, String> {
+    let queries = project::queries(path, config.is_some())?;
+    let mut schemas = BTreeMap::new();
     let mut results = Vec::new();
     let mut failed = false;
-    for path in paths {
+    for query in queries {
+        let path = query.path;
+        let schema = match (schema, query.schema) {
+            (None, Some(file)) => {
+                if !schemas.contains_key(&file) {
+                    schemas.insert(file.clone(), read(&file)?);
+                }
+                Some(schemas[&file].as_str())
+            }
+            _ => schema,
+        };
+        let config = config.or(query.config.as_deref());
         let analysis = decode(&analyze_query(&read(&path)?, config, schema))?;
-        failed |= check_failed(&analysis, strict);
+        failed |= check_failed(&analysis, strict || query.strict);
         results.push(json!({"path":path,"analysis":analysis}));
     }
     if json {
