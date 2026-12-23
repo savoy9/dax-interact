@@ -254,6 +254,25 @@ fn untyped_cursor_fields_use_authored_hints_even_when_the_key_is_the_sort_column
 }
 
 #[test]
+fn native_currency_cursors_preserve_distinct_exact_digits() {
+    let mut schema = date_model();
+    schema["columns"][2]["dataType"] = "Currency".into();
+    let mut options = json!({"field":{"table":"T","column":"X"}});
+    let first = page(&options, &schema);
+    for digits in ["900719925474.0992", "900719925474.0993"] {
+        let value: Value = serde_json::from_str(digits).unwrap();
+        options["after"] = json!({"stateHash":first["stateHash"],"values":[value]});
+        let next = page(&options, &schema);
+        assert!(
+            next["dax"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("'T'[X] > {digits}"))
+        );
+    }
+}
+
+#[test]
 fn cursor_values_must_match_each_ordered_type() {
     for (ty, valid, invalid) in [
         ("Integer", json!(17), json!("oops")),

@@ -35,6 +35,33 @@ test("slicer options preserve a Fabric match-none filter and reject invalid curs
   } finally { client.dispose(); unhydrated.dispose(); }
 });
 
+test("slicer cursors reject lossy Currency values in sort, display and key order", async () => {
+  const table = "Prices";
+  const client = new DaxClient({ schema: { tables: [{ name: table }], measures: [], relationships: [],
+    columns: [
+      { table, name: "Sort", dataType: "Currency" },
+      { table, name: "Display", dataType: "Currency", sortByColumn: "Sort" },
+      { table, name: "Key", dataType: "Currency" },
+      { table, name: "Other", dataType: "Double" },
+    ] } });
+  try {
+    const options = { field: { table, column: "Display" }, key: { table, column: "Key" } };
+    const { stateHash } = await client.buildSlicerQuery(options);
+    const seek = values => client.buildSlicerQuery({ ...options, after: { stateHash, values } });
+    const boundary = await seek([null, 900719925474.0991, -900719925474.0991]);
+    assert.match(boundary.dax, /'Prices'\[Display\] > 900719925474\.0991/);
+    assert.match(boundary.dax, /'Prices'\[Key\] > -900719925474\.0991/);
+    for (const values of [[900719925474.0992, 1, 2], [1, 900719925474.0993, 2], [1, 2, -900719925474.0992],
+      [1, 2, 900719925475], [1, 2, 549755813888.0003]]) {
+      await assert.rejects(seek(values), /DAXR2031_CURSOR: .*Currency/);
+    }
+    const field = { table, column: "Other" };
+    const first = await client.buildSlicerQuery({ field });
+    const next = await client.buildSlicerQuery({ field, after: { stateHash: first.stateHash, values: [900719925474.0992] } });
+    assert.match(next.dax, /'Prices'\[Other\] > 900719925474\.0992/);
+  } finally { client.dispose(); }
+});
+
 const parameterized = defineInteractiveQuery({
   dax: `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Account'[Account Type]))`,
   parameters: { Types: { kind: "filterValues", column: fields.type, default: ["Retail"], onEmpty: "useDefault" } },
