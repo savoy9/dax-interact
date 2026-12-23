@@ -8,8 +8,8 @@ export function installPacked(root) {
     { cwd, encoding: "utf8" });
   const [pack] = JSON.parse(npm(process.cwd(), "pack", "--json", "--pack-destination", root));
   const modules = ["build", "bypass", "cli", "contracts", "dax_interact_wasm", "engine", "fabric",
-    "highlights", "index", "json", "react", "runtime", "schema-import", "target", "verification", "verification-fabric"];
-  const expected = ["LICENSE", "README.md", "package.json", "dist/dax_interact_wasm_bg.wasm",
+    "highlights", "index", "json", "project", "react", "runtime", "schema-import", "target", "verification", "verification-fabric"];
+  const expected = ["LICENSE", "README.md", "package.json", "dax-interact.config.schema.json", "dist/dax_interact_wasm_bg.wasm",
     "dist/THIRD-PARTY-NOTICES.txt", "dist/COPYRIGHT-library.html", "dist/diagnostics.json",
     "dist/dax_interact_wasm_bg.wasm.d.ts", ...modules.flatMap(name => [`dist/${name}.js`, `dist/${name}.d.ts`])];
   assert.deepEqual(pack.files.map(file => file.path).sort(), expected.sort());

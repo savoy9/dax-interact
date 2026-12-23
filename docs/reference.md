@@ -4,7 +4,37 @@ Interaction requests and rewrite behavior. See the [README](../README.md) for an
 
 ## CLI
 
-`check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. `check`, `rewrite` and `bench` accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
+`check` accepts a file, a recursive directory or, in a configured project, no path. `--strict` fails on warnings as well as incompatibility. `check`, `rewrite` and `bench` accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
+
+### Project configuration
+
+Both CLIs search upward from the working directory for the nearest `dax-interact.config.json`. They never merge parent files. Project paths are relative to that file, not to the shell. For example:
+
+```json
+{
+  "$schema": "./node_modules/dax-interact/dax-interact.config.schema.json",
+  "version": 1,
+  "include": ["src/queries/**/*.dax"],
+  "exclude": ["src/queries/archive/**"],
+  "schema": "models/sales.json",
+  "models": { "stock": { "schema": "models/inventory.json" } },
+  "strict": true,
+  "queries": {
+    "src/queries/inventory/*.dax": { "model": "stock" },
+    "src/queries/inventory/top.dax": {
+      "parameters": { "TopCount": { "kind": "scalar", "default": 10 } }
+    }
+  }
+}
+```
+
+`dax-interact check --json` checks all selected queries and reports absolute paths. `check src/queries/inventory` restricts analysis to that folder, but validates declarations against the full project. `check file.dax` checks that file even outside the include set or inside an excluded folder, without requiring unrelated declarations to match. Without a project, supply a file or directory as before. `rewrite` and `bench` do not discover projects.
+
+Use `/` in project-relative patterns. `*` and `?` match within a path segment, `[abc]` matches a character, and `**` spans zero or more directories. Matching is case-insensitive on Windows. `include` defaults to `["**/*.dax"]`; `exclude` subtracts files. A bulk check fails with exit 2 on an unmatched include, a `queries` entry with no selected files, or an empty selection. Exclusions need not match. Unknown keys, duplicate keys, unknown model names, conflicting settings and missing input files also fail with exit 2. See the [JSON Schema](../packages/dax-interact/dax-interact.config.schema.json).
+
+Settings apply in order: project defaults (`schema`, `strict`, `parameters`), matching `queries` globs, exact file entries, then explicit options. Each named model selects **one** schema instead of the default; no model is inferred from DAX and no execution routing is performed. Omit the schema for syntax-only analysis. Ordinary queries need no entry. Parameter maps combine by case-insensitive name, replacing the entire typed binding for an overridden name. Same-priority declarations may agree or set different fields, but cannot disagree on a model, strictness or binding.
+
+`--schema` overrides all selected schemas, `--strict` forces strictness on, and `--config` replaces the entire parameter configuration for one explicit file. CLI paths are relative to the working directory. In Node build tools, `await resolveProject(root, { strict, schema })` from `dax-interact/build` discovers upward from the supplied root (for example, a Vite root). Both overrides are optional; an explicit schema path is relative to `root`. Each result has an absolute `path`, optional absolute `schema`, `strict` and optional `config` (query configuration JSON text, preserving large numeric defaults). Resolution does not run analysis or load the schemas.
 
 ### Explain a diagnostic
 

@@ -1,0 +1,407 @@
+use crate::{contracts, filters, key, model::Model, parameters};
+use glob::{MatchOptions, Pattern};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+// Optional settings may be absent, but null must not silently inherit a value.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(de: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
+type Parameters = BTreeMap<String, Value>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    #[serde(rename = "$schema", default, deserialize_with = "present")]
+    _schema_uri: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    version: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    include: Option<Vec<String>>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    schema: Option<String>,
+    #[serde(default)]
+    models: BTreeMap<String, NamedModel>,
+    #[serde(default)]
+    strict: bool,
+    #[serde(default)]
+    parameters: Parameters,
+    #[serde(default)]
+    queries: BTreeMap<String, Settings>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedModel {
+    schema: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    #[serde(default, deserialize_with = "present")]
+    model: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    strict: Option<bool>,
+    #[serde(default)]
+    parameters: Parameters,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectQuery {
+    pub path: String,
+    pub schema: Option<String>,
+    pub strict: bool,
+    // Keep parameter defaults in JSON text across the JS boundary.
+    pub config: Option<String>,
+}
+
+fn field(value: &Value) -> bool {
+    ["table", "column"]
+        .iter()
+        .all(|k| value[k].as_str().is_some_and(|s| !s.trim().is_empty()))
+        && value.get("dataType").is_none_or(Value::is_string)
+}
+
+fn validate_binding(binding: &Value) -> Result<(), String> {
+    contracts::validate_contract(binding, "binding")?;
+    let kind = binding["kind"].as_str();
+    if !matches!(
+        kind,
+        Some("scalar" | "filterValues" | "filterSlot" | "filterTable")
+    ) || binding
+        .get("onEmpty")
+        .is_some_and(|v| !matches!(v.as_str(), Some("elide" | "error" | "useDefault")))
+    {
+        return Err("Invalid kind or onEmpty.".into());
+    }
+    let width = match (binding.get("column"), binding.get("columns")) {
+        (Some(f), None) if field(f) => 1,
+        (None, Some(Value::Array(fs)))
+            if kind != Some("scalar") && !fs.is_empty() && fs.iter().all(field) =>
+        {
+            fs.len()
+        }
+        (None, None) if kind != Some("filterValues") => 0,
+        _ => return Err("Invalid binding fields.".into()),
+    };
+    let scalar = |v: &Value| !v.is_array() && !v.is_object();
+    match binding.get("default") {
+        None => Ok(()),
+        Some(v) if kind == Some("scalar") && scalar(v) => Ok(()),
+        Some(Value::Array(rows))
+            if kind != Some("scalar")
+                && rows.iter().all(|row| {
+                    row.as_array().map_or_else(
+                        || width == 1 && scalar(row),
+                        |tuple| width > 0 && tuple.len() == width && tuple.iter().all(scalar),
+                    )
+                }) =>
+        {
+            Ok(())
+        }
+        Some(v) if matches!(kind, Some("filterSlot" | "filterTable")) && v.is_object() => {
+            contracts::validate_contract(v, "predicate")?;
+            let fields = filters::fields(v);
+            if fields.is_empty() || !fields.iter().all(field) {
+                return Err("A predicate default requires valid fields.".into());
+            }
+            if parameters::empty(v) {
+                return Ok(());
+            }
+            if width != 0 && width != fields.len() {
+                return Err("Default predicate width must match the binding.".into());
+            }
+            filters::compile(&Model::new(&Value::Null)?, v, None, None)
+                .map(|_| ())
+                .map_err(|e| e.message)
+        }
+        _ => Err("Invalid binding default.".into()),
+    }
+}
+
+fn validate_parameters(source: &str, values: &Parameters) -> Result<(), String> {
+    let mut names = BTreeSet::new();
+    for (name, binding) in values {
+        if name.trim().is_empty() || !names.insert(key(name)) {
+            return Err(format!("{source}: empty or duplicate parameter '{name}'."));
+        }
+        validate_binding(binding).map_err(|e| format!("{source}: parameter @{name}: {e}"))?;
+    }
+    Ok(())
+}
+
+struct Selector {
+    pattern: Pattern,
+    matched: bool,
+}
+
+impl Selector {
+    fn new(source: &str) -> Result<Self, String> {
+        let path = source.strip_prefix("./").unwrap_or(source);
+        if path.contains('\\')
+            || path.contains(':')
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(format!("Expected a project-relative pattern: '{source}'."));
+        }
+        let pattern = Pattern::new(path).map_err(|e| format!("Invalid pattern '{source}': {e}"))?;
+        Ok(Self {
+            pattern,
+            matched: false,
+        })
+    }
+
+    fn matches(&mut self, path: &str, options: MatchOptions) -> bool {
+        let matched = self.pattern.matches_with(path, options);
+        self.matched |= matched;
+        matched
+    }
+}
+
+#[derive(Default)]
+struct Layer<'a> {
+    model: Option<&'a str>,
+    strict: Option<bool>,
+    parameters: BTreeMap<String, (&'a str, &'a Value)>,
+}
+
+impl<'a> Layer<'a> {
+    fn merge(&mut self, other: &'a Settings, path: &str, source: &str) -> Result<(), String> {
+        let conflict =
+            |name: &str| format!("{path}: conflicting {name} declarations at '{source}'.");
+        if let Some(model) = other.model.as_deref()
+            && self
+                .model
+                .replace(model)
+                .is_some_and(|previous| previous != model)
+        {
+            return Err(conflict("model"));
+        }
+        if let Some(strict) = other.strict
+            && self
+                .strict
+                .replace(strict)
+                .is_some_and(|previous| previous != strict)
+        {
+            return Err(conflict("strict"));
+        }
+        for (name, binding) in &other.parameters {
+            if self
+                .parameters
+                .insert(key(name), (name, binding))
+                .is_some_and(|(_, previous)| previous != binding)
+            {
+                return Err(conflict(&format!("parameter @{name}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve an inventory of slash-separated, project-relative query paths. Explicit
+/// files bypass discovery filters and don't require a full project inventory.
+pub fn resolve_project(
+    raw: &str,
+    paths: &[String],
+    explicit_file: bool,
+    windows: bool,
+) -> Result<Vec<ProjectQuery>, String> {
+    let document = contracts::read_metadata(raw).map_err(|e| e.to_string())?;
+    // Serde's derived struct reader also accepts positional arrays.
+    if !document.is_object() {
+        return Err("Expected a project object.".into());
+    }
+    for section in ["models", "queries"] {
+        if let Some(entries) = document[section].as_object() {
+            for (name, entry) in entries {
+                if !entry.is_object() {
+                    return Err(format!("Expected an object for {section}['{name}']."));
+                }
+            }
+        }
+    }
+    let project: Project = serde_json::from_value(document).map_err(|e| e.to_string())?;
+    if project.version.is_some_and(|v| v != 1) {
+        return Err("Expected project version 1.".into());
+    }
+    if project.schema.as_ref().is_some_and(|s| s.trim().is_empty())
+        || project
+            .models
+            .iter()
+            .any(|(name, m)| name.trim().is_empty() || m.schema.trim().is_empty())
+    {
+        return Err("Model names and schema paths must not be empty.".into());
+    }
+    let selectors = |items: Vec<String>| {
+        items
+            .iter()
+            .map(|s| Selector::new(s))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let mut include = selectors(project.include.unwrap_or_else(|| vec!["**/*.dax".into()]))?;
+    if include.is_empty() {
+        return Err("Expected at least one include pattern.".into());
+    }
+    let mut exclude = selectors(project.exclude)?;
+    validate_parameters("project", &project.parameters)?;
+    let defaults: BTreeMap<_, _> = project
+        .parameters
+        .iter()
+        .map(|(k, v)| (key(k), (k.as_str(), v)))
+        .collect();
+    let mut rules = Vec::new();
+    for (source, settings) in project.queries {
+        if let Some(name) = &settings.model
+            && !project.models.contains_key(name)
+        {
+            return Err(format!("{source}: unknown model '{name}'."));
+        }
+        validate_parameters(&source, &settings.parameters)?;
+        rules.push((Selector::new(&source)?, settings));
+    }
+    let options = MatchOptions {
+        case_sensitive: !windows,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+    let mut result = Vec::new();
+    for path in paths {
+        if !explicit_file {
+            let mut included = false;
+            for selector in &mut include {
+                included |= selector.matches(path, options);
+            }
+            if !included || exclude.iter_mut().any(|s| s.matches(path, options)) {
+                continue;
+            }
+        }
+        let mut group = Layer::default();
+        let mut exact = Layer::default();
+        for (selector, settings) in &mut rules {
+            if selector.matches(path, options) {
+                let source = selector.pattern.as_str();
+                let layer = if source.contains(['*', '?', '[']) {
+                    &mut group
+                } else {
+                    &mut exact
+                };
+                layer.merge(settings, path, source)?;
+            }
+        }
+        let schema = exact
+            .model
+            .or(group.model)
+            .map(|name| &project.models[name].schema)
+            .or(project.schema.as_ref());
+        let mut parameters = defaults.clone();
+        parameters.extend(group.parameters);
+        parameters.extend(exact.parameters);
+        result.push(ProjectQuery {
+            path: path.clone(),
+            schema: schema.cloned(),
+            strict: exact.strict.or(group.strict).unwrap_or(project.strict),
+            config: (!parameters.is_empty()).then(|| {
+                let bindings: BTreeMap<_, _> = parameters.into_values().collect();
+                json!({ "parameters": bindings }).to_string()
+            }),
+        });
+    }
+    if !explicit_file {
+        for selector in include.iter().chain(rules.iter().map(|(s, _)| s)) {
+            if !selector.matched {
+                return Err(format!(
+                    "No .dax files matched '{}'.",
+                    selector.pattern.as_str()
+                ));
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layers_override_individual_settings_without_rewriting_numeric_defaults() {
+        let raw = r#"{
+            "schema":"base.json", "strict":true, "models":{"other":{"schema":"other.json"}},
+            "parameters":{"Region":{"kind":"scalar","default":"North"}},
+            "queries":{
+                "reports/**/*.dax":{"model":"other","parameters":{"N":{"kind":"scalar","default":2}}},
+                "**/q.dax":{"strict":false},
+                "./reports/q.dax":{"parameters":{"n":{"kind":"scalar","default":9007199254740993}}}
+            }
+        }"#;
+        let files = [
+            "q.dax".into(),
+            "reports/q.dax".into(),
+            "reports/sub/r.dax".into(),
+        ];
+        let result = resolve_project(raw, &files, false, false).unwrap();
+        assert_eq!(result[0].schema.as_deref(), Some("base.json"));
+        assert!(!result[0].strict);
+        assert_eq!(result[1].schema.as_deref(), Some("other.json"));
+        assert!(!result[1].strict);
+        let cfg: Value = serde_json::from_str(result[1].config.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            cfg["parameters"],
+            json!({
+                "Region":{"kind":"scalar","default":"North"},
+                "n":{"kind":"scalar","default":9007199254740993_u64}
+            })
+        );
+        assert!(result[2].strict);
+    }
+
+    #[test]
+    fn invalid_settings_are_rejected_even_when_not_selected() {
+        for invalid in [
+            r#"[]"#,
+            r#"{"models":{"m":["m.json"]}}"#,
+            r#"{"queries":{"other.dax":[]}}"#,
+            r#"{"typo":1}"#,
+            r#"{"version":2}"#,
+            r#"{"strict":true,"strict":false}"#,
+            r#"{"include":["../outside/**"]}"#,
+            r#"{"queries":{"other.dax":{"model":"missing"}}}"#,
+            r#"{"queries":{"other.dax":{"strict":null}}}"#,
+            r#"{"queries":{"other.dax":{"strcit":true}}}"#,
+            r#"{"models":{"m":{"schema":"m.json","route":"other"}}}"#,
+            r#"{"parameters":{"N":{"kind":"scalar","default":[]}}}"#,
+            r#"{"parameters":{"N":{"kind":"filterValues","column":{"table":"T","column":"C","typo":0}}}}"#,
+            r#"{"parameters":{"N":{"kind":"scalar"},"n":{"kind":"scalar"}}}"#,
+            r#"{"parameters":{"N":{"kind":"filterSlot","default":{"kind":"set","typo":1}}}}"#,
+            r#"{"parameters":{"N":{"kind":"filterTable","default":{"kind":"set"}}}}"#,
+        ] {
+            assert!(
+                resolve_project(invalid, &["q.dax".into()], true, false).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn equal_priority_conflicts_do_not_depend_on_order_or_higher_overrides() {
+        for queries in [
+            json!({"*.dax":{"strict":true}, "q.*":{"strict":false}, "q.dax":{"strict":false}}),
+            json!({"q.dax":{"strict":true}, "./q.dax":{"strict":false}}),
+            json!({"*.dax":{"parameters":{"N":{"kind":"scalar"}}}, "q.*":{"parameters":{"n":{"kind":"filterSlot"}}}}),
+        ] {
+            let err = resolve_project(
+                &json!({"queries":queries}).to_string(),
+                &["q.dax".into()],
+                false,
+                false,
+            )
+            .unwrap_err();
+            assert!(err.contains("q.dax: conflicting"), "{err}");
+        }
+    }
+}
