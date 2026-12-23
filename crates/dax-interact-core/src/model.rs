@@ -2,6 +2,16 @@ use crate::*;
 use dax_core::{quote_bracketed_name, quote_table_name};
 use std::collections::VecDeque;
 
+pub(crate) const SCHEMA_KEYS: &[(&str, &[&str])] = &[
+    ("tables", &["name"]),
+    ("columns", &["table", "name"]),
+    ("measures", &["table", "name"]),
+    (
+        "relationships",
+        &["fromTable", "fromColumn", "toTable", "toColumn"],
+    ),
+];
+
 pub fn known_data_type(ty: Option<&str>) -> Option<&str> {
     let ty = ty?;
     match ty.to_ascii_lowercase().as_str() {
@@ -113,6 +123,14 @@ impl Model {
         list(&self.schema["columns"])
             .iter()
             .find(|c| same(&c["table"], table) && same(&c["name"], column))
+    }
+
+    pub fn unique_column(&self, table: &str, column: &str) -> Option<&Value> {
+        let mut matches = list(&self.schema["columns"])
+            .iter()
+            .filter(|c| same(&c["table"], table) && same(&c["name"], column));
+        let found = matches.next()?;
+        (matches.next().is_none() && !self.is_measure(column, Some(table))).then_some(found)
     }
 
     pub fn is_measure(&self, name: &str, table: Option<&str>) -> bool {

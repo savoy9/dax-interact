@@ -63,6 +63,48 @@ test("strict check locates only real Rayfin filter comments and leaves the templ
   assert.match(cli(1, "check", file, "--strict").stderr, /DAXR3001_SCHEMA_UNAVAILABLE/);
 });
 
+test("schema diff reports a new warning and only breaks strict checks", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-diff-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const old = join(root, "old.json"), next = join(root, "new.json"), file = join(root, "query.dax");
+  const model = {
+    tables: [{ name: "T" }, { name: "U" }], measures: [],
+    columns: [{ table: "T", name: "K" }, { table: "U", name: "K" }],
+    relationships: [{ fromTable: "T", fromColumn: "K", toTable: "U", toColumn: "K", isActive: true }],
+  };
+  writeFileSync(old, JSON.stringify(model));
+  model.relationships[0].isActive = false;
+  writeFileSync(next, JSON.stringify(model));
+  writeFileSync(file, `EVALUATE ROW("Share", DIVIDE(COUNTROWS('T'), COUNTROWS(ALL('U'))))`);
+  const diff = ["schema", "diff", old, next, root];
+  for (const strict of [false, true]) {
+    const args = [...diff, "--json", ...(strict ? ["--strict"] : [])];
+    const status = strict ? 1 : 0;
+    const { stdout, stderr } = cli(status, ...args);
+    assert.equal(stderr, "");
+    const report = JSON.parse(stdout);
+    assert.equal(report.breaking, strict);
+    assert.equal(report.objects[0].kind, "relationship");
+    assert.equal(report.objects[0].new.isActive, false);
+    assert.equal(report.queries[0].path, file);
+    assert.equal(report.queries[0].breaking, strict);
+    assert.equal(report.queries[0].old.tier, report.queries[0].new.tier);
+    assert.ok(report.queries[0].new.diagnostics.some(d => d.code === "DAXR3010_FILTER_RESET"));
+    if (process.env.DAX_INTERACT_CLI) {
+      const native = spawnSync(process.env.DAX_INTERACT_CLI, args, { encoding: "utf8" });
+      assert.equal(native.status, status, native.stderr || native.stdout);
+      assert.deepEqual(JSON.parse(native.stdout), report);
+    }
+  }
+  assert.match(cli(1, ...diff, "--strict").stdout, /BREAK .*query\.dax: Canonical -> Canonical/);
+  assert.deepEqual(JSON.parse(cli(0, "schema", "diff", old, old, file, "--json").stdout),
+    { objects: [], queries: [], breaking: false });
+  cli(2, ...diff, "--schema", old);
+  cli(2, ...diff, "--config", old);
+  writeFileSync(next, "null");
+  assert.equal(cli(2, ...diff, "--json").stdout, "");
+});
+
 test("check keeps relative directory prefixes and follows platform extension matching", t => {
   const root = mkdtempSync("dax-cli-");
   t.after(() => rmSync(root, { recursive: true, force: true }));

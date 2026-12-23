@@ -1,6 +1,6 @@
-import type { BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, TimingMetrics } from "./contracts.js";
+import type { BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, SlicerOptions, SlicerQuery, TimingMetrics } from "./contracts.js";
 import { canBypass } from "./bypass.js";
-import { configJson, requestJson, schemaJson } from "./json.js";
+import { configJson, requestJson, schemaJson, slicerJson } from "./json.js";
 import { createEngine } from "./engine.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 const now = () => performance.now();
@@ -264,6 +264,13 @@ export class DaxClient {
     this.checkOpen();
     const q = template(query);
     return decode<BindingSuggestions>(bridge.suggestBindings(q.dax, config(q), this.schema));
+  }
+
+  /** Build one page of options using only the request's filters. Requires a schema. */
+  async buildSlicerQuery(options: SlicerOptions, request: InteractionRequest = {}): Promise<SlicerQuery> {
+    const bridge = await this.ready(metrics());
+    this.checkOpen();
+    return decode<SlicerQuery>(bridge.buildSlicerQuery(project(() => slicerJson(options, request)), this.schema));
   }
 
   dispose() {
