@@ -406,6 +406,50 @@ test("FILTER preserves the result alias and intersects ALL keys before SELECTCOL
   }
 });
 
+test("prepared date windows intersect keys before projection and preserve rolling context", async () => {
+  const day = { table: "Calendar", column: "Day", dataType: "Date" };
+  const model = {
+    tables: [{ name: "Calendar" }], relationships: [],
+    columns: [{ table: "Calendar", name: "Day", dataType: "Date" }, { table: "Calendar", name: "Year", dataType: "Int64" }],
+    measures: [{ table: "Calendar", name: "Amount" }],
+  };
+  const field = `'Calendar'[Day]`;
+  const keys = bound => `SELECTCOLUMNS(FILTER(ALL(${field}), ${bound}), "AsOfDay", ${field})`;
+  const window = keys(`${field} >= AnchorDay - 6 && ${field} <= AnchorDay`);
+  const anchor = "DEFINE VAR AnchorDay = DATE(2024, 1, 31)";
+  const rolling = `ADDCOLUMNS(DayKeys, "Rolling", VAR CurrentDay = [AsOfDay] RETURN CALCULATE([Amount], DATESINPERIOD(${field}, CurrentDay, -3, DAY)))`;
+  const selection = { kind: "range", column: day, lower: "2024-01-29", upper: "2024-02-02" };
+  for (const schema of [model, undefined]) {
+    const client = new DaxClient({ schema });
+    try {
+      for (const dax of [
+        `EVALUATE ${keys(`${field} <= TODAY()`)}`,
+        `EVALUATE ${keys(`${field} > dt"2024-01-24" && ${field} < dt"2024-02-01"`)}`,
+        `${anchor}\nEVALUATE ${window}`,
+        `${anchor}\nVAR DayKeys = ${window}\nEVALUATE ${rolling}`,
+        `${anchor}\nVAR Bounded = FILTER(ALL(${field}), ${field} >= AnchorDay - 6 && ${field} <= AnchorDay)\nVAR DayKeys = SELECTCOLUMNS(Bounded, "AsOfDay", ${field})\nEVALUATE ${rolling}`,
+      ]) {
+        const prepared = await client.prepare(dax);
+        const filtered = await prepared.rewrite({ filters: [selection] });
+        const dual = await prepared.rewrite({ highlights: [selection], highlightMode: "dualQuery" });
+        assert.equal(filtered.status, schema ? "ok" : "degraded", JSON.stringify(filtered.diagnostics));
+        assert.equal(dual.dax, dax);
+        for (const output of [filtered.dax, dual.highlightDax]) {
+          const variable = output.match(/VAR (__ix_\w+) = FILTER/)[1];
+          assert.ok(output.includes(`${field} >= dt"2024-01-29T00:00:00" && ${field} <= dt"2024-02-02T00:00:00"`));
+          assert.ok(output.endsWith(dax.replace(/^DEFINE /, "").replace(`ALL(${field})`, `INTERSECT(ALL(${field}), ${variable})`)), output);
+        }
+        for (const filters of [[], [{ kind: "set", column: day, values: [] }]]) {
+          assert.equal((await prepared.rewrite({ filters })).dax, dax);
+        }
+        const unrelated = await prepared.rewrite({ filters: [{ kind: "set", column: { table: "Calendar", column: "Year" }, values: [2024] }] });
+        assert.ok(!unrelated.dax && unrelated.diagnostics.some(d => d.code === "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+        prepared.release();
+      }
+    } finally { client.dispose(); }
+  }
+});
+
 test("prepared result FILTER keeps scoped calculations separate from the interaction", async () => {
   const model = {
     ...dateModel,
