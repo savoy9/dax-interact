@@ -8,9 +8,11 @@ use std::{
     time::Instant,
 };
 
+mod explain;
 mod schema;
 
 const USAGE: &str = "Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]
+       dax-interact explain CODE [--json]
        dax-interact schema import --tables FILE --columns FILE --relationships FILE --measures FILE --case-sensitive true|false [--output FILE]";
 
 fn main() -> ExitCode {
@@ -27,6 +29,9 @@ fn run() -> Result<u8, String> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(USAGE)?;
     let command = command.as_str();
+    if command == "explain" {
+        return explain::run(args);
+    }
     if command == "schema" {
         return schema::run(args);
     }
@@ -162,7 +167,10 @@ fn decode(raw: &str) -> Result<Value, String> {
     // The JSON API reports contract errors as refusals; CLI input errors exit 2.
     let first = &result["diagnostics"][0];
     if first["code"] == "DAXR1004_INVALID_REQUEST" {
-        return Err(first["message"].as_str().unwrap().into());
+        return Err(format!(
+            "{} (dax-interact explain DAXR1004_INVALID_REQUEST)",
+            first["message"].as_str().unwrap()
+        ));
     }
     Ok(result)
 }
@@ -170,12 +178,12 @@ fn decode(raw: &str) -> Result<Value, String> {
 fn diagnostics(result: &Value) {
     for diagnostic in result["diagnostics"].as_array().unwrap() {
         let span = &diagnostic["span"];
+        let code = diagnostic["code"].as_str().unwrap();
         eprintln!(
-            "{}:{} {} {}: {} {}",
+            "{}:{} {} {code}: {} {} (dax-interact explain {code})",
             span["line"],
             span["col"],
             diagnostic["severity"].as_str().unwrap(),
-            diagnostic["code"].as_str().unwrap(),
             diagnostic["message"].as_str().unwrap(),
             diagnostic["fixHint"].as_str().unwrap()
         );

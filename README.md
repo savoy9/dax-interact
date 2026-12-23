@@ -128,6 +128,7 @@ By contrast, `CALCULATE([Sales], ALL('Customers'))` as a displayed value warns e
 ## Learn more
 
 - [Interaction requests and rewrite behavior](docs/reference.md): predicates, bindings, highlighting, paging and diagnostics.
+- [Diagnostic reference](docs/diagnostics.md): causes, examples and fixes. Run `npx dax-interact explain DAXR3010_FILTER_RESET` for one code.
 - [TypeScript SDK and Node CLI](packages/dax-interact/README.md): browser setup, Fabric adapter, highlight results and build checks.
 - [Changelog and compatibility policy](CHANGELOG.md) and [maintainer release steps](docs/releasing.md).
 - [Glossary](GLOSSARY.md): the project's vocabulary.

@@ -16,6 +16,53 @@ function cli(status, ...args) {
   return child;
 }
 
+test("explain reads the shared catalog and rejects unknown or malformed codes", () => {
+  const catalog = JSON.parse(readFileSync(new URL("../../../crates/dax-interact-cli/src/diagnostics.json", import.meta.url)));
+  const entry = catalog.find(d => d.code === "DAXR1002_UNKNOWN_REFERENCE");
+  assert.deepEqual(JSON.parse(cli(0, "explain", "DAXR1002", "--json").stdout), entry);
+  const text = cli(0, "explain", entry.code).stdout;
+  for (const value of [entry.severity, entry.cause, entry.example.dax, entry.fix, entry.escapeHatch])
+    assert.ok(text.includes(value));
+  const bad = cli(2, "explain", "DAXR1002_WRONG");
+  assert.equal(bad.stdout, "");
+  assert.match(bad.stderr, /Unknown diagnostic code: DAXR1002_WRONG/);
+  cli(2, "explain");
+  cli(2, "explain", entry.code, "--strict");
+  if (process.env.DAX_INTERACT_CLI) {
+    const native = spawnSync(process.env.DAX_INTERACT_CLI, ["explain", entry.code], { encoding: "utf8" });
+    assert.equal(native.status, 0, native.stderr);
+    assert.equal(native.stdout, text);
+  }
+});
+
+test("strict check locates only real Rayfin filter comments and leaves the template alone", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-marker-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "query.dax");
+  const marker = "/*__FILTER_ARGUMENTS__*/";
+  const prefix = `ROW("😀", "${marker}") `;
+  const dax = `-- ${marker}\r\nEVALUATE\r\n${prefix}${marker}\r\n  ${marker}`;
+  writeFileSync(file, dax);
+  const args = ["check", file, "--schema", path("schema.json"), "--strict"];
+  const code = "DAXR3040_RAYFIN_FILTER_MARKER";
+  const { stderr } = cli(0, ...args);
+  assert.ok(stderr.includes(`dax-interact explain ${code}`));
+  const result = cli(0, ...args, "--json");
+  assert.equal(result.stderr, "");
+  const diagnostics = JSON.parse(result.stdout)[0].analysis.diagnostics.filter(d => d.code === code);
+  assert.deepEqual(diagnostics.map(d => [d.severity, d.span]), [
+    ["info", { line: 3, col: prefix.length + 1, length: marker.length }],
+    ["info", { line: 4, col: 3, length: marker.length }],
+  ]);
+  if (process.env.DAX_INTERACT_CLI) {
+    const native = spawnSync(process.env.DAX_INTERACT_CLI, [...args, "--json"], { encoding: "utf8" });
+    assert.equal(native.status, 0, native.stderr);
+    assert.deepEqual(JSON.parse(native.stdout), JSON.parse(result.stdout));
+  }
+  assert.equal(readFileSync(file, "utf8"), dax);
+  assert.match(cli(1, "check", file, "--strict").stderr, /DAXR3001_SCHEMA_UNAVAILABLE/);
+});
+
 test("check keeps relative directory prefixes and follows platform extension matching", t => {
   const root = mkdtempSync("dax-cli-");
   t.after(() => rmSync(root, { recursive: true, force: true }));

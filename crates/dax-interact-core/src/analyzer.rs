@@ -427,6 +427,17 @@ impl Plan {
                 "info",
             );
         }
+        for trivia in &self.ast.tree.trivia {
+            if trivia.span.text(self.ast.dax()) == "/*__FILTER_ARGUMENTS__*/" {
+                self.state.diagnostics.push(self.report(
+                    "DAXR3040_RAYFIN_FILTER_MARKER",
+                    "Rayfin filter marker is not used for placement.",
+                    "Remove it after verifying the interaction wiring.",
+                    trivia.span.into(),
+                    "info",
+                ));
+            }
+        }
         let sort = valid && !self.state.ambiguous && self.tops.len() <= 1 && self.output.is_some();
         let tier = if !valid || (!automatic && !explicit && self.parameters.is_empty()) {
             "Incompatible"
@@ -840,10 +851,19 @@ impl Plan {
                 _ => false,
             };
             if unknown {
+                let suggestion = match self.ast.kind(n) {
+                    QualifiedName => self
+                        .qualified(n)
+                        .and_then(|(t, c)| self.model.suggest_member(Some(t), c, false)),
+                    BracketedName => self.model.suggest_member(None, name, false),
+                    _ => self.model.suggest_table(name),
+                };
+                let hint = suggestion.map(|s| format!("Did you mean {s}?"));
                 self.diagnostic(
                     "DAXR1002_UNKNOWN_REFERENCE",
                     &format!("Unknown model reference {}.", self.ast.text(n)),
-                    "Correct the reference or refresh the schema.",
+                    hint.as_deref()
+                        .unwrap_or("Correct the reference or refresh the schema."),
                     n,
                     "error",
                 );

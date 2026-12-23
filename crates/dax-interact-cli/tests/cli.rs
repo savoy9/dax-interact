@@ -82,6 +82,23 @@ fn schema_import_validates_before_replacing_a_snapshot() {
 }
 
 #[test]
+fn explain_accepts_a_code_without_a_query_and_rejects_unknown_codes() {
+    let code = "DAXR1002_UNKNOWN_REFERENCE";
+    let (text, err) = run(Path::new(FIXTURES), &["explain", code], 0);
+    assert!(err.is_empty());
+    let entry = json_output(&["explain", "DAXR1002", "--json"], 0);
+    assert_eq!(entry["code"], code);
+    for key in ["severity", "cause", "fix", "escapeHatch"] {
+        assert!(text.contains(entry[key].as_str().unwrap()));
+    }
+    assert!(text.contains(entry["example"]["dax"].as_str().unwrap()));
+    let (out, err) = run(Path::new(FIXTURES), &["explain", "DAXR1002_WRONG"], 2);
+    assert!(out.is_empty() && err.contains("Unknown diagnostic code: DAXR1002_WRONG"));
+    run(Path::new(FIXTURES), &["explain"], 2);
+    run(Path::new(FIXTURES), &["explain", code, "--strict"], 2);
+}
+
+#[test]
 fn check_separates_text_diagnostics_and_applies_strict_only_to_warnings() {
     let (stdout, stderr) = run(Path::new(FIXTURES), &["check", "invoice-lines.dax"], 0);
     assert_eq!(
@@ -89,6 +106,7 @@ fn check_separates_text_diagnostics_and_applies_strict_only_to_warnings() {
         "invoice-lines.dax: Canonical Capabilities { CrossFilter = True, SingleQueryHighlight = False, DynamicSort = True, TopNPaging = False }"
     );
     assert!(stderr.starts_with("1:1 warning DAXR3001_SCHEMA_UNAVAILABLE: Using syntax-only analysis. Supply a model schema for relationship propagation."));
+    assert!(stderr.contains("dax-interact explain DAXR3001_SCHEMA_UNAVAILABLE"));
     let result = json_output(&["check", "invoice-lines.dax", "--strict", "--json"], 1);
     assert_eq!(result[0]["path"], "invoice-lines.dax");
     let warning = &result[0]["analysis"]["diagnostics"][0];
