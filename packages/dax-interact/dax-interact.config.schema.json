@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "dax-interact project",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "const": 1 },
+    "include": {
+      "type": "array", "items": { "$ref": "#/$defs/pattern" }, "minItems": 1,
+      "default": ["**/*.dax"]
+    },
+    "exclude": { "type": "array", "items": { "$ref": "#/$defs/pattern" } },
+    "schema": { "$ref": "#/$defs/name" },
+    "models": {
+      "type": "object", "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["schema"],
+        "properties": { "schema": { "$ref": "#/$defs/name" } }
+      }
+    },
+    "strict": { "type": "boolean", "default": false },
+    "parameters": { "$ref": "#/$defs/parameters" },
+    "queries": {
+      "description": "Group globs and exact files, relative to this configuration.",
+      "type": "object", "propertyNames": { "$ref": "#/$defs/pattern" },
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "model": { "$ref": "#/$defs/name" },
+          "strict": { "type": "boolean" },
+          "parameters": { "$ref": "#/$defs/parameters" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "name": { "type": "string", "pattern": "\\S" },
+    "pattern": {
+      "type": "string",
+      "pattern": "^(?:\\./)?(?!\\.{1,2}(?:/|$))[^/:\\\\]+(?:/(?!\\.{1,2}(?:/|$))[^/:\\\\]+)*$"
+    },
+    "parameters": {
+      "type": "object", "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": { "$ref": "#/$defs/binding" }
+    },
+    "binding": {
+      "type": "object", "additionalProperties": false, "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["scalar", "filterValues", "filterTable", "filterSlot"] },
+        "column": { "$ref": "#/$defs/field" },
+        "columns": { "$ref": "#/$defs/fields" },
+        "onEmpty": { "enum": ["elide", "error", "useDefault"] },
+        "default": {}
+      },
+      "not": { "required": ["column", "columns"] },
+      "oneOf": [
+        {
+          "properties": { "kind": { "const": "scalar" }, "default": { "$ref": "#/$defs/scalar" } },
+          "not": { "required": ["columns"] }
+        },
+        {
+          "properties": { "kind": { "const": "filterValues" }, "default": { "$ref": "#/$defs/values" } },
+          "anyOf": [{ "required": ["column"] }, { "required": ["columns"] }]
+        },
+        {
+          "properties": {
+            "kind": { "enum": ["filterTable", "filterSlot"] },
+            "default": { "oneOf": [{ "$ref": "#/$defs/values" }, { "$ref": "#/$defs/predicate" }] }
+          }
+        }
+      ]
+    },
+    "field": {
+      "type": "object", "additionalProperties": false, "required": ["table", "column"],
+      "properties": {
+        "table": { "$ref": "#/$defs/name" }, "column": { "$ref": "#/$defs/name" },
+        "dataType": { "type": "string" }
+      }
+    },
+    "fields": { "type": "array", "items": { "$ref": "#/$defs/field" }, "minItems": 1 },
+    "scalar": { "type": ["string", "number", "boolean", "null"] },
+    "values": {
+      "type": "array",
+      "items": { "oneOf": [{ "$ref": "#/$defs/scalar" }, { "type": "array", "items": { "$ref": "#/$defs/scalar" } }] }
+    },
+    "predicates": { "type": "array", "items": { "$ref": "#/$defs/predicate" } },
+    "predicate": {
+      "type": "object", "additionalProperties": false, "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["set", "range", "blank", "text", "datePart", "topN", "anyOf"] },
+        "column": { "$ref": "#/$defs/field" }, "columns": { "$ref": "#/$defs/fields" },
+        "groupOnKeys": { "$ref": "#/$defs/fields" }, "rankingFields": { "$ref": "#/$defs/fields" },
+        "mode": { "enum": ["keepFilters", "replace", "nonVisual"] }, "parameter": { "type": "string" },
+        "operator": { "type": "string" }, "value": { "$ref": "#/$defs/scalar" }, "values": { "$ref": "#/$defs/values" },
+        "lower": { "$ref": "#/$defs/scalar" }, "upper": { "$ref": "#/$defs/scalar" },
+        "includeLower": { "type": "boolean" }, "includeUpper": { "type": "boolean" },
+        "caseSensitive": { "type": "boolean" }, "part": { "type": "string" },
+        "terms": { "type": "array", "items": { "type": "string" } }, "match": { "enum": ["any", "all"] },
+        "negated": { "type": "boolean" }, "count": { "type": "integer" }, "direction": { "enum": ["asc", "desc"] },
+        "breakTies": { "type": "boolean" }, "orderBy": { "type": "string" },
+        "incomingFilters": { "$ref": "#/$defs/predicates" },
+        "alternatives": { "type": "array", "items": { "$ref": "#/$defs/predicates" } }
+      },
+      "oneOf": [
+        {
+          "properties": { "kind": { "const": "set" } }, "required": ["values"],
+          "oneOf": [{ "required": ["column"] }, { "required": ["columns"] }]
+        },
+        { "properties": { "kind": { "const": "range" } }, "required": ["column"] },
+        { "properties": { "kind": { "const": "blank" } }, "required": ["column", "operator"] },
+        {
+          "properties": { "kind": { "const": "text" } }, "required": ["column", "operator"],
+          "oneOf": [{ "required": ["value"] }, { "required": ["terms", "match"] }]
+        },
+        {
+          "properties": { "kind": { "const": "datePart" } }, "required": ["column", "part"],
+          "oneOf": [{ "required": ["value"] }, { "required": ["values"] }]
+        },
+        { "properties": { "kind": { "const": "topN" } }, "required": ["rankingFields", "count", "orderBy"] },
+        { "properties": { "kind": { "const": "anyOf" } }, "required": ["columns", "alternatives"] }
+      ]
+    }
+  }
+}

@@ -116,6 +116,34 @@ fn check_separates_text_diagnostics_and_applies_strict_only_to_warnings() {
 }
 
 #[test]
+fn check_project_binds_typed_defaults_and_keeps_explicit_file_precedence() {
+    let dir = env::temp_dir().join(format!("dax-project-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("dax-interact.config.json"),
+        r#"{
+            "include":["active.dax"],
+            "parameters":{"Types":{"kind":"filterValues","column":{"table":"T","column":"Type"},
+                "onEmpty":"useDefault","default":["Retail"]}},
+            "queries":{"active.dax":{"parameters":{"Limit":{"kind":"scalar","default":5}}}}
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("active.dax"),
+        r#"EVALUATE CALCULATETABLE(ROW("N", @Limit), TREATAS(@Types, 'T'[Type]))"#,
+    )
+    .unwrap();
+    fs::write(dir.join("ignored.dax"), "EVALUATE @Missing").unwrap();
+    let (out, _) = run(&dir, &["check", "--json"], 0);
+    let rows: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["path"], dir.join("active.dax").to_str().unwrap());
+    run(&dir, &["check", "ignored.dax"], 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn check_recurses_in_ordinal_order_and_reports_incompatible_queries() {
     let dir = env::temp_dir().join(format!("dax-check-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();

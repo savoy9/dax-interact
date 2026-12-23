@@ -1,16 +1,12 @@
 use dax_interact_core::{PreparedQueryRegistry, analyze_query, request_fields, rewrite};
 use serde_json::{Value, json, value::RawValue};
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    time::Instant,
-};
+use std::{collections::BTreeMap, env, fs, process::ExitCode, time::Instant};
 
+mod project;
 mod schema;
 
-const USAGE: &str = "Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]
+const USAGE: &str = "Usage: dax-interact check [PATH] [--config FILE] [--schema FILE] [--strict] [--json]
+       dax-interact rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--json] [--iterations N]
        dax-interact schema import --tables FILE --columns FILE --relationships FILE --measures FILE --case-sensitive true|false [--output FILE]";
 
 fn main() -> ExitCode {
@@ -33,7 +29,12 @@ fn run() -> Result<u8, String> {
     if !matches!(command, "check" | "rewrite" | "bench") {
         return Err(USAGE.into());
     }
-    let path = args.next().ok_or(USAGE)?;
+    let mut args = args.peekable();
+    let path = if command == "check" {
+        args.next_if(|arg| !arg.starts_with("--"))
+    } else {
+        Some(args.next().ok_or(USAGE)?)
+    };
     let mut options = BTreeMap::new();
     while let Some(key) = args.next() {
         let value = match key.as_str() {
@@ -60,7 +61,7 @@ fn run() -> Result<u8, String> {
     let config = document("--config")?;
     if command == "check" {
         return check(
-            &path,
+            path.as_deref(),
             config.as_deref().map(RawValue::get),
             schema,
             json,
@@ -68,6 +69,7 @@ fn run() -> Result<u8, String> {
         );
     }
 
+    let path = path.ok_or(USAGE)?;
     let file = options.get("--request").ok_or("--request is required.")?;
     let mut request = request_fields(&read(file)?).map_err(|e| format!("{file}: {e}"))?;
     let embedded = request.remove("config").filter(|v| v.get() != "null");
@@ -114,7 +116,10 @@ fn run() -> Result<u8, String> {
 }
 
 fn read(path: &str) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("File not found: {path}"),
+        _ => format!("{path}: {e}"),
+    })?;
     // File.ReadAllText defaults to UTF-8 and replaces malformed sequences, even after a BOM.
     Ok(match bytes.as_slice() {
         [0xff, 0xfe, 0, 0, rest @ ..] | [0, 0, 0xfe, 0xff, rest @ ..] => {
@@ -182,61 +187,32 @@ fn diagnostics(result: &Value) {
     }
 }
 
-fn collect_queries(
-    dir: &Path,
-    paths: &mut Vec<String>,
-    ancestors: &mut Vec<PathBuf>,
-) -> std::io::Result<()> {
-    // Preserve each visible alias, but never follow a link back into its own ancestry.
-    let target = dir.canonicalize()?;
-    if ancestors.contains(&target) {
-        return Ok(());
-    }
-    ancestors.push(target);
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_queries(&path, paths, ancestors)?;
-        } else if path.is_file()
-            && path
-                .extension()
-                .is_some_and(|ext| ext == "dax" || cfg!(windows) && ext.eq_ignore_ascii_case("dax"))
-        {
-            paths.push(path.to_string_lossy().into_owned());
-        }
-    }
-    ancestors.pop();
-    Ok(())
-}
-
 fn check(
-    path: &str,
+    path: Option<&str>,
     config: Option<&str>,
     schema: Option<&str>,
     json: bool,
     strict: bool,
 ) -> Result<u8, String> {
-    let mut paths = Vec::new();
-    if Path::new(path).is_dir() {
-        if config.is_some() {
-            return Err("--config applies to a single query file, not a directory.".into());
-        }
-        collect_queries(Path::new(path), &mut paths, &mut Vec::new())
-            .map_err(|e| format!("{path}: {e}"))?;
-        if paths.is_empty() {
-            return Err("No .dax files found.".into());
-        }
-        paths.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    } else {
-        paths.push(path.to_owned());
-    }
+    let queries = project::queries(path, config.is_some())?;
+    let mut schemas = BTreeMap::new();
     let mut results = Vec::new();
     let mut failed = false;
-    for path in paths {
+    for query in queries {
+        let path = query.path;
+        let schema = match (schema, query.schema) {
+            (None, Some(file)) => {
+                if !schemas.contains_key(&file) {
+                    schemas.insert(file.clone(), read(&file)?);
+                }
+                Some(schemas[&file].as_str())
+            }
+            _ => schema,
+        };
+        let config = config.or(query.config.as_deref());
         let analysis = decode(&analyze_query(&read(&path)?, config, schema))?;
         failed |= analysis["tier"] == "Incompatible"
-            || strict
+            || (strict || query.strict)
                 && analysis["diagnostics"]
                     .as_array()
                     .unwrap()

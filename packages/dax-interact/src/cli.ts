@@ -1,14 +1,16 @@
 #!/usr/bin/env node
-import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { extname, sep } from "node:path";
+import { readFileSync } from "node:fs";
 import type { Diagnostic, QueryAnalysis, RewriteResult } from "./contracts.js";
 import { createEngine } from "./engine.js";
+import { resolveQueries } from "./project.js";
 import { importSchema } from "./schema-import.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 
-function parse([command, path, ...args]: string[]) {
-  if (!path || !["check", "rewrite", "bench"].includes(command))
-    throw new Error(`Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]
+function parse([command, ...args]: string[]) {
+  const path = command === "check" && args[0]?.startsWith("--") ? undefined : args.shift();
+  if (command !== "check" && (!path || !["rewrite", "bench"].includes(command)))
+    throw new Error(`Usage: dax-interact check [PATH] [--config FILE] [--schema FILE] [--strict] [--json]
+       dax-interact rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--json] [--iterations N]
        dax-interact schema import (--catalog FILE | --tables FILE --columns FILE --relationships FILE --measures FILE) --case-sensitive true|false [--output FILE]`);
   const options = new Map<string, string>();
   for (let i = 0; i < args.length; i++) {
@@ -24,7 +26,12 @@ function parse([command, path, ...args]: string[]) {
 }
 
 function read(path: string) {
-  return readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+  try { return readFileSync(path, "utf8").replace(/^\uFEFF/, ""); }
+  catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT")
+      throw new Error(`File not found: ${path}`, { cause: error });
+    throw error;
+  }
 }
 
 function print(diagnostics: Diagnostic[]) {
@@ -39,45 +46,18 @@ function decode<T>(raw: string): T {
   return result;
 }
 
-function linkTarget(path: string) {
-  try { return statSync(path, { throwIfNoEntry: false }); }
-  catch (error) {
-    // Native Path::is_file/is_dir both return false when target metadata is unavailable.
-    if (error instanceof Error && "syscall" in error && error.syscall === "stat") return undefined;
-    throw error;
-  }
-}
-
-function collectQueries(path: string, files: string[], ancestors: Set<string>) {
-  // Only suppress cycles; distinct aliases must each appear under their original path.
-  const target = realpathSync.native(path);
-  if (ancestors.has(target)) return;
-  ancestors.add(target);
-  const prefix = path.endsWith(sep) || path.endsWith("/") ? path : path + sep;
-  for (const entry of readdirSync(path, { withFileTypes: true })) {
-    const child = prefix + entry.name;
-    const info = entry.isSymbolicLink() ? linkTarget(child) : entry;
-    if (info?.isDirectory()) collectQueries(child, files, ancestors);
-    else if (info?.isFile()) {
-      const extension = extname(entry.name);
-      if (extension === ".dax" || process.platform === "win32" && extension.toLowerCase() === ".dax")
-        files.push(child);
+function check(engine: WasmEngine, path: string | undefined, options: Map<string, string>, config?: string, schema?: string) {
+  const queries = resolveQueries(engine, process.cwd(), path, config !== undefined);
+  const schemas = new Map<string, string>();
+  const results = queries.map(query => {
+    let model = schema;
+    if (model === undefined && query.schema) {
+      model = schemas.get(query.schema) ?? read(query.schema);
+      schemas.set(query.schema, model);
     }
-  }
-  ancestors.delete(target);
-}
-
-function check(engine: WasmEngine, path: string, options: Map<string, string>, config?: string, schema?: string) {
-  const files: string[] = [];
-  if (statSync(path).isDirectory()) {
-    if (config !== undefined) throw new Error("--config applies to a single query file, not a directory.");
-    collectQueries(path, files, new Set());
-    files.sort();
-  } else files.push(path);
-  if (!files.length) throw new Error("No .dax files found.");
-  const results = files.map(path => ({
-    path, analysis: decode<QueryAnalysis>(engine.analyzeQuery(read(path), config, schema)),
-  }));
+    const analysis = decode<QueryAnalysis>(engine.analyzeQuery(read(query.path), config ?? query.config, model));
+    return { path: query.path, analysis };
+  });
   if (options.has("--json")) console.log(JSON.stringify(results));
   else for (const { path, analysis } of results) {
     const flags = Object.entries(analysis.capabilities).map(([key, value]) =>
@@ -85,8 +65,8 @@ function check(engine: WasmEngine, path: string, options: Map<string, string>, c
     console.log(`${path}: ${analysis.tier} Capabilities { ${flags.join(", ")} }`);
     print(analysis.diagnostics);
   }
-  return results.some(({ analysis }) => analysis.tier === "Incompatible" ||
-    options.has("--strict") && analysis.diagnostics.some(d => d.severity === "warning")) ? 1 : 0;
+  return results.some(({ analysis }, i) => analysis.tier === "Incompatible" ||
+    (options.has("--strict") || queries[i].strict) && analysis.diagnostics.some(d => d.severity === "warning")) ? 1 : 0;
 }
 
 function bench(engine: WasmEngine, dax: string, request: string, count: string, config?: string, schema?: string) {
@@ -118,7 +98,7 @@ function run(engine: WasmEngine, { command, path, options }: ReturnType<typeof p
   if (command === "check") return check(engine, path, options, config, schema);
   if (!options.has("--request")) throw new Error("--request is required.");
   const input = engine.cliRequest(read(options.get("--request")!), config, command === "bench");
-  const dax = read(path);
+  const dax = read(path!);
   if (command === "bench") {
     const { request, config } = JSON.parse(input);
     return bench(engine, dax, request, options.get("--iterations") ?? "1000", config, schema);

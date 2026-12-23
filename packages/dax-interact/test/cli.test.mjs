@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DaxClient } from "dax-interact";
-import { daxPlugin } from "dax-interact/build";
+import { daxPlugin, resolveProject } from "dax-interact/build";
 import { path, read, schema } from "./fixtures.mjs";
 
 function cli(status, ...args) {
@@ -15,6 +15,100 @@ function cli(status, ...args) {
   assert.equal(child.status, status, child.stderr || child.stdout);
   return child;
 }
+
+function projectCheck(cwd, status, ...args) {
+  const check = ["check", ...args, "--json"];
+  const options = { cwd, encoding: "utf8" };
+  const node = spawnSync(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), ...check], options);
+  assert.equal(node.status, status, node.stderr || node.stdout);
+  if (status === 2) assert.equal(node.stdout, "");
+  else assert.equal(node.stderr, "");
+  if (process.env.DAX_INTERACT_CLI) {
+    const native = spawnSync(process.env.DAX_INTERACT_CLI, check, options);
+    assert.equal(native.status, status, native.stderr || native.stdout);
+    assert.equal(native.stderr.trim(), node.stderr.trim());
+    if (status === 2) assert.equal(native.stdout, "");
+    else assert.deepEqual(JSON.parse(native.stdout), JSON.parse(node.stdout));
+  }
+  return status === 2 ? node.stderr : JSON.parse(node.stdout);
+}
+
+test("project checks apply per-query settings from the nearest root in both CLIs", async t => {
+  const parent = mkdtempSync(join(tmpdir(), "dax-project-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const root = join(parent, "app"), dir = join(root, "queries"), nested = join(dir, "detail");
+  mkdirSync(nested, { recursive: true });
+  const name = "dax-interact.config.json";
+  writeFileSync(join(parent, name), '{"unknown":true}');
+  const binding = table => ({ kind: "scalar", column: { table, column: "Id" } });
+  for (const table of ["Sales", "Inventory"]) {
+    writeFileSync(join(root, `${table}.json`), JSON.stringify({
+      tables: [{ name: table }], columns: [{ table, name: "Id", dataType: "int64" }],
+      relationships: [], measures: [],
+    }));
+  }
+  const project = {
+    version: 1, schema: "./Sales.json", strict: true, models: {
+      stock: { schema: "Inventory.json" }, sales: { schema: "Sales.json" },
+    },
+    include: ["queries/**/*.dax"], exclude: ["queries/archive.dax"],
+    queries: {
+      "queries/detail/*.dax": { model: "stock", parameters: { Id: binding("Inventory") } },
+      "queries/detail/sales.dax": { model: "sales", parameters: { Id: binding("Sales") } },
+      "queries/loose.dax": { strict: false, parameters: { Extra: { kind: "scalar" } } },
+    },
+  };
+  writeFileSync(join(root, name), JSON.stringify(project));
+  for (const file of ["sales.dax", "stock.dax"]) writeFileSync(join(nested, file), 'EVALUATE ROW("Id", @Id)');
+  for (const file of ["plain.dax", "loose.dax"]) writeFileSync(join(dir, file), 'EVALUATE ROW("N", 1)');
+  writeFileSync(join(dir, "archive.dax"), "EVALUATE @Missing");
+  writeFileSync(join(root, "outside.dax"), "EVALUATE @Missing");
+  const all = projectCheck(nested, 0);
+  assert.deepEqual(all.map(q => q.path), [join(nested, "sales.dax"), join(nested, "stock.dax"),
+    join(dir, "loose.dax"), join(dir, "plain.dax")]);
+  assert.ok(all[2].analysis.diagnostics.some(d => d.code === "DAXR2022_UNUSED_PARAMETER"));
+  assert.ok(all[3].analysis.diagnostics.every(d => d.severity === "info"));
+  const folder = projectCheck(nested, 0, ".");
+  assert.deepEqual(folder.map(q => q.analysis), all.slice(0, 2).map(q => q.analysis));
+  if (process.platform === "win32")
+    assert.deepEqual(projectCheck(dir, 0, "DETAIL").map(q => q.analysis), folder.map(q => q.analysis));
+  assert.deepEqual(projectCheck(nested, 1, "--strict"), all);
+  const overridden = projectCheck(nested, 1, ".", "--schema", join("..", "..", "Sales.json"));
+  assert.ok(overridden[1].analysis.diagnostics.some(d => d.code === "DAXR2021_BINDING"));
+  assert.equal(projectCheck(nested, 1, join("..", "archive.dax"))[0].analysis.tier, "Incompatible");
+  writeFileSync(join(nested, "single.json"), "{}");
+  assert.ok(projectCheck(nested, 1, "sales.dax", "--config", "single.json")[0].analysis.diagnostics
+    .some(d => d.code === "DAXR2020_UNBOUND_REQUIRED_PARAMETER"));
+  assert.match(projectCheck(nested, 2, "--config", "single.json"), /single query file/);
+  assert.deepEqual((await resolveProject(nested)).map(q => q.schema),
+    ["Sales", "Inventory", "Sales", "Sales"].map(table => join(root, table + ".json")));
+  const explicit = await resolveProject(nested, { schema: "custom.json", strict: false });
+  assert.ok(explicit.every(q => !q.strict && q.schema === join(nested, "custom.json")));
+});
+
+test("both CLIs reject stale declarations, conflicts and missing inputs without partial output", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-invalid-project-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = join(root, "dax-interact.config.json");
+  writeFileSync(join(root, "q.dax"), 'EVALUATE ROW("N", 1)');
+  assert.match(projectCheck(root, 2), /No dax-interact\.config\.json/);
+  for (const [settings, error] of [
+    [{ include: ["*.dax", "gone/**/*.dax"] }, /gone/],
+    [{ queries: { "missing.dax": {} } }, /missing\.dax/],
+    [{ queries: { "missing/*.dax": {} } }, /missing/],
+    [{ exclude: ["q.dax"], queries: { "q.dax": {} } }, /matched 'q\.dax'/],
+    [{ queries: { "q.dax": { parameters: { N: { kind: "scalar", typo: 1 } } } } }, /typo/],
+    [{ models: { a: { schema: "a.json" }, b: { schema: "b.json" } },
+      queries: { "*.dax": { model: "a" }, "q.*": { model: "b" } } }, /q\.dax: conflicting model/],
+    [{ schema: "missing.json" }, /File not found: .*missing\.json/],
+  ]) {
+    writeFileSync(config, JSON.stringify(settings));
+    assert.match(projectCheck(root, 2), error);
+    assert.match(projectCheck(root, 2, "."), error);
+  }
+  projectCheck(root, 0, "--schema", path("schema.json"));
+  assert.match(projectCheck(root, 2, "missing.dax", "--schema", path("schema.json")), /File not found: missing\.dax/);
+});
 
 test("check keeps relative directory prefixes and follows platform extension matching", t => {
   const root = mkdtempSync("dax-cli-");

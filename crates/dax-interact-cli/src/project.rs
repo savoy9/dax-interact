@@ -1,0 +1,161 @@
+use dax_interact_core::{ProjectQuery, resolve_project};
+use std::{
+    env, fs,
+    path::{Component, Path, PathBuf},
+};
+
+const CONFIG: &str = "dax-interact.config.json";
+
+fn discover(cwd: &Path) -> Result<Option<PathBuf>, String> {
+    for dir in cwd.ancestors() {
+        let file = dir.join(CONFIG);
+        match fs::symlink_metadata(&file) {
+            Ok(_) => return Ok(Some(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        }
+    }
+    Ok(None)
+}
+
+fn collect_queries(
+    dir: &Path,
+    paths: &mut Vec<String>,
+    ancestors: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
+    // Preserve each visible alias, but never follow a link back into its own ancestry.
+    let target = dir.canonicalize()?;
+    if ancestors.contains(&target) {
+        return Ok(());
+    }
+    ancestors.push(target);
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_queries(&path, paths, ancestors)?;
+        } else if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext == "dax" || cfg!(windows) && ext.eq_ignore_ascii_case("dax"))
+        {
+            paths.push(path.to_string_lossy().into_owned());
+        }
+    }
+    ancestors.pop();
+    Ok(())
+}
+
+fn inventory(dir: &Path) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    collect_queries(dir, &mut paths, &mut Vec::new())
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    paths.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    Ok(paths)
+}
+
+// Normalize `..` without resolving symlinks: selectors match visible paths.
+fn absolute(base: &Path, path: &str) -> PathBuf {
+    let mut result = PathBuf::new();
+    for part in base.join(path).components() {
+        if part == Component::ParentDir {
+            result.pop();
+        } else {
+            result.push(part);
+        }
+    }
+    result
+}
+
+fn below<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
+    if !cfg!(windows) {
+        return path.strip_prefix(root).ok();
+    }
+    // Path::strip_prefix is case-sensitive even on Windows.
+    let mut parts = path.components();
+    for part in root.components() {
+        if !parts
+            .next()?
+            .as_os_str()
+            .eq_ignore_ascii_case(part.as_os_str())
+        {
+            return None;
+        }
+    }
+    Some(parts.as_path())
+}
+
+fn relative(root: &Path, path: &Path) -> String {
+    let name = below(root, path).unwrap_or(path).to_string_lossy();
+    if cfg!(windows) {
+        name.replace('\\', "/")
+    } else {
+        name.into_owned()
+    }
+}
+
+pub fn queries(path: Option<&str>, has_config: bool) -> Result<Vec<ProjectQuery>, String> {
+    let cwd = env::current_dir().map_err(|e| e.to_string())?;
+    let file = path.filter(|p| !Path::new(p).is_dir());
+    if has_config && file.is_none() {
+        return Err("--config applies to a single query file, not a directory.".into());
+    }
+    let result: Vec<_> = if let Some(config) = discover(&cwd)? {
+        let root = config.parent().unwrap();
+        let raw = super::read(&config.to_string_lossy())?;
+        let paths = if let Some(file) = file {
+            vec![relative(root, &absolute(&cwd, file))]
+        } else {
+            inventory(root)?
+                .iter()
+                .map(|p| relative(root, Path::new(p)))
+                .collect()
+        };
+        let queries = resolve_project(&raw, &paths, file.is_some(), cfg!(windows))
+            .map_err(|e| format!("{}: {e}", config.display()))?;
+        let dir = path
+            .map(|p| absolute(&cwd, p))
+            .unwrap_or_else(|| root.to_owned());
+        queries
+            .into_iter()
+            .filter_map(|mut q| {
+                let full = absolute(root, &q.path);
+                q.path = match (file, path) {
+                    (Some(file), _) => file.to_owned(),
+                    (None, Some(folder)) => Path::new(folder)
+                        .join(below(&dir, &full)?)
+                        .to_string_lossy()
+                        .into_owned(),
+                    _ => full.to_string_lossy().into_owned(),
+                };
+                q.schema = q
+                    .schema
+                    .map(|s| absolute(root, &s).to_string_lossy().into_owned());
+                Some(q)
+            })
+            .collect()
+    } else {
+        let paths = match (file, path) {
+            (Some(file), _) => vec![file.to_owned()],
+            (_, Some(folder)) => inventory(Path::new(folder))?,
+            _ => {
+                return Err(format!(
+                    "No {CONFIG} found. Supply a query file or directory."
+                ));
+            }
+        };
+        paths
+            .into_iter()
+            .map(|path| ProjectQuery {
+                path,
+                schema: None,
+                strict: false,
+                config: None,
+            })
+            .collect()
+    };
+    if result.is_empty() {
+        return Err("No .dax files found.".into());
+    }
+    Ok(result)
+}

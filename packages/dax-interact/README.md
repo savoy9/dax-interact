@@ -15,6 +15,8 @@ npx dax-interact bench query.dax --request request.json --iterations 1000
 
 Exit codes are 0 for success, 1 for incompatibility, strict warnings or refusal, and 2 for usage or input errors. `bench` measures prepared rewrites after 50 warm-ups. Node timings include the WASM JSON bridge and result decoding, not file I/O or query execution.
 
+For [project checks](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#project-configuration), put `dax-interact.config.json` at the project root and run `npx dax-interact check --json` from there or a subdirectory. The package ships `dax-interact/dax-interact.config.schema.json` for editors. Build scripts can `import { resolveProject } from "dax-interact/build"` and call `await resolveProject(root)` to get the same file selection and settings.
+
 See the [changelog and compatibility policy](https://github.com/savoy9/dax-interact/blob/main/CHANGELOG.md) for the SDK, CLI and diagnostic codes.
 
 The package includes dependency licenses and attributions in `dist/THIRD-PARTY-NOTICES.txt` and `dist/COPYRIGHT-library.html`.
