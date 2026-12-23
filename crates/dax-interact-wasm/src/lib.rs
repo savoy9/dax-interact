@@ -84,6 +84,11 @@ impl WasmEngine {
         engine::rewrite(dax, request, schema.as_deref())
     }
 
+    #[wasm_bindgen(js_name = buildSlicerQuery)]
+    pub fn build_slicer_query(&self, options: &str, schema: Option<String>) -> String {
+        engine::build_slicer_query(options, schema.as_deref())
+    }
+
     #[wasm_bindgen(js_name = analyzeQuery)]
     pub fn analyze_query(
         &self,
@@ -122,6 +127,28 @@ impl WasmEngine {
             case_sensitive,
             collation.as_deref(),
         )
+    }
+
+    #[wasm_bindgen(js_name = cliDiffSchema)]
+    pub fn cli_diff_schema(
+        &self,
+        old: &str,
+        new: &str,
+        queries: &str,
+        config: Option<String>,
+        strict: bool,
+        json: bool,
+    ) -> Result<String, JsError> {
+        let result = engine::diff_schema(
+            old,
+            new,
+            serde_json::from_str(queries)?,
+            config.as_deref(),
+            strict,
+            json,
+        )
+        .map_err(|e| JsError::new(&e))?;
+        Ok(serde_json::to_string(&result)?)
     }
 
     #[wasm_bindgen(js_name = cliImportSchema)]

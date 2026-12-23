@@ -2,27 +2,32 @@
 import { readFileSync } from "node:fs";
 import type { Diagnostic, QueryAnalysis, RewriteResult } from "./contracts.js";
 import { createEngine } from "./engine.js";
-import { resolveQueries } from "./project.js";
+import { queryPaths, resolveQueries } from "./project.js";
 import { importSchema } from "./schema-import.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 
 function parse([command, ...args]: string[]) {
+  const diff = command === "schema" && args[0] === "diff" ? args.splice(0, 3).slice(1) : undefined;
   const path = command === "check" && args[0]?.startsWith("--") ? undefined : args.shift();
-  if (command !== "check" && (!path || !["rewrite", "bench"].includes(command)))
+  if (command !== "check" && (!path || (diff ? [...diff, path].some(p => !p || p.startsWith("--")) :
+      !["rewrite", "bench"].includes(command))))
     throw new Error(`Usage: dax-interact check [PATH] [--config FILE] [--schema FILE] [--strict] [--json]
        dax-interact rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--json] [--iterations N]
-       dax-interact schema import (--catalog FILE | --tables FILE --columns FILE --relationships FILE --measures FILE) --case-sensitive true|false [--output FILE]`);
+       dax-interact explain CODE [--json]
+       dax-interact schema import (--catalog FILE | --tables FILE --columns FILE --relationships FILE --measures FILE) --case-sensitive true|false [--output FILE]
+       dax-interact schema diff OLD NEW PATH [--config FILE] [--strict] [--json]`);
+  const checking = command === "check" || diff !== undefined;
   const options = new Map<string, string>();
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     if (options.has(flag)) throw new Error(`Duplicate option: ${flag}`);
-    if (flag === "--json" || flag === "--strict" && command === "check") options.set(flag, "");
-    else if (i + 1 < args.length && (flag === "--schema" || flag === "--config" ||
-        flag === "--request" && command !== "check" || flag === "--iterations" && command === "bench"))
+    if (flag === "--json" || flag === "--strict" && checking) options.set(flag, "");
+    else if (i + 1 < args.length && (flag === "--schema" && !diff || flag === "--config" ||
+        flag === "--request" && !checking || flag === "--iterations" && command === "bench"))
       options.set(flag, args[++i]);
     else throw new Error(`Invalid or incomplete option: ${flag}`);
   }
-  return { command, path, options };
+  return { command, path, options, diff };
 }
 
 function read(path: string) {
@@ -36,13 +41,31 @@ function read(path: string) {
 
 function print(diagnostics: Diagnostic[]) {
   for (const d of diagnostics)
-    console.error(`${d.span.line}:${d.span.col} ${d.severity} ${d.code}: ${d.message} ${d.fixHint}`);
+    console.error(`${d.span.line}:${d.span.col} ${d.severity} ${d.code}: ${d.message} ${d.fixHint} (dax-interact explain ${d.code})`);
+}
+
+function explain([code, ...args]: string[]) {
+  if (!code || code.startsWith("-") || args.length && (args.length !== 1 || args[0] !== "--json"))
+    throw new Error("Usage: dax-interact explain CODE [--json]");
+  const catalog: { code: string; severity: string; cause: string; example: Record<string, unknown>;
+    fix: string; escapeHatch: string }[] = JSON.parse(readFileSync(new URL("./diagnostics.json", import.meta.url), "utf8"));
+  const entry = catalog.find(d => d.code === code || d.code.split("_", 1)[0] === code);
+  if (!entry) throw new Error(`Unknown diagnostic code: ${code}`);
+  if (args.length) return console.log(JSON.stringify(entry));
+  console.log(`${entry.code} (${entry.severity})`);
+  console.log(`Cause: ${entry.cause}`);
+  console.log(`Example (${entry.example.operation}):`);
+  for (const [key, value] of Object.entries(entry.example)) {
+    if (key !== "operation") console.log(key === "dax" ? `  ${value}` : `  ${key}: ${JSON.stringify(value)}`);
+  }
+  console.log(`Fix: ${entry.fix}`);
+  console.log(`Escape hatch: ${entry.escapeHatch}`);
 }
 
 function decode<T>(raw: string): T {
   const result = JSON.parse(raw);
   if (result.status === "refused" && result.diagnostics[0]?.code === "DAXR1004_INVALID_REQUEST")
-    throw new Error(result.diagnostics[0].message);
+    throw new Error(`${result.diagnostics[0].message} (dax-interact explain DAXR1004_INVALID_REQUEST)`);
   return result;
 }
 
@@ -92,13 +115,22 @@ function bench(engine: WasmEngine, dax: string, request: string, count: string, 
   return 0;
 }
 
-function run(engine: WasmEngine, { command, path, options }: ReturnType<typeof parse>) {
+function run(engine: WasmEngine, { command, path, options, diff }: ReturnType<typeof parse>) {
   const schema = options.has("--schema") ? read(options.get("--schema")!) : undefined;
   const config = options.has("--config") ? read(options.get("--config")!) : undefined;
   if (command === "check") return check(engine, path, options, config, schema);
+  if (!path) throw new Error("A query path is required.");
+  if (diff) {
+    const files = queryPaths(path, config !== undefined);
+    const [breaking, output]: [boolean, string] = JSON.parse(engine.cliDiffSchema(
+      read(diff[0]), read(diff[1]), JSON.stringify(files.map(file => [file, read(file)])),
+      config, options.has("--strict"), options.has("--json")));
+    console.log(output);
+    return breaking ? 1 : 0;
+  }
   if (!options.has("--request")) throw new Error("--request is required.");
   const input = engine.cliRequest(read(options.get("--request")!), config, command === "bench");
-  const dax = read(path!);
+  const dax = read(path);
   if (command === "bench") {
     const { request, config } = JSON.parse(input);
     return bench(engine, dax, request, options.get("--iterations") ?? "1000", config, schema);
@@ -116,13 +148,16 @@ function run(engine: WasmEngine, { command, path, options }: ReturnType<typeof p
 
 try {
   const args = process.argv.slice(2);
-  const query = args[0] === "schema" && args[1] === "import" ? undefined : parse(args);
-  const engine = await createEngine();
-  try {
-    if (query) process.exitCode = run(engine, query);
-    else await importSchema(engine, args.slice(2));
+  if (args[0] === "explain") explain(args.slice(1));
+  else {
+    const query = args[0] === "schema" && args[1] === "import" ? undefined : parse(args);
+    const engine = await createEngine();
+    try {
+      if (query) process.exitCode = run(engine, query);
+      else await importSchema(engine, args.slice(2));
+    }
+    finally { engine.free(); }
   }
-  finally { engine.free(); }
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
   process.exitCode = 2;

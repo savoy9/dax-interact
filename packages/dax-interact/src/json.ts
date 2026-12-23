@@ -1,4 +1,4 @@
-import type { Binding, Field, InteractionRequest, ModelSchema, Predicate, QueryConfig, Scalar, Values } from "./contracts.js";
+import type { Binding, Field, InteractionRequest, ModelSchema, Predicate, QueryConfig, Scalar, SlicerOptions, Values } from "./contracts.js";
 
 // JSON.stringify would otherwise silently turn non-finite numbers into DAX blanks.
 function finiteNumbers(_key: string, value: unknown) {
@@ -131,6 +131,26 @@ function binding(b: Binding, runtime: boolean) {
 export function configJson({ parameters }: QueryConfig, runtime = false) {
   return JSON.stringify({ parameters: parameters &&
     Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b, runtime)])) }, finiteNumbers);
+}
+
+function cursorScalar(v: Scalar) {
+  if (v !== null && typeof v !== "string" && typeof v !== "number" && typeof v !== "boolean")
+    throw new TypeError("Expected a scalar cursor value or explicit null for BLANK.");
+  if (Number.isInteger(v) && !Number.isSafeInteger(v))
+    throw new TypeError("Slicer cursor integers must be safe integers.");
+  return v;
+}
+
+export function slicerJson(o: SlicerOptions, request: InteractionRequest) {
+  if (o.pageSize !== undefined && (!Number.isSafeInteger(o.pageSize) || o.pageSize <= 0))
+    throw new TypeError("Expected a positive safe integer page size.");
+  const { nonEmptyMeasure, after } = o;
+  return JSON.stringify({
+    field: field(o.field), key: o.key && field(o.key), filters: optional(request.filters, predicate),
+    includeSelf: o.includeSelf, includeBlank: o.includeBlank, search: o.search, pageSize: o.pageSize,
+    nonEmptyMeasure: nonEmptyMeasure && { table: nonEmptyMeasure.table, name: nonEmptyMeasure.name },
+    after: after && { values: copy(after.values, cursorScalar), stateHash: after.stateHash },
+  }, finiteNumbers);
 }
 
 export function requestJson(r: InteractionRequest) {

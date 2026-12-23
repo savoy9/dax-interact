@@ -54,6 +54,20 @@ fn inventory(dir: &Path) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
+pub fn query_paths(path: &str, has_config: bool) -> Result<Vec<String>, String> {
+    if !Path::new(path).is_dir() {
+        return Ok(vec![path.to_owned()]);
+    }
+    if has_config {
+        return Err("--config applies to a single query file, not a directory.".into());
+    }
+    let paths = inventory(Path::new(path))?;
+    if paths.is_empty() {
+        return Err("No .dax files found.".into());
+    }
+    Ok(paths)
+}
+
 // Normalize `..` without resolving symlinks: selectors match visible paths.
 fn absolute(base: &Path, path: &str) -> PathBuf {
     let mut result = PathBuf::new();
@@ -135,16 +149,9 @@ pub fn queries(path: Option<&str>, has_config: bool) -> Result<Vec<ProjectQuery>
             })
             .collect()
     } else {
-        let paths = match (file, path) {
-            (Some(file), _) => vec![file.to_owned()],
-            (_, Some(folder)) => inventory(Path::new(folder))?,
-            _ => {
-                return Err(format!(
-                    "No {CONFIG} found. Supply a query file or directory."
-                ));
-            }
-        };
-        paths
+        let path =
+            path.ok_or_else(|| format!("No {CONFIG} found. Supply a query file or directory."))?;
+        query_paths(path, has_config)?
             .into_iter()
             .map(|path| ProjectQuery {
                 path,

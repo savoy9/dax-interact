@@ -9,6 +9,7 @@ The npm package includes the WASM engine. With Node 22.3 or newer, no Rust insta
 ```sh
 npm install dax-interact
 npx dax-interact check queries --schema schema.json --strict --json
+npx dax-interact explain DAXR1002_UNKNOWN_REFERENCE
 npx dax-interact rewrite query.dax --request request.json --config config.json --json
 npx dax-interact bench query.dax --request request.json --iterations 1000
 ```
@@ -16,6 +17,8 @@ npx dax-interact bench query.dax --request request.json --iterations 1000
 Exit codes are 0 for success, 1 for incompatibility, strict warnings or refusal, and 2 for usage or input errors. `bench` measures prepared rewrites after 50 warm-ups. Node timings include the WASM JSON bridge and result decoding, not file I/O or query execution.
 
 For [project checks](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#project-configuration), put `dax-interact.config.json` at the project root and run `npx dax-interact check --json` from there or a subdirectory. The package ships `dax-interact/dax-interact.config.schema.json` for editors. Build scripts can `import { resolveProject } from "dax-interact/build"` and call `await resolveProject(root)` to get the same file selection and settings.
+
+Use `explain CODE --json` for the [diagnostic reference](https://github.com/savoy9/dax-interact/blob/main/docs/diagnostics.md) entry matching a diagnostic's `code`. A leftover `/*__FILTER_ARGUMENTS__*/` comment produces an informational notice, not a strict warning.
 
 See the [changelog and compatibility policy](https://github.com/savoy9/dax-interact/blob/main/CHANGELOG.md) for the SDK, CLI and diagnostic codes.
 
@@ -29,6 +32,8 @@ npx dax-interact schema import --tables tables.json --columns columns.json --rel
 ```
 
 Refresh a stale cache separately with `npx fabric-app-semantic-model-tools query-schema --alias sales --refresh` (replace `sales` with the connector alias). Check that refresh succeeded before importing. See [schema import](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#import-a-model-schema) for the Rayfin export commands and required fields.
+
+Run `npx dax-interact schema diff old.json new.json queries --json` to [compare model schemas](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#compare-model-schemas) against one file or a directory. Omit `--json` for text. Exit 1 means at least one query newly fails `check` or drops to a weaker tier. Add `--strict` to count warnings as failures.
 
 ## Browser, worker and Node setup
 
@@ -95,6 +100,38 @@ Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDa
 The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Four parallel `INFO.VIEW` requests share one promise; the default timeout is 10 seconds. An unavailable schema yields `DAXR3001_SCHEMA_UNAVAILABLE` on engine calls. Retry hydration or use `DaxClient.fromCachedSchema(json, options)` with a prior `client.exportSchemaJson()` result (null before success). Scope caches by model, permissions and schema version. Supply model `caseSensitive` and `collation` in client options when known.
 
 `hydrateInBackground()` maps Fabric column types `Text`, `Integer` and `True/False` to `string`, `int64` and `boolean` in the exported schema. Existing types such as `Number`, `Date` and `Currency` stay distinct. Predicates, parameter bindings and cursors also recognize the original labels in older cached schemas.
+
+## Slicer option queries
+
+`client.buildSlicerQuery(options, request?)` returns DAX, not rows. It requires a loaded schema and throws `DaxInputError` for missing or ambiguous fields, invalid options or a mismatched cursor.
+
+```ts
+const options = {
+  field: { table: "Customers", column: "Account Name" },
+  key: { table: "Customers", column: "Key" },
+  nonEmptyMeasure: { table: "Invoices", name: "Invoice line count" },
+  search: "West", includeBlank: false, pageSize: 50,
+};
+const page = await client.buildSlicerQuery(options, request);
+// For a connector returning positional rows in query column order:
+const { table: { rows } } = await connector.executeQuery({ query: page.dax });
+if (rows.length === options.pageSize) {
+  const after = { stateHash: page.stateHash, values: rows[rows.length - 1] };
+  const next = await client.buildSlicerQuery({ ...options, after }, request);
+}
+```
+
+**Cascading is authored per slicer.** Omit `request` for an independent list, pass the current request for all its filters, or pass `{ filters: chosenFilters }` for a subset. Other request properties are ignored. Only intersecting, unbound predicates are supported. Predicates targeting just the display or key are omitted unless `includeSelf: true`; mixed tuples stay intact. The IR has no source IDs, so choose filters upstream to distinguish two slicers on the same field.
+
+For a cascading `topN` predicate, column and measure references in the trusted `orderBy` expression must resolve unambiguously, including in nested `incomingFilters`.
+
+Ordinary filters follow model relationships. A Region filter does not normally narrow Customers through a shared Invoices fact table. To show customers with matching invoices, supply a model `nonEmptyMeasure` that returns **BLANK** for no matching data. It is evaluated per option under the chosen filters; zero and false count as data. No relationship is reversed and no measure is inferred.
+
+Options are distinct display values, or distinct display/key pairs with a different same-table `key`. Choose a key that identifies one option. To select one of two identical labels, use `{ kind: "set", column: options.field, groupOnKeys: [options.key], values: [selectedKey] }`. Blank displays are included by default; `includeBlank: false` excludes only BLANK, not `""`. Nonempty `search` matches a literal, case-insensitive substring of nonblank displays, including literal `*`, `?` and `~`.
+
+Pages default to 100 rows. `cursorFields` lists the returned columns in ascending order: display `SortByColumn` if present, display, then key, without duplicates. Each sorts blanks first. For object rows, read the last row in that order and preserve `null` for BLANK. `after` is **exclusive** and applied before `TOPN`, unlike rewrite's inclusive `startAt`. Restart without `after` when inputs change. A short or empty page ends the list.
+
+Cursor values must match the ordered column types. If the schema lacks a known type, supply a `dataType` hint on `field` or `key` (for example, `"date"` for ISO dates). For a separate backing sort column, supply its type in the schema. The SDK rejects missing entries and integers outside JavaScript's safe integer range because rounding can skip or repeat options. For `Currency`, it also rejects values whose magnitude exceeds `Number.MAX_SAFE_INTEGER / 10000` or that round to the same JavaScript number as an adjacent four-decimal value.
 
 ## Loading a Fabric target
 

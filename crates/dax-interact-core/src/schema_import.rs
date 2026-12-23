@@ -21,15 +21,7 @@ pub fn import_schema(
     )?;
     contracts::validate_contract(&schema, "schema")?;
     validate_references(&schema)?;
-    for (name, keys) in [
-        ("tables", &["name"][..]),
-        ("columns", &["table", "name"]),
-        ("measures", &["table", "name"]),
-        (
-            "relationships",
-            &["fromTable", "fromColumn", "toTable", "toColumn"],
-        ),
-    ] {
+    for &(name, keys) in model::SCHEMA_KEYS {
         let rows = schema[name].as_array_mut().unwrap();
         rows.sort_unstable_by(|a, b| {
             keys.iter()

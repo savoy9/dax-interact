@@ -78,7 +78,8 @@
         "dataType": { "type": "string" }
       }
     },
-    "fields": { "type": "array", "items": { "$ref": "#/$defs/field" }, "minItems": 1 },
+    "fieldHints": { "type": "array", "items": { "$ref": "#/$defs/field" } },
+    "fields": { "$ref": "#/$defs/fieldHints", "minItems": 1 },
     "scalar": { "type": ["string", "number", "boolean", "null"] },
     "values": {
       "type": "array",
@@ -89,8 +90,8 @@
       "type": "object", "additionalProperties": false, "required": ["kind"],
       "properties": {
         "kind": { "enum": ["set", "range", "blank", "text", "datePart", "topN", "anyOf"] },
-        "column": { "$ref": "#/$defs/field" }, "columns": { "$ref": "#/$defs/fields" },
-        "groupOnKeys": { "$ref": "#/$defs/fields" }, "rankingFields": { "$ref": "#/$defs/fields" },
+        "column": { "$ref": "#/$defs/field" }, "columns": { "$ref": "#/$defs/fieldHints" },
+        "groupOnKeys": { "$ref": "#/$defs/fieldHints" }, "rankingFields": { "$ref": "#/$defs/fieldHints" },
         "mode": { "enum": ["keepFilters", "replace", "nonVisual"] }, "parameter": { "type": "string" },
         "operator": { "type": "string" }, "value": { "$ref": "#/$defs/scalar" }, "values": { "$ref": "#/$defs/values" },
         "lower": { "$ref": "#/$defs/scalar" }, "upper": { "$ref": "#/$defs/scalar" },
@@ -104,7 +105,7 @@
       },
       "oneOf": [
         {
-          "properties": { "kind": { "const": "set" } }, "required": ["values"],
+          "properties": { "kind": { "const": "set" }, "columns": { "$ref": "#/$defs/fields" } }, "required": ["values"],
           "oneOf": [{ "required": ["column"] }, { "required": ["columns"] }]
         },
         { "properties": { "kind": { "const": "range" } }, "required": ["column"] },
@@ -117,8 +118,8 @@
           "properties": { "kind": { "const": "datePart" } }, "required": ["column", "part"],
           "oneOf": [{ "required": ["value"] }, { "required": ["values"] }]
         },
-        { "properties": { "kind": { "const": "topN" } }, "required": ["rankingFields", "count", "orderBy"] },
-        { "properties": { "kind": { "const": "anyOf" } }, "required": ["columns", "alternatives"] }
+        { "properties": { "kind": { "const": "topN" }, "rankingFields": { "$ref": "#/$defs/fields" } }, "required": ["rankingFields", "count", "orderBy"] },
+        { "properties": { "kind": { "const": "anyOf" }, "columns": { "$ref": "#/$defs/fields" } }, "required": ["columns", "alternatives"] }
       ]
     }
   }

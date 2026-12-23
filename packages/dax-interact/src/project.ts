@@ -60,6 +60,14 @@ function inventory(dir: string) {
 
 type Resolved = { path: string; schema: string | null; strict: boolean; config: string | null };
 
+export function queryPaths(path: string, hasConfig: boolean) {
+  if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) return [path];
+  if (hasConfig) throw new Error("--config applies to a single query file, not a directory.");
+  const files = inventory(path);
+  if (!files.length) throw new Error("No .dax files found.");
+  return files;
+}
+
 export function resolveQueries(engine: WasmEngine, start: string, path?: string, hasConfig = false): ProjectQuery[] {
   const file = path !== undefined && !statSync(path, { throwIfNoEntry: false })?.isDirectory();
   if (hasConfig && !file) throw new Error("--config applies to a single query file, not a directory.");
@@ -67,11 +75,15 @@ export function resolveQueries(engine: WasmEngine, start: string, path?: string,
   let result: ProjectQuery[];
   if (!project) {
     if (path === undefined) throw new Error(`No ${configName} found. Supply a query file or directory.`);
-    result = (file ? [path] : inventory(path)).map(path => ({ path, strict: false }));
+    result = queryPaths(path, hasConfig).map(path => ({ path, strict: false }));
   } else {
     const root = dirname(project);
     const raw = readFileSync(project, "utf8").replace(/^\uFEFF/, "");
-    const paths = (file ? [path] : inventory(root)).map(p => relative(root, p).replaceAll(sep, "/"));
+    const paths = (file ? [path] : inventory(root)).map(p => {
+      const child = relative(root, p);
+      const name = child === ".." || child.startsWith(".." + sep) || isAbsolute(child) ? resolve(p) : child;
+      return name.replaceAll(sep, "/");
+    });
     let queries: Resolved[];
     try {
       queries = JSON.parse(engine.resolveProject(raw, paths, file, process.platform === "win32"));

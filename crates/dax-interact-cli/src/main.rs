@@ -1,13 +1,18 @@
-use dax_interact_core::{PreparedQueryRegistry, analyze_query, request_fields, rewrite};
+use dax_interact_core::{
+    PreparedQueryRegistry, analyze_query, check_failed, diff_schema, request_fields, rewrite,
+};
 use serde_json::{Value, json, value::RawValue};
 use std::{collections::BTreeMap, env, fs, process::ExitCode, time::Instant};
 
+mod explain;
 mod project;
 mod schema;
 
 const USAGE: &str = "Usage: dax-interact check [PATH] [--config FILE] [--schema FILE] [--strict] [--json]
        dax-interact rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--json] [--iterations N]
-       dax-interact schema import --tables FILE --columns FILE --relationships FILE --measures FILE --case-sensitive true|false [--output FILE]";
+       dax-interact explain CODE [--json]
+       dax-interact schema import --tables FILE --columns FILE --relationships FILE --measures FILE --case-sensitive true|false [--output FILE]
+       dax-interact schema diff OLD NEW PATH [--config FILE] [--strict] [--json]";
 
 fn main() -> ExitCode {
     match run() {
@@ -22,26 +27,39 @@ fn main() -> ExitCode {
 fn run() -> Result<u8, String> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(USAGE)?;
-    let command = command.as_str();
-    if command == "schema" {
-        return schema::run(args);
-    }
-    if !matches!(command, "check" | "rewrite" | "bench") {
-        return Err(USAGE.into());
-    }
+    let diff = match command.as_str() {
+        "explain" => return explain::run(args),
+        "schema" => match args.next().as_deref() {
+            Some("import") => return schema::import(args),
+            Some("diff") => Some((args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?)),
+            _ => return Err(USAGE.into()),
+        },
+        "check" | "rewrite" | "bench" => None,
+        _ => return Err(USAGE.into()),
+    };
+    let checking = command == "check" || diff.is_some();
     let mut args = args.peekable();
     let path = if command == "check" {
         args.next_if(|arg| !arg.starts_with("--"))
     } else {
-        Some(args.next().ok_or(USAGE)?)
+        let path = args.next().ok_or(USAGE)?;
+        if let Some((old, new)) = &diff
+            && [old, new, &path]
+                .iter()
+                .any(|p| p.is_empty() || p.starts_with("--"))
+        {
+            return Err(USAGE.into());
+        }
+        Some(path)
     };
     let mut options = BTreeMap::new();
     while let Some(key) = args.next() {
         let value = match key.as_str() {
             "--json" => Some(String::new()),
-            "--strict" if command == "check" => Some(String::new()),
-            "--config" | "--schema" => args.next(),
-            "--request" if command != "check" => args.next(),
+            "--strict" if checking => Some(String::new()),
+            "--config" => args.next(),
+            "--schema" if diff.is_none() => args.next(),
+            "--request" if !checking => args.next(),
             "--iterations" if command == "bench" => args.next(),
             _ => None,
         }
@@ -59,14 +77,26 @@ fn run() -> Result<u8, String> {
     let schema = document("--schema")?;
     let schema = schema.as_deref().map(RawValue::get);
     let config = document("--config")?;
-    if command == "check" {
-        return check(
-            path.as_deref(),
-            config.as_deref().map(RawValue::get),
-            schema,
-            json,
-            options.contains_key("--strict"),
-        );
+    if checking {
+        let config = config.as_deref().map(RawValue::get);
+        let strict = options.contains_key("--strict");
+        if let Some((old, new)) = diff {
+            let paths = project::query_paths(path.as_deref().ok_or(USAGE)?, config.is_some())?;
+            let (breaking, output) = diff_schema(
+                &read(&old)?,
+                &read(&new)?,
+                paths
+                    .into_iter()
+                    .map(|path| read(&path).map(|dax| (path, dax)))
+                    .collect::<Result<_, _>>()?,
+                config,
+                strict,
+                json,
+            )?;
+            println!("{output}");
+            return Ok(u8::from(breaking));
+        }
+        return check(path.as_deref(), config, schema, json, strict);
     }
 
     let path = path.ok_or(USAGE)?;
@@ -167,7 +197,10 @@ fn decode(raw: &str) -> Result<Value, String> {
     // The JSON API reports contract errors as refusals; CLI input errors exit 2.
     let first = &result["diagnostics"][0];
     if first["code"] == "DAXR1004_INVALID_REQUEST" {
-        return Err(first["message"].as_str().unwrap().into());
+        return Err(format!(
+            "{} (dax-interact explain DAXR1004_INVALID_REQUEST)",
+            first["message"].as_str().unwrap()
+        ));
     }
     Ok(result)
 }
@@ -175,12 +208,12 @@ fn decode(raw: &str) -> Result<Value, String> {
 fn diagnostics(result: &Value) {
     for diagnostic in result["diagnostics"].as_array().unwrap() {
         let span = &diagnostic["span"];
+        let code = diagnostic["code"].as_str().unwrap();
         eprintln!(
-            "{}:{} {} {}: {} {}",
+            "{}:{} {} {code}: {} {} (dax-interact explain {code})",
             span["line"],
             span["col"],
             diagnostic["severity"].as_str().unwrap(),
-            diagnostic["code"].as_str().unwrap(),
             diagnostic["message"].as_str().unwrap(),
             diagnostic["fixHint"].as_str().unwrap()
         );
@@ -211,13 +244,7 @@ fn check(
         };
         let config = config.or(query.config.as_deref());
         let analysis = decode(&analyze_query(&read(&path)?, config, schema))?;
-        failed |= analysis["tier"] == "Incompatible"
-            || (strict || query.strict)
-                && analysis["diagnostics"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|d| d["severity"] == "warning");
+        failed |= check_failed(&analysis, strict || query.strict);
         results.push(json!({"path":path,"analysis":analysis}));
     }
     if json {

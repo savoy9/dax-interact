@@ -1,0 +1,194 @@
+[
+  {
+    "code": "DAXR1000_PARSE",
+    "severity": "error",
+    "cause": "The DAX parser could not read the query.",
+    "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", 1"},
+    "fix": "Close the ROW call: EVALUATE ROW(\"N\", 1).",
+    "escapeHatch": "Reduce the query to one valid EVALUATE and restore expressions one at a time. Hints cannot repair syntax."
+  },
+  {
+    "code": "DAXR1001_QUERY",
+    "severity": "error",
+    "cause": "Interaction planning requires exactly one ordinary EVALUATE, without a visual shape.",
+    "example": {"operation":"check","dax":"EVALUATE {1} EVALUATE {2}"},
+    "fix": "Put each EVALUATE in its own query.",
+    "escapeHatch": "If both results belong together, return one table with a common projection."
+  },
+  {
+    "code": "DAXR1002_UNKNOWN_REFERENCE",
+    "severity": "error",
+    "cause": "A query reference or filter column does not resolve against the supplied model.",
+    "example": {"operation":"check","dax":"EVALUATE VALUES('Item'[Colro])","schema":{"tables":[{"name":"Item"}],"columns":[{"table":"Item","name":"Color"}],"measures":[],"relationships":[]}},
+    "fix": "Use 'Item'[Color]. Verify any suggested spelling against the intended field.",
+    "escapeHatch": "If the reference is correct, refresh the schema for this model and permission scope."
+  },
+  {
+    "code": "DAXR1003_HANDLE",
+    "severity": "error",
+    "cause": "The prepared handle is unknown to this engine, was released or was evicted.",
+    "example": {"operation":"rewritePrepared","handle":1,"request":{}},
+    "fix": "Prepare the query on the same engine before using the returned handle. This example starts with a fresh engine.",
+    "escapeHatch": "Use a one-shot rewrite with the same template, bindings and interaction."
+  },
+  {
+    "code": "DAXR1004_INVALID_REQUEST",
+    "severity": "error",
+    "cause": "Input JSON or model metadata violates the engine contract. The CLI treats this as an input error.",
+    "example": {"operation":"rewrite","dax":"EVALUATE ROW(\"N\", 1)","request":{"filters":false}},
+    "fix": "Supply filters as an array of predicates, not a boolean.",
+    "escapeHatch": "Use the typed SDK to build the request and validate external data before calling it."
+  },
+  {
+    "code": "DAXR2001_INVALID_REQUEST",
+    "severity": "error",
+    "cause": "The request passed JSON validation but the interaction cannot be applied as specified.",
+    "example": {"operation":"rewrite","dax":"EVALUATE ROW(\"N\", 1)","request":{"parameters":{"N":2}}},
+    "fix": "Reference @N in the template and configure N as a scalar before supplying its value.",
+    "escapeHatch": "For a column selection, send a structured filter instead of an undeclared parameter."
+  },
+  {
+    "code": "DAXR2004_AMBIGUOUS_FILTER_TARGET",
+    "severity": "warning or error",
+    "cause": "The planner cannot infer a safe filter scope. Ambiguity can warn during analysis; shadowed variables and refused placements are errors.",
+    "example": {"operation":"check","dax":"EVALUATE VAR a = 1 VAR a = 2 RETURN ROW(\"N\", a)"},
+    "fix": "Give each VAR a unique name and reference the intended declaration.",
+    "escapeHatch": "For unclear placement, mark the intended site with a filter-target hint or bind an explicit filterSlot."
+  },
+  {
+    "code": "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT",
+    "severity": "error",
+    "cause": "The request forces singleQuery but the planner cannot safely pair the projected measures.",
+    "example": {"operation":"rewrite","dax":"EVALUATE ROW(\"N\", 1)","request":{"highlightMode":"singleQuery","highlights":[{"kind":"set","column":{"table":"Item","column":"Color"},"values":["Red"]}]}},
+    "fix": "Supply a schema and project direct measures on a supported output.",
+    "escapeHatch": "Choose dualQuery or auto and handle the returned highlight mode."
+  },
+  {
+    "code": "DAXR2020_UNBOUND_REQUIRED_PARAMETER",
+    "severity": "error",
+    "cause": "A placeholder has no binding or a required value is missing.",
+    "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", @N)"},
+    "fix": "Configure N as a scalar in config.parameters and supply N in request.parameters.",
+    "escapeHatch": "If an empty selection has a defined meaning, configure an explicit default with onEmpty set to useDefault."
+  },
+  {
+    "code": "DAXR2021_BINDING",
+    "severity": "error",
+    "cause": "A parameter definition, its position or the stage at which config is supplied is invalid.",
+    "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", @N)","config":{"parameters":{"N":{"kind":"filterSlot"}}}},
+    "fix": "Use kind scalar for the value in ROW. Supply config only when preparing a prepared query.",
+    "escapeHatch": "If N represents a filter, place the slot in a filter argument of CALCULATETABLE instead."
+  },
+  {
+    "code": "DAXR2022_UNUSED_PARAMETER",
+    "severity": "warning",
+    "cause": "A configured parameter has no placeholder in this query.",
+    "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", 1)","config":{"parameters":{"N":{"kind":"scalar"}}}},
+    "fix": "Use @N instead of 1 if the value should vary.",
+    "escapeHatch": "If the value is intentionally fixed, remove N from this query's config."
+  },
+  {
+    "code": "DAXR2023_BINDING_CONFLICT",
+    "severity": "error",
+    "cause": "Binding inference found incompatible uses of one parameter or a conflict with its configuration.",
+    "example": {"operation":"suggestBindings","dax":"EVALUATE FILTER('Item', 'Item'[Cost] > @N && 'Item'[Stock] > @N)"},
+    "fix": "Use separate parameters for Cost and Stock.",
+    "escapeHatch": "If both thresholds must match, supply the same reviewed scalar value to both bindings."
+  },
+  {
+    "code": "DAXR2024_BINDING_UNRESOLVED",
+    "severity": "error",
+    "cause": "The suggestion engine could not infer one reliable parameter binding from the syntax and available metadata.",
+    "example": {"operation":"suggestBindings","dax":"EVALUATE ROW(\"N\", @N)"},
+    "fix": "Declare N explicitly as a scalar rather than relying on inference.",
+    "escapeHatch": "For a column-based threshold, compare the placeholder directly with a qualified column and review the new suggestion."
+  },
+  {
+    "code": "DAXR2030_SORT",
+    "severity": "error",
+    "cause": "The requested sort does not resolve to a unique sortable result and keys valid at the required stages.",
+    "example": {"operation":"rewrite","dax":"EVALUATE SELECTCOLUMNS('Item', \"Cost\", 'Item'[Cost])","request":{"orderBy":[{"alias":"Stock"}]}},
+    "fix": "Sort by the projected alias Cost, or project Stock before sorting by it.",
+    "escapeHatch": "For a fixed order, author ORDER BY in the template and omit the dynamic sort."
+  },
+  {
+    "code": "DAXR2031_CURSOR",
+    "severity": "error",
+    "cause": "A current cursor needs one value per ORDER BY key and at least one key.",
+    "example": {"operation":"rewrite","dax":"EVALUATE VALUES('Item'[Cost]) ORDER BY 'Item'[Cost]","request":{"startAt":{"stateHash":"<current>","values":[1,2]}}},
+    "fix": "Pass just the Cost value for this one-key order. Use the previous rewrite's stateHash for unchanged state.",
+    "escapeHatch": "Restart at the first page by omitting startAt."
+  },
+  {
+    "code": "DAXR2032_CAPPED_CURSOR",
+    "severity": "error",
+    "cause": "An outer START AT cannot advance the window selected by TOPN.",
+    "example": {"operation":"rewrite","dax":"EVALUATE TOPN(5, 'Item', 'Item'[Cost], ASC) ORDER BY 'Item'[Cost]","request":{"startAt":{"stateHash":"<current>","values":[1]}}},
+    "fix": "Remove TOPN and use a deterministic ORDER BY with a unique tie-breaker. Use the current rewrite's stateHash.",
+    "escapeHatch": "If the cap must remain, author the keyset predicate inside TOPN instead of passing startAt."
+  },
+  {
+    "code": "DAXR2099_OUTPUT",
+    "severity": "error",
+    "cause": "The rewritten text did not validate as one query free of unresolved placeholders. No DAX is returned.",
+    "example": {"operation":"rewrite","dax":"EVALUATE ROW(\"N\", 1-@N)","request":{"config":{"parameters":{"N":{"kind":"scalar"}}},"parameters":{"N":-1}}},
+    "fix": "Separate the minus signs with whitespace: 1 - @N. Otherwise a negative value can start a DAX line comment.",
+    "escapeHatch": "If the refusal persists, stop execution and report a minimal template and request with sensitive values removed."
+  },
+  {
+    "code": "DAXR3001_SCHEMA_UNAVAILABLE",
+    "severity": "warning",
+    "cause": "Without model metadata the planner can use syntax only, not relationship propagation.",
+    "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", 1)"},
+    "fix": "Supply a current model snapshot with --schema.",
+    "escapeHatch": "For offline work, use a previously validated snapshot from the same model and permission scope."
+  },
+  {
+    "code": "DAXR3010_FILTER_RESET",
+    "severity": "warning",
+    "cause": "ALL or REMOVEFILTERS can clear interaction filters in this expression.",
+    "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", COUNTROWS(ALL('Item')))"},
+    "fix": "Count rows of 'Item' directly if the displayed count should respond to the selection.",
+    "escapeHatch": "For an intentional comparison, isolate the reset in the denominator and verify the filtered numerator. Placement hints do not suppress this warning."
+  },
+  {
+    "code": "DAXR3011_NO_HIGHLIGHT",
+    "severity": "info",
+    "cause": "Analysis cannot prove that a single query can return both baseline and highlighted measures.",
+    "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", 1)","schema":{"tables":[],"columns":[],"measures":[],"relationships":[]}},
+    "fix": "Expose direct measures with model metadata if paired highlighting is required.",
+    "escapeHatch": "Use dualQuery for separate results. No change is necessary if the visual does not highlight."
+  },
+  {
+    "code": "DAXR3012_HIGHLIGHT_FALLBACK",
+    "severity": "warning",
+    "cause": "Automatic highlighting selected a separate highlight query or highlight-only result because pairing was unsafe.",
+    "example": {"operation":"rewrite","dax":"EVALUATE ROW(\"N\", COUNTROWS('Item'))","request":{"highlights":[{"kind":"set","column":{"table":"Item","column":"Color"},"values":["Red"]}]}},
+    "fix": "Supply the model schema and expose a direct measure for the count to enable pairing on supported shapes.",
+    "escapeHatch": "Handle the actual appliedStrategy.highlightMode or explicitly request dualQuery and handle both outputs."
+  },
+  {
+    "code": "DAXR3020_SORT_MISMATCH",
+    "severity": "warning",
+    "cause": "TOPN selects rows in a different order from the final ORDER BY.",
+    "example": {"operation":"check","dax":"EVALUATE TOPN(5, 'Item', 'Item'[Cost], ASC) ORDER BY 'Item'[Cost] DESC"},
+    "fix": "Use matching keys and directions for selection and display if both should show the highest costs first.",
+    "escapeHatch": "Supply orderBy for a supported dynamic sort, or review the differing orders if intentional."
+  },
+  {
+    "code": "DAXR3030_STALE_CURSOR",
+    "severity": "info",
+    "cause": "The cursor belongs to another query state. The rewrite dropped it and restarted at the first page.",
+    "example": {"operation":"rewrite","dax":"EVALUATE VALUES('Item'[Cost]) ORDER BY 'Item'[Cost]","request":{"startAt":{"stateHash":"old","values":[1]}}},
+    "fix": "Clear the saved cursor whenever filters, ordering or the template change.",
+    "escapeHatch": "Omit startAt until the new result supplies a matching stateHash and ordered values."
+  },
+  {
+    "code": "DAXR3040_RAYFIN_FILTER_MARKER",
+    "severity": "info",
+    "cause": "The DAX still contains a Rayfin filter insertion comment. The planner does not use it for placement.",
+    "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", 1) /*__FILTER_ARGUMENTS__*/"},
+    "fix": "After verifying that interactions reach the intended site without string insertion, remove the unused comment.",
+    "escapeHatch": "Keep it during the transition. This notice alone never fails --strict; do not apply the same filter twice."
+  }
+]
