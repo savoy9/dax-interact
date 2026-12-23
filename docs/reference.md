@@ -6,6 +6,23 @@ Interaction requests and rewrite behavior. See the [README](../README.md) for an
 
 `check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. `check`, `rewrite` and `bench` accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
 
+### Explain a diagnostic
+
+Both CLIs accept the full code from `check` or its short ID. No query file, model connection or schema is needed.
+
+```sh
+dax-interact explain DAXR1002_UNKNOWN_REFERENCE
+dax-interact explain DAXR1002 --json
+```
+
+Text diagnostics point to the command. With `check --json`, pass `analysis.diagnostics[].code` to `explain` for the same [catalog entry](diagnostics.md). Unknown codes exit 2. This is separate from `explain: true` on a rewrite request, which traces decisions for that query.
+
+`DAXR1002_UNKNOWN_REFERENCE` suggests a spelling in `fixHint` only for one close schema match. Both names must have at least three characters and differ by one insertion, deletion, substitution or adjacent transposition. A valid table qualifier restricts the search; a misspelled qualifier requires an exact member match. Suggestions never change the query.
+
+`DAXR3040_RAYFIN_FILTER_MARKER` locates each `/*__FILTER_ARGUMENTS__*/` comment in the DAX, not marker text inside strings or other comments. It is informational even under `--strict`. Other warnings, such as a missing schema, still fail strict checks. No files are rewritten or application call sites inspected.
+
+To regenerate the [diagnostic reference](diagnostics.md) after editing the [catalog](../crates/dax-interact-cli/src/diagnostics.json), run `cargo test --locked -p dax-interact-cli --test diagnostics` with `UPDATE_DIAGNOSTICS=1`. Without that variable the tests check the generated page, diagnostic coverage and examples without writing files.
+
 ### Import a model schema
 
 `schema import` reads local files only. **Confirm the model's case sensitivity** with its owner or collation settings. Neither input records it. Replace `false` below with `true` for a case-sensitive model. The comparison suggested in the missing-flag error has not been verified on a case-sensitive model; don't rely on it alone.

@@ -15,7 +15,7 @@ pub fn build_slicer_query(options: &str, schema: Option<&str>) -> String {
         }
         let model = Model::new(&schema)?;
         Ok(build(&model, &options)
-            .unwrap_or_else(|e| contracts::failure(e.code, &e.message, e.hint)))
+            .unwrap_or_else(|e| contracts::failure(e.code, &e.message, &e.hint)))
     })
 }
 

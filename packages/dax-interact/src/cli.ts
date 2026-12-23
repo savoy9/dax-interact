@@ -11,6 +11,7 @@ function parse([command, path, ...args]: string[]) {
   if (diff) path = args.shift() ?? "";
   if (!path || (diff ? [...diff, path].some(p => !p || p.startsWith("--")) : !["check", "rewrite", "bench"].includes(command)))
     throw new Error(`Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]
+       dax-interact explain CODE [--json]
        dax-interact schema import (--catalog FILE | --tables FILE --columns FILE --relationships FILE --measures FILE) --case-sensitive true|false [--output FILE]
        dax-interact schema diff OLD NEW PATH [--config FILE] [--strict] [--json]`);
   const checking = command === "check" || diff !== undefined;
@@ -33,13 +34,31 @@ function read(path: string) {
 
 function print(diagnostics: Diagnostic[]) {
   for (const d of diagnostics)
-    console.error(`${d.span.line}:${d.span.col} ${d.severity} ${d.code}: ${d.message} ${d.fixHint}`);
+    console.error(`${d.span.line}:${d.span.col} ${d.severity} ${d.code}: ${d.message} ${d.fixHint} (dax-interact explain ${d.code})`);
+}
+
+function explain([code, ...args]: string[]) {
+  if (!code || code.startsWith("-") || args.length && (args.length !== 1 || args[0] !== "--json"))
+    throw new Error("Usage: dax-interact explain CODE [--json]");
+  const catalog: { code: string; severity: string; cause: string; example: Record<string, unknown>;
+    fix: string; escapeHatch: string }[] = JSON.parse(readFileSync(new URL("./diagnostics.json", import.meta.url), "utf8"));
+  const entry = catalog.find(d => d.code === code || d.code.split("_", 1)[0] === code);
+  if (!entry) throw new Error(`Unknown diagnostic code: ${code}`);
+  if (args.length) return console.log(JSON.stringify(entry));
+  console.log(`${entry.code} (${entry.severity})`);
+  console.log(`Cause: ${entry.cause}`);
+  console.log(`Example (${entry.example.operation}):`);
+  for (const [key, value] of Object.entries(entry.example)) {
+    if (key !== "operation") console.log(key === "dax" ? `  ${value}` : `  ${key}: ${JSON.stringify(value)}`);
+  }
+  console.log(`Fix: ${entry.fix}`);
+  console.log(`Escape hatch: ${entry.escapeHatch}`);
 }
 
 function decode<T>(raw: string): T {
   const result = JSON.parse(raw);
   if (result.status === "refused" && result.diagnostics[0]?.code === "DAXR1004_INVALID_REQUEST")
-    throw new Error(result.diagnostics[0].message);
+    throw new Error(`${result.diagnostics[0].message} (dax-interact explain DAXR1004_INVALID_REQUEST)`);
   return result;
 }
 
@@ -152,13 +171,16 @@ function run(engine: WasmEngine, { command, path, options, diff }: ReturnType<ty
 
 try {
   const args = process.argv.slice(2);
-  const query = args[0] === "schema" && args[1] === "import" ? undefined : parse(args);
-  const engine = await createEngine();
-  try {
-    if (query) process.exitCode = run(engine, query);
-    else await importSchema(engine, args.slice(2));
+  if (args[0] === "explain") explain(args.slice(1));
+  else {
+    const query = args[0] === "schema" && args[1] === "import" ? undefined : parse(args);
+    const engine = await createEngine();
+    try {
+      if (query) process.exitCode = run(engine, query);
+      else await importSchema(engine, args.slice(2));
+    }
+    finally { engine.free(); }
   }
-  finally { engine.free(); }
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);
   process.exitCode = 2;

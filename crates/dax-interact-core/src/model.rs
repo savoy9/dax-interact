@@ -1,4 +1,5 @@
 use crate::*;
+use dax_core::{quote_bracketed_name, quote_table_name};
 use std::collections::VecDeque;
 
 pub(crate) const SCHEMA_KEYS: &[(&str, &[&str])] = &[
@@ -138,6 +139,59 @@ impl Model {
             .any(|m| same(&m["name"], name) && table.is_none_or(|t| same(&m["table"], t)))
     }
 
+    pub fn suggest_table(&self, name: &str) -> Option<String> {
+        let name = key(name);
+        let mut matches = list(&self.schema["tables"])
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .filter(|candidate| Self::close_name(&name, candidate));
+        let first = matches.next()?;
+        matches.next().is_none().then(|| quote_table_name(first))
+    }
+
+    pub fn suggest_member(
+        &self,
+        table: Option<&str>,
+        name: &str,
+        columns_only: bool,
+    ) -> Option<String> {
+        let name = key(name);
+        let unknown_table = table
+            .filter(|t| {
+                !list(&self.schema["tables"])
+                    .iter()
+                    .any(|v| same(&v["name"], t))
+            })
+            .map(key);
+        // Correct one component only. A valid qualifier always restricts the search.
+        let measures = if columns_only {
+            &[][..]
+        } else {
+            list(&self.schema["measures"])
+        };
+        let mut matches = list(&self.schema["columns"])
+            .iter()
+            .chain(measures)
+            .filter(|m| {
+                if let Some(t) = &unknown_table {
+                    same(&m["name"], &name) && Self::close_name(t, m["table"].as_str().unwrap())
+                } else {
+                    table.is_none_or(|t| same(&m["table"], t))
+                        && Self::close_name(&name, m["name"].as_str().unwrap())
+                }
+            });
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let member = quote_bracketed_name(first["name"].as_str().unwrap());
+        Some(if table.is_some() {
+            quote_table_name(first["table"].as_str().unwrap()) + &member
+        } else {
+            member
+        })
+    }
+
     pub fn reaches(&self, source: &str, target: &str) -> bool {
         let (source, target) = (key(source), key(target));
         source == target
@@ -145,6 +199,33 @@ impl Model {
                 .reachable
                 .get(&source)
                 .is_some_and(|set| set.contains(&target))
+    }
+
+    // One insertion, deletion, substitution or adjacent transposition, never a short-name guess.
+    fn close_name(folded: &str, candidate: &str) -> bool {
+        let candidate = key(candidate);
+        let n = folded.chars().count();
+        let m = candidate.chars().count();
+        if n.min(m) < 3 || n.abs_diff(m) > 1 {
+            return false;
+        }
+        let mut a = folded.chars();
+        let mut b = candidate.chars();
+        loop {
+            let (x, y) = (a.next(), b.next());
+            if x != y {
+                return match n.cmp(&m) {
+                    std::cmp::Ordering::Less => x.into_iter().chain(a).eq(b),
+                    std::cmp::Ordering::Greater => y.into_iter().chain(b).eq(a),
+                    std::cmp::Ordering::Equal => {
+                        a.as_str() == b.as_str() || a.next() == y && b.next() == x && a.eq(b)
+                    }
+                };
+            }
+            if x.is_none() {
+                return false;
+            }
+        }
     }
 
     pub fn can_relate(&self, source: &str, target: &str) -> bool {
