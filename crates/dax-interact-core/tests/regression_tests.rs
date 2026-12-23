@@ -10,6 +10,66 @@ use serde_json::{Value, json};
 use std::thread;
 
 #[test]
+fn unknown_references_only_suggest_a_unique_close_model_match() {
+    let schema = json!({
+        "tables": [{"name":"Item"}, {"name":"Other"}],
+        "columns": [
+            {"table":"Item","name":"Color"}, {"table":"Item","name":"Count"},
+            {"table":"Item","name":"Court"}, {"table":"Other","name":"Color"}
+        ],
+        "measures": [{"table":"Item","name":"Revenue"}], "relationships":[]
+    });
+    let hint = |result: Value| {
+        diagnostics(&result)
+            .iter()
+            .find(|d| d["code"] == "DAXR1002_UNKNOWN_REFERENCE")
+            .unwrap()["fixHint"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for (dax, expected) in [
+        (
+            "EVALUATE VALUES('Item'[Colro])",
+            "Did you mean 'Item'[Color]?",
+        ),
+        (
+            "EVALUATE VALUES('Itm'[Color])",
+            "Did you mean 'Item'[Color]?",
+        ),
+        ("EVALUATE 'Iteem'", "Did you mean 'Item'?"),
+        ("EVALUATE ROW(\"N\", [Reveneu])", "Did you mean [Revenue]?"),
+    ] {
+        assert_eq!(hint(run_analyze(dax, None, Some(&schema))), expected);
+    }
+    for dax in [
+        "EVALUATE VALUES('Item'[Coust])",
+        "EVALUATE ROW(\"N\", [Colro])",
+        "EVALUATE VALUES('Item'[Missing])",
+        "EVALUATE VALUES('Other'[Cout])",
+        "EVALUATE 'It'",
+    ] {
+        assert_eq!(
+            hint(run_analyze(dax, None, Some(&schema))),
+            "Correct the reference or refresh the schema.",
+            "{dax}"
+        );
+    }
+    let filter = |column: &str| {
+        run_rewrite(
+            "EVALUATE 'Item'",
+            &json!({
+                "filters":[{"kind":"set","column":{"table":"Item","column":column},"values":[1]}]
+            }),
+            Some(&schema),
+        )
+    };
+    assert_eq!(hint(filter("Colour")), "Did you mean 'Item'[Color]?");
+    assert!(!hint(filter("Coust")).contains("Did you mean"));
+    assert!(!hint(filter("Reveneu")).contains("Did you mean"));
+}
+
+#[test]
 fn single_column_binding_types_matching_predicates_without_schema() {
     for kind in ["filterValues", "filterTable", "filterSlot"] {
         let slot = if kind == "filterValues" {

@@ -10,7 +10,7 @@ export function installPacked(root) {
   const modules = ["build", "bypass", "cli", "contracts", "dax_interact_wasm", "engine", "fabric",
     "highlights", "index", "json", "react", "runtime", "schema-import", "target", "verification", "verification-fabric"];
   const expected = ["LICENSE", "README.md", "package.json", "dist/dax_interact_wasm_bg.wasm",
-    "dist/THIRD-PARTY-NOTICES.txt", "dist/COPYRIGHT-library.html",
+    "dist/THIRD-PARTY-NOTICES.txt", "dist/COPYRIGHT-library.html", "dist/diagnostics.json",
     "dist/dax_interact_wasm_bg.wasm.d.ts", ...modules.flatMap(name => [`dist/${name}.js`, `dist/${name}.d.ts`])];
   assert.deepEqual(pack.files.map(file => file.path).sort(), expected.sort());
 
@@ -28,6 +28,7 @@ export function installPacked(root) {
     "--columns", "columns.json", "--relationships", "empty.json", "--measures", "empty.json");
   assert.equal(schema.columns[0].name, "Key");
   assert.equal(cli("check", "query.dax", "--json")[0].path, "query.dax");
+  assert.equal(cli("explain", "DAXR1002", "--json").code, "DAXR1002_UNKNOWN_REFERENCE");
   assert.equal(cli("rewrite", "query.dax", "--json", "--request", "request.json").dax, 'EVALUATE ROW("Value", 1)');
   assert.equal(cli("bench", "query.dax", "--json", "--request", "request.json", "--iterations", "2").iterations, 2);
   return join(root, pack.filename);

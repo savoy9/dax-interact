@@ -169,16 +169,23 @@ pub fn compile(
         return Err(Refusal::new("Missing predicate or invalid filter mode."));
     }
     let fs = fields(p);
-    if fs.is_empty()
-        || fs.iter().any(|f| {
-            table(f).trim().is_empty()
-                || column(f).trim().is_empty()
-                || !model.schema.is_null() && model.column(table(f), column(f)).is_none()
-        })
-    {
-        return Err(
-            Refusal::new("Expected valid filter columns.").code("DAXR1002_UNKNOWN_REFERENCE")
-        );
+    let mut invalid = fs.iter().filter(|f| {
+        table(f).trim().is_empty()
+            || column(f).trim().is_empty()
+            || !model.schema.is_null() && model.column(table(f), column(f)).is_none()
+    });
+    let bad = invalid.next();
+    if fs.is_empty() || bad.is_some() {
+        let mut error = Refusal::new("Expected valid filter columns.")
+            .code("DAXR1002_UNKNOWN_REFERENCE")
+            .hint("Supply a valid table and column or refresh the schema.");
+        if let Some(field) = bad
+            && invalid.next().is_none()
+            && let Some(s) = model.suggest_member(Some(table(field)), column(field), true)
+        {
+            error = error.hint(format!("Did you mean {s}?"));
+        }
+        return Err(error);
     }
     let names = fs.iter().map(field_dax).collect::<Vec<_>>();
     let col = &names[0];
