@@ -82,6 +82,135 @@ fn schema_import_validates_before_replacing_a_snapshot() {
 }
 
 #[test]
+fn schema_diff_reports_changed_objects_and_only_changed_queries() {
+    let dir = env::temp_dir().join(format!("dax-diff-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let old = json!({
+        "tables":[{"name":"T"}, {"name":"U"}],
+        "columns":[{"table":"T","name":"K"}, {"table":"T","name":"X","dataType":"int64"}],
+        "measures":[{"table":"T","name":"M"}], "relationships":[], "caseSensitive":false
+    });
+    let new = json!({
+        "tables":[{"name":"U"}, {"name":"T"}, {"name":"V"}],
+        "columns":[{"table":"T","name":"X","dataType":"double"}, {"table":"T","name":"K"}],
+        "measures":[], "relationships":[], "caseSensitive":true
+    });
+    fs::write(dir.join("old"), old.to_string()).unwrap();
+    fs::write(dir.join("new"), new.to_string()).unwrap();
+    let args = ["schema", "diff", "old", "new", ".", "--json"];
+    assert!(run(&dir, &args, 2).0.is_empty());
+    fs::create_dir(dir.join("sub")).unwrap();
+    let sales = Path::new(".").join("sub").join("sales.dax");
+    fs::write(dir.join(&sales), r#"EVALUATE ROW("Sales", [M])"#).unwrap();
+    fs::write(dir.join("same.dax"), "EVALUATE VALUES('T'[K])").unwrap();
+    fs::write(dir.join("invalid.dax"), "EVALUATE (").unwrap();
+    fs::write(
+        dir.join("already.dax"),
+        r#"EVALUATE ROW("N", [Missing] + [M])"#,
+    )
+    .unwrap();
+    let (out, err) = run(&dir, &args, 1);
+    assert!(err.is_empty());
+    let report: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["breaking"], true);
+    assert_eq!(report["objects"].as_array().unwrap().len(), 4);
+    assert_eq!(report["objects"][0]["kind"], "model");
+    assert_eq!(report["objects"][1]["new"], new["tables"][2]);
+    assert_eq!(
+        report["objects"][2],
+        json!({
+            "kind":"column", "change":"modified", "old":old["columns"][1], "new":new["columns"][0]
+        })
+    );
+    assert_eq!(
+        report["objects"][3],
+        json!({
+            "kind":"measure", "change":"removed", "old":old["measures"][0], "new":null
+        })
+    );
+    let queries = report["queries"].as_array().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0]["breaking"], false);
+    assert_eq!(queries[0]["old"]["tier"], "Incompatible");
+    assert_eq!(queries[1]["breaking"], true);
+    assert_eq!(queries[1]["old"]["tier"], "Canonical");
+    assert_eq!(queries[1]["new"]["tier"], "Incompatible");
+    assert_eq!(
+        queries[1]["new"]["diagnostics"][0]["code"],
+        "DAXR1002_UNKNOWN_REFERENCE"
+    );
+    let (text, _) = run(&dir, &args[..5], 1);
+    assert!(text.contains("removed measure") && text.contains("DAXR1002_UNKNOWN_REFERENCE"));
+    assert!(text.contains(&format!(
+        "BREAK {}: Canonical -> Incompatible",
+        sales.display()
+    )));
+    let (fixed, _) = run(&dir, &["schema", "diff", "new", "old", "."], 0);
+    assert!(fixed.contains("Incompatible -> Canonical"));
+    fs::write(dir.join("new"), "{}").unwrap();
+    assert!(run(&dir, &args, 2).0.is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn schema_diff_flags_a_weaker_supported_tier_with_a_single_query_config() {
+    let dir = env::temp_dir().join(format!("dax-tier-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut schema = json!({
+        "tables":[{"name":"T"}, {"name":"U"}], "relationships":[],
+        "columns":[{"table":"T","name":"K"}, {"table":"T","name":"Flag"}],
+        "measures":[{"table":"T","name":"Amount"}]
+    });
+    fs::write(dir.join("old"), schema.to_string()).unwrap();
+    schema["measures"][0]["table"] = json!("U");
+    fs::write(dir.join("new"), schema.to_string()).unwrap();
+    fs::write(
+        dir.join("config"),
+        r#"{"parameters":{"N":{"kind":"scalar"}}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("query.dax"), r#"DEFINE VAR n = @N
+EVALUATE FILTER(CALCULATETABLE(SUMMARIZECOLUMNS('T'[K], "V", CALCULATE([Amount], 'T'[Flag] = "a")), 'T'[Flag] IN { "a", "b" }), NOT ISBLANK([V]))"#).unwrap();
+    for snapshot in ["old", "new"] {
+        run(
+            &dir,
+            &[
+                "check",
+                "query.dax",
+                "--schema",
+                snapshot,
+                "--config",
+                "config",
+            ],
+            0,
+        );
+    }
+    let (text, _) = run(
+        &dir,
+        &[
+            "schema",
+            "diff",
+            "old",
+            "new",
+            "query.dax",
+            "--config",
+            "config",
+        ],
+        1,
+    );
+    assert!(
+        text.contains("BREAK query.dax: Hybrid -> Parameterized"),
+        "{text}"
+    );
+    run(
+        &dir,
+        &["schema", "diff", "old", "new", ".", "--config", "config"],
+        2,
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn check_separates_text_diagnostics_and_applies_strict_only_to_warnings() {
     let (stdout, stderr) = run(Path::new(FIXTURES), &["check", "invoice-lines.dax"], 0);
     assert_eq!(

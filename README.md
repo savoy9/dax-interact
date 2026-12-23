@@ -119,6 +119,8 @@ npx dax-interact check queries --schema schema.json --strict
 
 By contrast, `CALCULATE([Sales], ALL('Customers'))` as a displayed value warns even for a deliberate total. A nested `SUMMARIZECOLUMNS` also warns if the interaction reaches only an outer `ROW` and cannot intersect the inner reset. `DAXR3010_FILTER_RESET` names the affected table or columns (or all tables for a global reset). Unrecognized uses and variables shared with a displayed total still warn. `filter-target` and `ignore-filters` control placement, not warning suppression.
 
+Before deploying a model change, run [`npx dax-interact schema diff old.json new.json queries`](docs/reference.md#compare-model-schemas). It lists changed model objects and queries whose tier or diagnostics change, and exits 1 if a query newly fails `check` or loses support.
+
 ## What it is not
 
 - **Not a query executor.** It returns DAX; you run it.

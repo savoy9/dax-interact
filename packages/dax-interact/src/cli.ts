@@ -7,20 +7,24 @@ import { importSchema } from "./schema-import.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 
 function parse([command, path, ...args]: string[]) {
-  if (!path || !["check", "rewrite", "bench"].includes(command))
+  const diff = command === "schema" && path === "diff" ? args.splice(0, 2) : undefined;
+  if (diff) path = args.shift() ?? "";
+  if (!path || (diff ? [...diff, path].some(p => !p || p.startsWith("--")) : !["check", "rewrite", "bench"].includes(command)))
     throw new Error(`Usage: dax-interact check|rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--strict] [--json] [--iterations N]
-       dax-interact schema import (--catalog FILE | --tables FILE --columns FILE --relationships FILE --measures FILE) --case-sensitive true|false [--output FILE]`);
+       dax-interact schema import (--catalog FILE | --tables FILE --columns FILE --relationships FILE --measures FILE) --case-sensitive true|false [--output FILE]
+       dax-interact schema diff OLD NEW PATH [--config FILE] [--strict] [--json]`);
+  const checking = command === "check" || diff !== undefined;
   const options = new Map<string, string>();
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     if (options.has(flag)) throw new Error(`Duplicate option: ${flag}`);
-    if (flag === "--json" || flag === "--strict" && command === "check") options.set(flag, "");
-    else if (i + 1 < args.length && (flag === "--schema" || flag === "--config" ||
-        flag === "--request" && command !== "check" || flag === "--iterations" && command === "bench"))
+    if (flag === "--json" || flag === "--strict" && checking) options.set(flag, "");
+    else if (i + 1 < args.length && (flag === "--schema" && !diff || flag === "--config" ||
+        flag === "--request" && !checking || flag === "--iterations" && command === "bench"))
       options.set(flag, args[++i]);
     else throw new Error(`Invalid or incomplete option: ${flag}`);
   }
-  return { command, path, options };
+  return { command, path, options, diff };
 }
 
 function read(path: string) {
@@ -67,7 +71,7 @@ function collectQueries(path: string, files: string[], ancestors: Set<string>) {
   ancestors.delete(target);
 }
 
-function check(engine: WasmEngine, path: string, options: Map<string, string>, config?: string, schema?: string) {
+function queryPaths(path: string, config?: string) {
   const files: string[] = [];
   if (statSync(path).isDirectory()) {
     if (config !== undefined) throw new Error("--config applies to a single query file, not a directory.");
@@ -75,6 +79,10 @@ function check(engine: WasmEngine, path: string, options: Map<string, string>, c
     files.sort();
   } else files.push(path);
   if (!files.length) throw new Error("No .dax files found.");
+  return files;
+}
+
+function check(engine: WasmEngine, files: string[], options: Map<string, string>, config?: string, schema?: string) {
   const results = files.map(path => ({
     path, analysis: decode<QueryAnalysis>(engine.analyzeQuery(read(path), config, schema)),
   }));
@@ -112,10 +120,18 @@ function bench(engine: WasmEngine, dax: string, request: string, count: string, 
   return 0;
 }
 
-function run(engine: WasmEngine, { command, path, options }: ReturnType<typeof parse>) {
+function run(engine: WasmEngine, { command, path, options, diff }: ReturnType<typeof parse>) {
   const schema = options.has("--schema") ? read(options.get("--schema")!) : undefined;
   const config = options.has("--config") ? read(options.get("--config")!) : undefined;
-  if (command === "check") return check(engine, path, options, config, schema);
+  if (diff) {
+    const files = queryPaths(path, config);
+    const [breaking, output]: [boolean, string] = JSON.parse(engine.cliDiffSchema(
+      read(diff[0]), read(diff[1]), JSON.stringify(files.map(file => [file, read(file)])),
+      config, options.has("--strict"), options.has("--json")));
+    console.log(output);
+    return breaking ? 1 : 0;
+  }
+  if (command === "check") return check(engine, queryPaths(path, config), options, config, schema);
   if (!options.has("--request")) throw new Error("--request is required.");
   const input = engine.cliRequest(read(options.get("--request")!), config, command === "bench");
   const dax = read(path);
