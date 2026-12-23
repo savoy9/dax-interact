@@ -22,7 +22,7 @@ fn support(analysis: &Value) -> u8 {
 
 fn object_changes(old: &Value, new: &Value) -> Result<Vec<Value>, String> {
     let mut changes = Vec::new();
-    let settings = |schema: &Value| json!({"caseSensitive": schema["caseSensitive"], "collation": schema["collation"]});
+    let settings = |schema: &Value| json!({"caseSensitive": schema["caseSensitive"] == true, "collation": schema["collation"]});
     let before = settings(old);
     let after = settings(new);
     if before != after {
@@ -143,4 +143,25 @@ fn text(objects: &[Value], queries: &[Value]) -> String {
         }
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_case_sensitive_defaults_to_false() {
+        let missing = json!({});
+        let insensitive = json!({"caseSensitive": false});
+        let sensitive = json!({"caseSensitive": true});
+
+        let changes = object_changes(&missing, &insensitive).unwrap();
+        assert!(changes.is_empty(), "unexpected changes: {changes:?}");
+        for old in [&missing, &insensitive] {
+            let changes = object_changes(old, &sensitive).unwrap();
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0]["kind"], "model");
+            assert_eq!(changes[0]["change"], "modified");
+        }
+    }
 }
