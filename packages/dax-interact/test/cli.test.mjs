@@ -16,6 +16,45 @@ function cli(status, ...args) {
   return child;
 }
 
+test("prepared output identity matches a synthetic connector result and both JSON CLIs", async t => {
+  const { query, table } = JSON.parse(readFileSync(new URL("./output-result.json", import.meta.url), "utf8"));
+  const root = mkdtempSync(join(tmpdir(), "dax-outputs-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "query.dax"), model = join(root, "schema.json"), input = join(root, "request.json");
+  const typed = structuredClone(schema);
+  typed.measures.find(m => m.name === "Net sales EUR").dataType = "Currency";
+  const request = { orderBy: [{ column: { table: "Trend Date", column: "Year Month" } }] };
+  writeFileSync(file, query);
+  writeFileSync(model, JSON.stringify(typed));
+  writeFileSync(input, JSON.stringify(request));
+  const client = new DaxClient({ schema: typed });
+  t.after(() => client.dispose());
+  const plan = await client.prepare(query);
+  const { analysis } = plan;
+  assert.deepEqual(await client.analyzeQuery(query), analysis);
+  assert.equal(analysis.outputColumnsComplete, true);
+  assert.deepEqual(analysis.outputColumns.map(({ table, name }) => `${table ?? ""}[${name}]`),
+    table.columns.map(c => c.name));
+  assert.deepEqual(analysis.outputColumns.map(c => table.rows[0][c.ordinal]), ["2026-01", 7, 14]);
+  assert.equal(analysis.outputColumns[1].dataType, "Currency");
+  assert.equal(analysis.outputColumns[2].lineage.kind, "derived");
+  const { addedOutputColumns } = await plan.rewrite(request);
+  assert.deepEqual(addedOutputColumns, [{ ordinal: 0, table: "Trend Date", name: "Month Start", role: "sortHelper" }]);
+  assert.equal((await plan.rewrite()).addedOutputColumns, undefined);
+  plan.release();
+  for (const [command, extra] of [["check", []], ["rewrite", ["--request", input]]]) {
+    const args = [command, file, "--schema", model, "--json", ...extra];
+    const verify = result => command === "check" ? assert.deepEqual(result[0].analysis, analysis)
+      : assert.deepEqual(result.addedOutputColumns, addedOutputColumns);
+    verify(JSON.parse(cli(0, ...args).stdout));
+    if (process.env.DAX_INTERACT_CLI) {
+      const native = spawnSync(process.env.DAX_INTERACT_CLI, args, { encoding: "utf8" });
+      assert.equal(native.status, 0, native.stderr || native.stdout);
+      verify(JSON.parse(native.stdout));
+    }
+  }
+});
+
 test("check keeps relative directory prefixes and follows platform extension matching", t => {
   const root = mkdtempSync("dax-cli-");
   t.after(() => rmSync(root, { recursive: true, force: true }));

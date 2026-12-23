@@ -323,7 +323,7 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
         }
         "table" => "name:str isHidden:bool isCalculationGroup:bool",
         "column" => "table:str name:str dataType:str sortByColumn:str isKey:bool isHidden:bool",
-        "measure" => "table:str name:str",
+        "measure" => "table:str name:str dataType:str",
         "relationship" => {
             "fromTable:str fromColumn:str toTable:str toColumn:str fromCardinality:str toCardinality:str crossFilterBehavior:str isActive:bool"
         }

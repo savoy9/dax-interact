@@ -39,6 +39,24 @@ Supply bindings at preparation, not on prepared rewrites. For one-shot calls use
 
 Set `explain: true` on a request to collect placement, binding, reset and highlight decisions for one rewrite. Share only `result.explanation` (`decisions` or the human-readable `summary`), not the surrounding result, which can contain DAX and identifiers. See the [SDK example and decision fields](../packages/dax-interact/README.md#browser-worker-and-node-setup). Tracing is off by default.
 
+### Prepared output columns
+
+`analyze_query` / `analyze_value`, WASM and SDK `analyzeQuery`, `prepared.analysis` and both CLIs' `check --json` share one analysis contract. `outputColumns` is an ordered array, not a name map. Keep duplicate names. `ordinal` is zero-based, `name` is the unescaped output label, and `table` is present for a qualified output, not for an explicit alias. These are **output identity**, not instructions about what to filter or highlight.
+
+For `EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month], "Sales", [Net sales EUR], "Twice", 2 * [Net sales EUR])`, the [synthetic connector recording](../packages/dax-interact/test/output-result.json) illustrates one naming convention:
+
+| ordinal | name | connector header | role | lineage |
+| --- | --- | --- | --- | --- |
+| 0 | Year Month | `Trend Date[Year Month]` | `groupingKey` | direct column `Trend Date[Year Month]` |
+| 1 | Sales | `[Sales]` | `measure` | direct measure `Invoices[Net sales EUR]` |
+| 2 | Twice | `[Twice]` | `expression` | derived from `Invoices[Net sales EUR]` |
+
+Check actual headers and positions against your connector. Do not strip brackets or assume all connectors qualify names alike. For example, `SELECTCOLUMNS('Account', "Customer", 'Account'[Key])` produces an unqualified `Customer` with `role: "column"` and `lineage: {kind: "direct", source: {kind: "column", table: "Account", name: "Key"}}`. Only a direct **column** source identifies a candidate model field. `derived.dependencies` lists explicit model references in first-use order, not filter targets or the internals of measures. Constants have no dependencies. `dataType` is optional and comes from known schema types (including optional measure `dataType` or INFO.VIEW `DataType`).
+
+`SUMMARIZECOLUMNS` reports grouping keys, `ROLLUPADDISSUBTOTAL` flags (`rollupFlag`) and named expressions. A projected backing column for another projected field's `sortByColumn` is a `sortHelper`. `ROW`, `SELECTCOLUMNS`, `ADDCOLUMNS`, table variables and shape-preserving wrappers such as `TOPN` retain proven references. `outputColumnsComplete` means the full **shape** is known, not that every lineage is known. Ambiguous names, missing schema or unsupported expressions can yield `lineage: {kind: "unknown"}`; a role can also be `unknown`. `UNION` can keep first-input names without promising lineage. Joins and unknown inherited table widths can give incomplete lists and `null` ordinals. Require an explicit mapping when facts are missing; this metadata never gates rewriting.
+
+Preparation caches the analysis. Successful rewrites report only additions as `addedOutputColumns` (omitted when unchanged). Insert these identities at their **final** ordinals in ascending order: a backing grouping column can come first, whereas a generated sort alias or an existing `singleQuery` highlight pair is appended. For example, sorting the summary above by Year Month adds `{"name":"Month Start","table":"Trend Date","role":"sortHelper","ordinal":0}`. In `dualQuery` the same additions apply to both outputs. No lineage pass runs on the rewritten DAX.
+
 ### Request example
 
 ```json

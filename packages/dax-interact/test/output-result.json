@@ -1,0 +1,11 @@
+{
+  "query": "EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month], \"Sales\", [Net sales EUR], \"Twice\", 2 * [Net sales EUR])",
+  "table": {
+    "columns": [
+      {"name": "Trend Date[Year Month]"},
+      {"name": "[Sales]"},
+      {"name": "[Twice]"}
+    ],
+    "rows": [["2026-01", 7, 14]]
+  }
+}

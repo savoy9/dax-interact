@@ -4,6 +4,8 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+mod output;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Projection {
     pub alias: String,
@@ -264,7 +266,7 @@ impl Plan {
                 "error",
             ));
         }
-        if self.evaluate.is_none()
+        let unsupported_query = self.evaluate.is_none()
             || self
                 .ast
                 .children(root)
@@ -277,8 +279,8 @@ impl Plan {
                     .children(e)
                     .into_iter()
                     .any(|n| self.ast.kind(n) == VisualShapeClause)
-            })
-        {
+            });
+        if unsupported_query {
             self.diagnostic(
                 "DAXR1001_QUERY",
                 "Expected a single ordinary EVALUATE.",
@@ -437,6 +439,7 @@ impl Plan {
         } else {
             "Hybrid"
         };
+        let (columns, complete) = self.output_columns(parsed && !unsupported_query);
         self.analysis = json!({
             "tier": tier,
             "capabilities": {
@@ -446,8 +449,10 @@ impl Plan {
                 "topNPaging": false
             },
             "variables": variables,
+            "outputColumnsComplete": complete,
             "diagnostics": self.state.diagnostics
         });
+        self.analysis["outputColumns"] = Value::Array(columns);
     }
 }
 
