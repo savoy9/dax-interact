@@ -137,10 +137,10 @@
   },
   {
     "code": "DAXR3001_SCHEMA_UNAVAILABLE",
-    "severity": "warning",
-    "cause": "Without model metadata the planner can use syntax only, not relationship propagation.",
+    "severity": "warning or error",
+    "cause": "Without a model schema, query analysis warns and continues with syntax only, without relationship propagation. Slicer option queries require a schema and are refused with an error.",
     "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", 1)"},
-    "fix": "Supply a current model snapshot with --schema.",
+    "fix": "Supply a current model snapshot with --schema or load the model schema before building slicer options.",
     "escapeHatch": "For offline work, use a previously validated snapshot from the same model and permission scope."
   },
   {
