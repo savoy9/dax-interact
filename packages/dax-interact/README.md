@@ -1,6 +1,6 @@
 # dax-interact
 
-ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. The adapter targets the optional `@microsoft/fabric-interaction-manager` ^1.5.0 peer without importing it at runtime.
+ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. Only the offline `/verification/fabric` entry imports the optional `@microsoft/fabric-interaction-manager` ^1.5.0 peer at runtime.
 
 ## Node CLI
 
@@ -178,6 +178,53 @@ function Trend() {
 Eligible initial loads and clears skip planning. Complex predicate defaults and sets whose fields cannot be matched exactly go through Core instead of executing `defaultDax` unchecked. Filter changes reuse one target-owned prepared query. Refusals and unsupported highlights never call the executor; degraded results retain diagnostics. Publish UI changes from state, not inside `execute`: newer interactions and cleanup suppress late results and errors but do not cancel a running host request.
 
 Treat options as immutable. Unregister and register again for a new template or model (supply the new model's manager and client); the hook handles replacements automatically. Keep manager and client identities stable between renders. Cleanup releases only this registration, never the shared client. Neither the base import nor `/target` imports React or the manager at runtime.
+
+## Offline verification plans
+
+`dax-interact/verification` generates candidate interactions, not queries or equivalence verdicts. It needs no project loader, manager, browser, WASM or model. Declare the available fields and resolved effects, or use `createFabricVerification(configuration)` from `dax-interact/verification/fabric` with an Interaction Manager v1.5 configuration instead.
+
+```ts
+import { createVerificationPlan, expandVerificationPlan, assessMeaningfulness } from "dax-interact/verification";
+
+const plan = createVerificationPlan({
+  targets: ["trend", "detail"],
+  sources: {
+    region: { fields: ["Region"], sourceEffect: "filter", effects: { trend: "filter", detail: "none" } },
+    bars: { fields: ["Type"], sourceEffect: "auto", effects: { trend: "highlight", detail: "filter" } },
+  },
+});
+const pick = (fieldId: string, value: string) => ({
+  predicates: [{ type: "set", fieldId, values: [{ kind: "value", value }] }],
+} as const);
+// Synthetic example. Supply reviewed selections separately; the planner never samples values.
+const { coverage, getCase } = expandVerificationPlan(plan, {
+  sources: {
+    region: { first: pick("Region", "West"), second: pick("Region", "East") },
+    bars: { first: pick("Type", "Bike"), second: pick("Type", "Helmet") },
+  },
+  scenarios: {
+    "multiSelect:bars": { notApplicable: "The chart only supports single selection." },
+    "select:region": { sources: { region: { first: {
+      predicates: [{ type: "set", fieldId: "Region", values: [{ kind: "blank" }] }],
+    } } } },
+    "combine:bars:region": {
+      sources: { region: { first: pick("Region", "North") } },
+      assertions: [{ output: "sales", kind: "changed" }],
+    },
+  },
+}, { strict: true });
+const testCase = getCase("combine:bars:region");
+const assessment = assessMeaningfulness(testCase.assertions, { sales: { changed: false } });
+// invalidTestCase: this probe didn't exercise the expected change, not a regression.
+```
+
+Each case starts empty. Sorted source IDs (URI-encoded in scenario IDs) give stable `baseline`, `select`, `clear`, `switch` and `multiSelect` cases. Each step replaces the source's entire selection; `[]` clears it. Set `multiSelect: false` to omit that candidate. A selection can contain multiple predicates, e.g. a label and its identity keys. A `set` with `values: []` stays active and matches nothing. Override individual slots for known empty intersections; other slots still use the source defaults.
+
+Omitted effects mean `none`. Sources with no fields or no enabled targets produce no cases. Sources sharing an enabled target get a pairwise `combine` case, except that two `auto` sources switch in both directions instead of coexisting. This is not exhaustive routing coverage. The Fabric adapter returns `{ plan, resolve }`: `resolve(getCase(id))` replays the steps in a fresh manager and returns its final `ResolvedTargetInteractions` by target, including filters, highlight and ranking scope. Use the same configuration for planning and replay. The manager validates selection semantics; no application listeners run.
+
+`coverage` reports `covered` (probes supplied), `notCovered` (missing slots), or `notApplicable` (nonempty public reason required). Strict mode throws on gaps. Only covered cases can be retrieved. Optional `nonempty` and `changed` assertions use host-supplied `rowCount` and `changed` relative to the host's chosen reference. Outcomes are `notRequested`, `notObserved`, `satisfied` or `invalidTestCase`. None implies that two implementations agree.
+
+Storage is caller-owned. Save `JSON.stringify(plan)` at any path and pass the parsed object back to `expandVerificationPlan`. Keep plans and logical mapping documents apart from reviewed probes and sensitive captures. For a split layout, store `{ version, interactions }` and `scenarios` separately and reassemble with `{ ...header, scenarios }`; a private bundle can instead contain `{ plan, probes }`. Don't serialize `getCase` results or resolved states into public reports: they contain selections. The plan and coverage contain IDs, effects, steps and any public exclusion reasons, not probe values or observed rows.
 
 ## Cross-highlight results
 
