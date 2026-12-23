@@ -298,9 +298,9 @@ EVALUATE ROW("N", 1-@N)
 
 ## DAXR3001_SCHEMA_UNAVAILABLE
 
-**Severity:** warning
+**Severity:** warning or error
 
-Without model metadata the planner can use syntax only, not relationship propagation.
+Without a model schema, query analysis warns and continues with syntax only, without relationship propagation. Slicer option queries require a schema and are refused with an error.
 
 **Example** (`check`)
 
@@ -308,7 +308,7 @@ Without model metadata the planner can use syntax only, not relationship propaga
 EVALUATE ROW("N", 1)
 ```
 
-**Fix:** Supply a current model snapshot with --schema.
+**Fix:** Supply a current model snapshot with --schema or load the model schema before building slicer options.
 
 **Escape hatch:** For offline work, use a previously validated snapshot from the same model and permission scope.
 

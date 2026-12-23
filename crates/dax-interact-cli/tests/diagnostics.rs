@@ -1,4 +1,6 @@
-use dax_interact_core::{PreparedQueryRegistry, analyze_query, rewrite, suggest_bindings};
+use dax_interact_core::{
+    PreparedQueryRegistry, analyze_query, build_slicer_query, rewrite, suggest_bindings,
+};
 use serde_json::Value;
 use std::{collections::BTreeSet, fmt::Write, fs, path::Path};
 
@@ -98,6 +100,37 @@ fn examples_still_emit_the_documented_code_and_severity() {
                 && severity.split(" or ").any(|s| d["severity"] == s)),
             "stale example for {}: {result}",
             entry["code"]
+        );
+    }
+}
+
+#[test]
+fn missing_schema_warns_for_analysis_but_refuses_slicer_options() {
+    let entry = catalog()
+        .into_iter()
+        .find(|entry| entry["code"] == "DAXR3001_SCHEMA_UNAVAILABLE")
+        .unwrap();
+    let analysis = exercise(&entry["example"]);
+    let slicer: Value = serde_json::from_str(&build_slicer_query(
+        r#"{"field":{"table":"T","column":"K"}}"#,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(slicer["status"], "refused");
+    for (result, severity) in [(analysis, "warning"), (slicer, "error")] {
+        assert!(
+            result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == entry["code"] && d["severity"] == severity)
+        );
+        assert!(
+            entry["severity"]
+                .as_str()
+                .unwrap()
+                .split(" or ")
+                .any(|s| s == severity)
         );
     }
 }
