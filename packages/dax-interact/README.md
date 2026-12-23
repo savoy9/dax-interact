@@ -79,6 +79,10 @@ await connector.executeQuery({ query: result.dax });
 
 `const prepared = await client.prepare(query)` returns a `PreparedQuery` with `analysis` and `metrics`. Reuse `await prepared.rewrite(request)` to force the engine path, including for the first page. Pass the returned `stateHash` with `startAt.values` for inclusive paging. A capped `TOPN` supports dynamic ordering but refuses a matching cursor; use an uncapped template for `START AT`.
 
+`prepared.analysis` is a snapshot taken at preparation. If you prepare before background schema hydration finishes, the snapshot stays syntax-only even when a rewrite refreshes the internal plan. After hydration, prepare again for updated lineage and types, or use `client.analyzeQuery(query)` for the current analysis.
+
+For `outputColumns`, use zero-based `ordinal`, not the potentially duplicated `name`. Check `outputColumnsComplete` before relying on positions. Only `lineage.kind === "direct"` with `lineage.source.kind === "column"` identifies a model column; derived dependencies and unknowns are not filter targets. Successful rewrites can include `addedOutputColumns` at their final ordinals. See [output identity and connector naming](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#prepared-output-columns).
+
 Call `prepared.release()` when finished and `client.dispose()` on teardown. Each client owns its engine and keeps 256 active plans in LRU order. Repeated preparations share a plan but can be released independently. Live prepared queries retain their templates across eviction and schema changes and re-prepare lazily. Boot and schema waits can overlap, so the timing components need not sum to `totalMs`.
 
 To explain a single rewrite, opt in on the request, not on the prepared query:

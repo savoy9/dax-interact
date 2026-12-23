@@ -17,7 +17,7 @@ export function schemaJson(s: ModelSchema) {
     tables: s.tables?.map(({ name, isHidden, isCalculationGroup }) => ({ name, isHidden, isCalculationGroup })),
     columns: s.columns?.map(({ table, name, dataType, sortByColumn, isKey, isHidden }) =>
       ({ table, name, dataType, sortByColumn, isKey, isHidden })),
-    measures: s.measures?.map(({ table, name }) => ({ table, name })),
+    measures: s.measures?.map(({ table, name, dataType }) => ({ table, name, dataType })),
     relationships: s.relationships?.map(({ fromTable, fromColumn, toTable, toColumn, fromCardinality, toCardinality,
       crossFilterBehavior, isActive }) =>
       ({ fromTable, fromColumn, toTable, toColumn, fromCardinality, toCardinality, crossFilterBehavior, isActive })),

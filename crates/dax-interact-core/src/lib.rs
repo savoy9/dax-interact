@@ -423,6 +423,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
 
         struct BuiltOutput {
             key_types: Vec<Option<String>>,
+            added: Vec<Value>,
             cursor_pos: usize,
             edits: Vec<(usize, usize, String)>,
             text: String,
@@ -447,6 +448,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
             let text = w.render(None)?;
             Ok(BuiltOutput {
                 key_types: w.key_types,
+                added: w.added_output_columns,
                 cursor_pos: w.cursor,
                 edits: w.edits,
                 text,
@@ -455,7 +457,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
 
         let no_filters = filters.is_empty();
         let second_filters = (mode == Some("dualQuery")).then(|| filters.clone());
-        let first = build(filters, mode == Some("highlightOnly"))?;
+        let mut first = build(filters, mode == Some("highlightOnly"))?;
         let second = second_filters
             .map(|filters| build(filters, true))
             .transpose()?;
@@ -481,6 +483,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
         let emit = |built: BuiltOutput| {
             let BuiltOutput {
                 key_types,
+                added: _,
                 cursor_pos,
                 edits,
                 mut text,
@@ -523,6 +526,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
             }
             Ok(text)
         };
+        let mut added = std::mem::take(&mut first.added);
         let dax = emit(first)?;
         let highlight = second.map(emit).transpose()?;
         result = json!({
@@ -532,6 +536,22 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
         });
         if let Some(s) = highlight {
             result["highlightDax"] = s.into();
+        }
+        // Both dual-query outputs have the same projection. Grouping sort
+        // columns precede the prepared columns; generated aliases follow them.
+        if !added.is_empty() {
+            let width = list(&plan.analysis["outputColumns"]).len();
+            for (i, column) in added.iter_mut().enumerate() {
+                let ordinal = if column.get("table").is_some() {
+                    i
+                } else {
+                    width + i
+                };
+                column["ordinal"] = (plan.analysis["outputColumnsComplete"] == true)
+                    .then_some(ordinal)
+                    .into();
+            }
+            result["addedOutputColumns"] = Value::Array(added);
         }
         Ok(())
     };
