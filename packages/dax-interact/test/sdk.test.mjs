@@ -387,6 +387,36 @@ EVALUATE
   }
 });
 
+test("prepared GROUPBY narrows the inner summary without enabling paired highlights", async () => {
+  const model = { ...dateModel, columns: [...dateModel.columns, { table: "T", name: "Flag", dataType: "String" }] };
+  const summary = `SUMMARIZECOLUMNS('T'[D], 'T'[K], "V", SUM('T'[X]))`;
+  const key = { kind: "set", column: { table: "T", column: "K" }, values: ["x"] };
+  for (const schema of [model, undefined]) {
+    const client = new DaxClient({ schema });
+    try {
+      for (const input of [summary, `CALCULATETABLE(${summary}, 'T'[Flag] = "keep")`]) {
+        const dax = `DEFINE VAR G = ${input}\nEVALUATE GROUPBY(G, 'T'[D], "N", SUMX(CURRENTGROUP(), IF([V] > 0, 1, 0)))`;
+        const analysis = await client.analyzeQuery(dax);
+        assert.equal(analysis.tier, "Canonical");
+        assert.equal(analysis.capabilities.crossFilter, true);
+        assert.equal(analysis.capabilities.singleQueryHighlight, false);
+        const prepared = await client.prepare(dax);
+        for (const [filter, value] of [[key, `TREATAS({ "x" }, 'T'[K])`], [sinceJanuary, "__ix_f1"]]) {
+          const result = await prepared.rewrite({ filters: [filter] });
+          assert.equal(result.status, schema ? "ok" : "degraded", JSON.stringify(result.diagnostics));
+          assert.ok(result.dax.endsWith(dax.slice(7).replace(`"V",`, `KEEPFILTERS(${value}), "V",`)), result.dax);
+        }
+        const paired = await prepared.rewrite({ highlights: [key], highlightMode: "singleQuery" });
+        assert.ok(!paired.dax && paired.diagnostics.some(d => d.code === "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT"));
+        const dual = await prepared.rewrite({ highlights: [key], highlightMode: "dualQuery" });
+        assert.equal(dual.dax, dax);
+        assert.ok(dual.highlightDax.endsWith(dax.slice(7).replace(`"V",`, `KEEPFILTERS(__ix_hl1), "V",`)));
+        prepared.release();
+      }
+    } finally { client.dispose(); }
+  }
+});
+
 test("FILTER preserves the result alias and intersects ALL keys before SELECTCOLUMNS", async () => {
   const result = `EVALUATE FILTER(CALCULATETABLE(SUMMARIZECOLUMNS('T'[D], "V", SUM('T'[X])), 'T'[K]="x"), NOT ISBLANK([V]))`;
   const projection = `EVALUATE SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= TODAY()), "Day", 'T'[D])`;
