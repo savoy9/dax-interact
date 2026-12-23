@@ -162,6 +162,9 @@ impl<'a, 'b> Writer<'a, 'b> {
         {
             let p = &filter.predicate;
             let mode = p["mode"].as_str().unwrap_or("keepFilters");
+            if plan.ranked_packet && mode == "nonVisual" {
+                return Err(self.missing());
+            }
             if mode == "replace" || !p["parameter"].is_null() {
                 return Err(Refusal::new(
                     "Replacement or named predicate requires a matching parameter with a default.",

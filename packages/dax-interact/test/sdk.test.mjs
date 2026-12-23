@@ -452,6 +452,45 @@ test("prepared result FILTER keeps scoped calculations separate from the interac
   }
 });
 
+test("prepared single-slot UNION filters the title and pre-rank summary, never the projections", async () => {
+  const dax = read("countries.dax.txt");
+  const model = {
+    tables: ["Geo", "Dates", "Sales"].map(name => ({ name })), relationships: [],
+    columns: [{ table: "Geo", name: "Country", dataType: "String" }, { table: "Dates", name: "Month", dataType: "String" }],
+    measures: [{ table: "Sales", name: "Amount" }],
+  };
+  const selection = { kind: "set", column: { table: "Geo", column: "Country" }, values: ["C"] };
+  const expected = variable => dax.replace("DEFINE", `DEFINE\nVAR ${variable} = TREATAS({ "C" }, 'Geo'[Country])\n`)
+    .replaceAll("PeriodRows, ", `PeriodRows, KEEPFILTERS(${variable}), `);
+  for (const schema of [model, undefined]) {
+    const client = new DaxClient({ schema });
+    try {
+      const analysis = await client.analyzeQuery(dax);
+      assert.equal(analysis.tier, "Canonical", JSON.stringify(analysis.diagnostics));
+      assert.equal(analysis.capabilities.crossFilter, true);
+      assert.equal(analysis.capabilities.dynamicSort, false);
+      assert.equal(analysis.capabilities.singleQueryHighlight, false);
+      const prepared = await client.prepare(dax);
+      const filtered = await prepared.rewrite({ filters: [selection] });
+      assert.equal(filtered.status, schema ? "ok" : "degraded");
+      assert.equal(filtered.dax, expected("__ix_f1"));
+      const dual = await prepared.rewrite({ highlights: [selection] });
+      assert.equal(dual.dax, dax);
+      assert.equal(dual.highlightDax, expected("__ix_hl1"));
+      for (const request of [
+        { highlights: [selection], highlightMode: "singleQuery" },
+        { filters: [{ ...selection, mode: "nonVisual" }] },
+        { filters: [{ ...selection, mode: "replace" }] },
+      ]) {
+        const result = await prepared.rewrite(request);
+        assert.equal(result.status, "refused");
+        assert.ok(!result.dax && !result.highlightDax);
+      }
+      prepared.release();
+    } finally { client.dispose(); }
+  }
+});
+
 test("Fabric preserves identity keys, tuple order, AND/OR, exclusions, blank, range, dates and ranking scope", async () => {
   const client = new DaxClient({ schema });
   async function emit(contribution, catalog = fields) {
