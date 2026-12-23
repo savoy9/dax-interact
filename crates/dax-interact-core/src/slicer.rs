@@ -159,6 +159,16 @@ fn build(model: &Model, options: &Value) -> Result<Value, Refusal> {
     page(model, options, &order, &columns, &rows)
 }
 
+fn safe_js_currency(value: f64) -> bool {
+    const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+    let scaled = value * 10_000.0;
+    // Even below the scaled integer limit, adjacent Currency ticks can round to
+    // the same JS number. Neither neighbor may identify this cursor position.
+    scaled.abs() <= MAX_SAFE_INTEGER
+        && (scaled - 1.0) / 10_000.0 != value
+        && (scaled + 1.0) / 10_000.0 != value
+}
+
 fn cursor_literal(value: &Value, ty: Option<&str>) -> Result<String, Refusal> {
     let compatible = match ty {
         Some("int64") => {
@@ -180,7 +190,19 @@ fn cursor_literal(value: &Value, ty: Option<&str>) -> Result<String, Refusal> {
     if !compatible {
         return Err(mismatch());
     }
-    literal(value, ty).map_err(|_| mismatch())
+    let token = literal(value, ty).map_err(|_| mismatch())?;
+    // The SDK supplies JS numbers; native JSON callers can supply exact digits.
+    if cfg!(target_arch = "wasm32")
+        && ty == Some("currency")
+        && !token.parse::<f64>().is_ok_and(safe_js_currency)
+    {
+        return Err(
+            Refusal::new("Currency cursor loses four-decimal precision in JavaScript.")
+                .code("DAXR2031_CURSOR")
+                .hint("Use a slicer ordered by fields with safely representable cursor values."),
+        );
+    }
+    Ok(token)
 }
 
 fn page(
