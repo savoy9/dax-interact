@@ -4,6 +4,8 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+mod output;
+
 #[derive(Clone, Debug)]
 pub(crate) struct Projection {
     pub alias: String,
@@ -60,6 +62,7 @@ pub(crate) struct Plan {
     pub analysis: Value,
     pub evaluate: Option<Id>,
     pub output: Option<Id>,
+    pub output_join_lefts: Vec<Id>,
     pub highlight_site: Option<Id>,
     pub output_ranks: IndexMap<usize, Span>,
     pub dynamic_sort_sites: Vec<Site>,
@@ -130,6 +133,7 @@ impl Plan {
             highlights: vec![],
             analysis: Value::Null,
             output: None,
+            output_join_lefts: vec![],
             highlight_site: None,
             output_ranks: IndexMap::new(),
             dynamic_sort_sites: vec![],
@@ -264,7 +268,7 @@ impl Plan {
                 "error",
             ));
         }
-        if self.evaluate.is_none()
+        let unsupported_query = self.evaluate.is_none()
             || self
                 .ast
                 .children(root)
@@ -277,8 +281,8 @@ impl Plan {
                     .children(e)
                     .into_iter()
                     .any(|n| self.ast.kind(n) == VisualShapeClause)
-            })
-        {
+            });
+        if unsupported_query {
             self.diagnostic(
                 "DAXR1001_QUERY",
                 "Expected a single ordinary EVALUATE.",
@@ -448,6 +452,7 @@ impl Plan {
         } else {
             "Hybrid"
         };
+        let (columns, complete) = self.output_columns(parsed && !unsupported_query);
         self.analysis = json!({
             "tier": tier,
             "capabilities": {
@@ -457,8 +462,10 @@ impl Plan {
                 "topNPaging": false
             },
             "variables": variables,
+            "outputColumnsComplete": complete,
             "diagnostics": self.state.diagnostics
         });
+        self.analysis["outputColumns"] = Value::Array(columns);
     }
 }
 
@@ -2110,6 +2117,9 @@ impl Plan {
                 return;
             }
             "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" if args.len() == 2 => {
+                if output {
+                    self.output_join_lefts.push(args[0]);
+                }
                 self.visit(args[0], false, "", track_top);
                 self.visit(args[1], output, "", track_top);
                 if output

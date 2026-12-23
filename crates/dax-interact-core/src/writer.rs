@@ -12,6 +12,7 @@ pub(crate) struct Writer<'a, 'b> {
     pub request: &'a Value,
     pub trace: Option<&'b mut RewriteTrace<'a>>,
     pub edits: Vec<(usize, usize, String)>,
+    pub added_output_columns: Vec<Value>,
     pub removed: HashMap<Id, HashSet<usize>>,
     pub declarations: HashSet<usize>,
     pub intersected: HashSet<usize>,
@@ -35,6 +36,7 @@ impl<'a, 'b> Writer<'a, 'b> {
             request,
             trace,
             edits: vec![],
+            added_output_columns: vec![],
             removed: HashMap::new(),
             declarations: HashSet::new(),
             intersected: HashSet::new(),
@@ -450,8 +452,10 @@ impl<'a, 'b> Writer<'a, 'b> {
             if ast.function(site) == "SUMMARIZECOLUMNS" {
                 calc = format!("IGNORE({calc})");
             }
-            let name = quote_string_literal(&format!("__hl_{}", p.alias));
-            self.insert(close, format!(", {name}, {calc}"));
+            let name = format!("__hl_{}", p.alias);
+            self.insert(close, format!(", {}, {calc}", quote_string_literal(&name)));
+            self.added_output_columns
+                .push(json!({"name":name, "role":"highlight"}));
         }
         if let Some(t) = self.trace.as_deref_mut() {
             t.add(

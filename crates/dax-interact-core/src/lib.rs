@@ -5,6 +5,7 @@ mod explanation;
 mod filters;
 mod model;
 mod parameters;
+mod project;
 mod schema_diff;
 mod schema_import;
 mod slicer;
@@ -20,6 +21,7 @@ use explanation::RewriteTrace;
 use filters::*;
 use indexmap::IndexMap;
 use model::*;
+pub use project::{ProjectQuery, resolve_project};
 pub use schema_diff::{check_failed, diff_schema};
 pub use schema_import::import_schema;
 use serde_json::{Value, json};
@@ -312,7 +314,7 @@ pub fn rewrite_value(dax: &str, request: &Value, schema: &Value) -> Result<Value
     Ok(run(&plan, &request, elapsed_ms(start)))
 }
 
-fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
+fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
     let start = Instant::now();
     let ast = &plan.ast;
     let mut diagnostics = list(&plan.analysis["diagnostics"]).to_vec();
@@ -421,15 +423,13 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
 
         struct BuiltOutput {
             key_types: Vec<Option<String>>,
+            added: Vec<Value>,
             cursor_pos: usize,
             edits: Vec<(usize, usize, String)>,
             text: String,
         }
 
-        let build = |subset: bool,
-                     trace: &mut Option<RewriteTrace<'a>>,
-                     sites: &mut usize|
-         -> Result<BuiltOutput, Refusal> {
+        let mut build = |filters: Vec<Filter>, subset: bool| -> Result<BuiltOutput, Refusal> {
             if let Some(t) = trace.as_mut() {
                 t.output = Some(if mode == Some("dualQuery") && subset {
                     "highlightDax"
@@ -438,28 +438,29 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
                 });
             }
             let mut w = Writer::new(plan, request, trace.as_mut());
-            let remaining = w.bind(filters.clone())?;
+            let remaining = w.bind(filters)?;
             w.inject(&remaining, if subset { &highlights } else { &[] })?;
             if mode == Some("singleQuery") {
                 w.pair(&highlights)?;
             }
             w.sort()?;
-            *sites += w.injected;
+            sites += w.injected;
             let text = w.render(None)?;
             Ok(BuiltOutput {
                 key_types: w.key_types,
+                added: w.added_output_columns,
                 cursor_pos: w.cursor,
                 edits: w.edits,
                 text,
             })
         };
 
-        let first = build(mode == Some("highlightOnly"), &mut trace, &mut sites)?;
-        let second = if mode == Some("dualQuery") {
-            Some(build(true, &mut trace, &mut sites)?)
-        } else {
-            None
-        };
+        let no_filters = filters.is_empty();
+        let second_filters = (mode == Some("dualQuery")).then(|| filters.clone());
+        let mut first = build(filters, mode == Some("highlightOnly"))?;
+        let second = second_filters
+            .map(|filters| build(filters, true))
+            .transpose()?;
         let mut digest = Sha256::new();
         if second.is_some() {
             digest.update(format!("{}:", first.text.encode_utf16().count()));
@@ -482,6 +483,7 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
         let emit = |built: BuiltOutput| {
             let BuiltOutput {
                 key_types,
+                added: _,
                 cursor_pos,
                 edits,
                 mut text,
@@ -516,7 +518,7 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
             if ast.child(eval, NodeKind::StartAtClause).is_some()
                 && cursor.is_null()
                 && list(&request["orderBy"]).is_empty()
-                && filters.is_empty()
+                && no_filters
                 && highlights.is_empty()
                 && plan.parameters.is_empty()
             {
@@ -524,6 +526,7 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
             }
             Ok(text)
         };
+        let mut added = std::mem::take(&mut first.added);
         let dax = emit(first)?;
         let highlight = second.map(emit).transpose()?;
         result = json!({
@@ -533,6 +536,22 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
         });
         if let Some(s) = highlight {
             result["highlightDax"] = s.into();
+        }
+        // Both dual-query outputs have the same projection. Grouping sort
+        // columns precede the prepared columns; generated aliases follow them.
+        if !added.is_empty() {
+            let width = list(&plan.analysis["outputColumns"]).len();
+            for (i, column) in added.iter_mut().enumerate() {
+                let ordinal = if column.get("table").is_some() {
+                    i
+                } else {
+                    width + i
+                };
+                column["ordinal"] = (plan.analysis["outputColumnsComplete"] == true)
+                    .then_some(ordinal)
+                    .into();
+            }
+            result["addedOutputColumns"] = Value::Array(added);
         }
         Ok(())
     };

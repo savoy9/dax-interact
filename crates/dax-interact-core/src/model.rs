@@ -363,10 +363,14 @@ pub fn from_info_views(
         }))
     })?;
     let measures = rows(measures, |r| {
-        Ok(json!({
+        let mut measure = json!({
             "table": r.required("Table")?,
             "name": r.required("Name")?
-        }))
+        });
+        if let Some(ty) = known_data_type(r.get("dataType")) {
+            measure["dataType"] = ty.into();
+        }
+        Ok(measure)
     })?;
     let mut schema = json!({
         "tables": tables,

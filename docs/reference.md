@@ -4,7 +4,37 @@ Interaction requests and rewrite behavior. See the [README](../README.md) for an
 
 ## CLI
 
-`check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. `check`, `rewrite` and `bench` accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
+`check` accepts a file, a recursive directory or, in a configured project, no path. `--strict` fails on warnings as well as incompatibility. `check`, `rewrite` and `bench` accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
+
+### Project configuration
+
+Both CLIs search upward from the working directory for the nearest `dax-interact.config.json`. They never merge parent files. Project paths are relative to that file, not to the shell. For example:
+
+```json
+{
+  "$schema": "./node_modules/dax-interact/dax-interact.config.schema.json",
+  "version": 1,
+  "include": ["src/queries/**/*.dax"],
+  "exclude": ["src/queries/archive/**"],
+  "schema": "models/sales.json",
+  "models": { "stock": { "schema": "models/inventory.json" } },
+  "strict": true,
+  "queries": {
+    "src/queries/inventory/*.dax": { "model": "stock" },
+    "src/queries/inventory/top.dax": {
+      "parameters": { "TopCount": { "kind": "scalar", "default": 10 } }
+    }
+  }
+}
+```
+
+`dax-interact check --json` checks all selected queries and reports absolute paths. `check src/queries/inventory` restricts analysis to that folder, but validates declarations against the full project. `check file.dax` checks that file even outside the include set or inside an excluded folder, without requiring unrelated declarations to match. Without a project, supply a file or directory as before. `rewrite` and `bench` do not discover projects.
+
+Use `/` in project-relative patterns. `*` and `?` match within a path segment, `[abc]` matches a character, and `**` spans zero or more directories. Matching is case-insensitive on Windows. `include` defaults to `["**/*.dax"]`; `exclude` subtracts files. A bulk check fails with exit 2 on an unmatched include, a `queries` entry with no selected files, or an empty selection. Exclusions need not match. Unknown keys, duplicate keys, unknown model names, conflicting settings and missing input files also fail with exit 2. See the [JSON Schema](../packages/dax-interact/dax-interact.config.schema.json).
+
+Settings apply in order: project defaults (`schema`, `strict`, `parameters`), matching `queries` globs, exact file entries, then explicit options. Each named model selects **one** schema instead of the default; no model is inferred from DAX and no execution routing is performed. Omit the schema for syntax-only analysis. Ordinary queries need no entry. Parameter maps combine by case-insensitive name, replacing the entire typed binding for an overridden name. Same-priority declarations may agree or set different fields, but cannot disagree on a model, strictness or binding.
+
+`--schema` overrides all selected schemas, `--strict` forces strictness on, and `--config` replaces the entire parameter configuration for one explicit file. CLI paths are relative to the working directory. In Node build tools, `await resolveProject(root, { strict, schema })` from `dax-interact/build` discovers upward from the supplied root (for example, a Vite root). Both overrides are optional; an explicit schema path is relative to `root`. Each result has an absolute `path`, optional absolute `schema`, `strict` and optional `config` (query configuration JSON text, preserving large numeric defaults). Resolution does not run analysis or load the schemas.
 
 ### Explain a diagnostic
 
@@ -70,6 +100,24 @@ Only queries whose tier or diagnostics change appear, in path order. `BREAK` mea
 Supply bindings at preparation, not on prepared rewrites. For one-shot calls use `client.rewrite(dax, request)` with optional `request.config`. The Rust core's `build_schema_from_info_views` takes four JSON strings of row arrays (tables, columns, relationships, measures), optionally wrapped in `table`/`rows`. Bracketed field names are accepted. Supply the model's `caseSensitive` flag explicitly; the SDK defaults to false. Without schema, analysis is syntax-only and successful engine rewrites report `degraded`.
 
 Set `explain: true` on a request to collect placement, binding, reset and highlight decisions for one rewrite. Share only `result.explanation` (`decisions` or the human-readable `summary`), not the surrounding result, which can contain DAX and identifiers. See the [SDK example and decision fields](../packages/dax-interact/README.md#browser-worker-and-node-setup). Tracing is off by default.
+
+### Prepared output columns
+
+`analyze_query` / `analyze_value`, WASM and SDK `analyzeQuery`, `prepared.analysis` and both CLIs' `check --json` share one analysis contract. `outputColumns` is an ordered array, not a name map. Keep duplicate names. `ordinal` is zero-based, `name` is the unescaped output label, and `table` is present for a qualified output, not for an explicit alias. These are **output identity**, not instructions about what to filter or highlight.
+
+For `EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month], "Sales", [Net sales EUR], "Twice", 2 * [Net sales EUR])`, the [synthetic connector recording](../packages/dax-interact/test/output-result.json) illustrates one naming convention:
+
+| ordinal | name | connector header | role | lineage |
+| --- | --- | --- | --- | --- |
+| 0 | Year Month | `Trend Date[Year Month]` | `groupingKey` | direct column `Trend Date[Year Month]` |
+| 1 | Sales | `[Sales]` | `measure` | direct measure `Invoices[Net sales EUR]` |
+| 2 | Twice | `[Twice]` | `expression` | derived from `Invoices[Net sales EUR]` |
+
+Check actual headers and positions against your connector. Do not strip brackets or assume all connectors qualify names alike. For example, `SELECTCOLUMNS('Account', "Customer", 'Account'[Key])` produces an unqualified `Customer` with `role: "column"` and `lineage: {kind: "direct", source: {kind: "column", table: "Account", name: "Key"}}`. Only a direct **column** source identifies a candidate model field. `derived.dependencies` lists explicit model references in first-use order, not filter targets or the internals of measures. Constants have no dependencies. `dataType` is optional and comes from known schema types (including optional measure `dataType` or INFO.VIEW `DataType`).
+
+`SUMMARIZECOLUMNS` reports grouping keys, `ROLLUPADDISSUBTOTAL` flags (`rollupFlag`) and named expressions. A projected backing column for another projected field's `sortByColumn` is a `sortHelper`. `ROW`, `SELECTCOLUMNS`, `ADDCOLUMNS`, table variables and shape-preserving wrappers such as `TOPN` retain proven references. `outputColumnsComplete` means the full **shape** is known, not that every lineage is known. Ambiguous names, missing schema or unsupported expressions can yield `lineage: {kind: "unknown"}`; a role can also be `unknown`. `UNION` can keep first-input names without promising lineage. Joins and unknown inherited table widths can give incomplete lists and `null` ordinals. Require an explicit mapping when facts are missing; this metadata never gates rewriting.
+
+Preparation caches the analysis. Successful rewrites report only additions as `addedOutputColumns` (omitted when unchanged). Insert these identities at their **final** ordinals in ascending order: a backing grouping column can come first, whereas a generated sort alias or an existing `singleQuery` highlight pair is appended. For example, sorting the summary above by Year Month adds `{"name":"Month Start","table":"Trend Date","role":"sortHelper","ordinal":0}`. In `dualQuery` the same additions apply to both outputs. No lineage pass runs on the rewritten DAX.
 
 ### Request example
 

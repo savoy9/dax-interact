@@ -385,10 +385,12 @@ test("unauthorized and stalled views degrade to syntax-only rewrites", async () 
 });
 
 // Independent reference: .NET CLI at 5aa07054, check FILE --schema schema.json --json
-// (add --config bindings.json for the parameterized template below). Only paths vary.
+// (add --config bindings.json for the parameterized template below). The output
+// metadata below is additive to the legacy reference.
 const capabilities = { crossFilter: true, singleQueryHighlight: true, dynamicSort: true, topNPaging: false };
 const roundTwoAnalysis = {
   tier: "Canonical", capabilities, diagnostics: [],
+  outputColumnsComplete: false, outputColumns: [],
   variables: [
     { name: "WindowStart", classification: "evaluation", tables: [] },
     { name: "WindowEnd", classification: "evaluation", tables: [] },
@@ -398,7 +400,11 @@ const roundTwoAnalysis = {
     { name: "MonthKeys", classification: "dimensionGrain", tables: ["Trend Date"] },
   ],
 };
-const configuredAnalysis = { tier: "Hybrid", capabilities, variables: [], diagnostics: [] };
+const configuredAnalysis = {
+  tier: "Hybrid", capabilities, variables: [], diagnostics: [], outputColumnsComplete: true,
+  outputColumns: [{ name: "Sales", ordinal: 0, role: "measure",
+    lineage: { kind: "direct", source: { kind: "measure", table: "Invoices", name: "Net sales EUR" } } }],
+};
 
 test("build checks support strict warnings and match the reference CLI with and without config", async () => {
   const cli = process.env.DAX_INTERACT_CLI;

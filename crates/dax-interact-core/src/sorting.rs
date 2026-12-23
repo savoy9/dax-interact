@@ -209,6 +209,7 @@ impl Writer<'_, '_> {
         let mut outer = vec![];
         let mut inner = vec![];
         let mut resolved = HashSet::new();
+        let mut leading = 0;
         let column = |f: &Value| {
             plan.model.column(
                 f["table"].as_str().unwrap_or_default(),
@@ -300,6 +301,8 @@ impl Writer<'_, '_> {
                         format!(", {}, {source}", quote_string_literal(&name)),
                     );
                     projected = bracket(&name);
+                    self.added_output_columns
+                        .push(json!({"name":name, "role":"sortHelper"}));
                 } else if !self.projected(output, &sort) {
                     if ast.function(output) != "SUMMARIZECOLUMNS"
                         || plan.sites.iter().any(|s| s.kind == "ADDMISSINGITEMS")
@@ -314,6 +317,20 @@ impl Writer<'_, '_> {
                         |(o, _)| o.end,
                     );
                     self.insert(open_end, format!("{source}, "));
+                    // A shared natural join key is already present in the final output.
+                    if !plan
+                        .output_join_lefts
+                        .iter()
+                        .any(|&left| self.projected(left, &sort))
+                    {
+                        self.added_output_columns.insert(
+                            leading,
+                            json!({
+                                "name": backing, "table": sort["table"], "role":"sortHelper"
+                            }),
+                        );
+                        leading += 1;
+                    }
                 }
                 field = Some(sort);
             }

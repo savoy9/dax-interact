@@ -2,7 +2,7 @@ export interface ModelTable { name: string; isHidden?: boolean; isCalculationGro
 export interface ModelColumn {
   table: string; name: string; dataType?: string; sortByColumn?: string; isKey?: boolean; isHidden?: boolean;
 }
-export interface ModelMeasure { table: string; name: string }
+export interface ModelMeasure { table: string; name: string; dataType?: string }
 export interface Relationship {
   fromTable: string; fromColumn: string; toTable: string; toColumn: string;
   fromCardinality?: string; toCardinality?: string; crossFilterBehavior?: string; isActive?: boolean;
@@ -85,9 +85,28 @@ export interface Capabilities {
   crossFilter: boolean; singleQueryHighlight: boolean; dynamicSort: boolean; topNPaging: boolean;
 }
 export interface VariableAnalysis { name: string; classification: string; tables: string[] }
+export interface OutputSource { kind: "column" | "measure"; table: string; name: string }
+export type OutputLineage =
+  | { kind: "direct"; source: OutputSource }
+  | { kind: "derived"; dependencies: OutputSource[] }
+  | { kind: "unknown" };
+export interface OutputIdentity {
+  /** Zero-based position, or null when an inherited prefix has unknown width. */
+  ordinal: number | null;
+  /** Unescaped name and optional output qualifier, independent of model lineage. */
+  name: string; table?: string;
+}
+export interface OutputColumn extends OutputIdentity {
+  role: "column" | "groupingKey" | "measure" | "expression" | "sortHelper" | "rollupFlag" | "unknown";
+  lineage: OutputLineage; dataType?: string;
+}
+export interface AddedOutputColumn extends OutputIdentity { role: "sortHelper" | "highlight" }
 export interface QueryAnalysis {
   tier: "Canonical" | "Hybrid" | "Parameterized" | "Incompatible";
   capabilities: Capabilities; variables: VariableAnalysis[]; diagnostics: Diagnostic[];
+  outputColumns: OutputColumn[];
+  /** All output positions are known; individual lineages may still be unknown. */
+  outputColumnsComplete: boolean;
 }
 export interface TimingMetrics {
   wasmBootMs: number; schemaWaitMs: number; prepareMs: number; rewriteMs: number; totalMs: number;
@@ -112,7 +131,8 @@ export type RewriteResult = {
   appliedStrategy: AppliedStrategy; diagnostics: Diagnostic[]; metrics: TimingMetrics;
   explanation?: RewriteExplanation;
 } & (
-  | { status: "refused"; dax?: never; highlightDax?: never; stateHash?: never }
-  | { status: "ok" | "degraded"; dax: string; highlightDax?: string; stateHash?: string }
+  | { status: "refused"; dax?: never; highlightDax?: never; stateHash?: never; addedOutputColumns?: never }
+  | { status: "ok" | "degraded"; dax: string; highlightDax?: string; stateHash?: string;
+      addedOutputColumns?: AddedOutputColumn[] }
 );
 export interface CheckResult { path: string; analysis: QueryAnalysis }

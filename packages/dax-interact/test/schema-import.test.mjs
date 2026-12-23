@@ -137,6 +137,10 @@ test("v3 SQLite import matches JSON; other formats and incomplete catalogs prese
   assert.equal(run(cwd, node, 0, ...catalog).stdout, "");
   const output = join(cwd, "schema.json");
   assert.equal(readFileSync(output, "utf8"), expected);
+  db.exec("ALTER TABLE info_view_measures ADD COLUMN DataType TEXT; UPDATE info_view_measures SET DataType = 'Currency'");
+  run(cwd, node, 0, ...catalog);
+  assert.deepEqual(JSON.parse(readFileSync(output, "utf8")).measures,
+    [{ table: "Sales", name: "Total", dataType: "Currency" }]);
   writeFileSync(output, "keep");
   for (const [sql, error] of [
     ["UPDATE catalog_status SET format_version = 4", /format_version 4/],

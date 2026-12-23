@@ -9,11 +9,14 @@
     "directory": "packages/dax-interact"
   },
   "engines": { "node": ">=22.3" },
-  "files": ["dist"],
+  "files": ["dist", "dax-interact.config.schema.json"],
   "exports": {
     ".": "./dist/index.js",
     "./build": "./dist/build.js",
+    "./dax-interact.config.schema.json": "./dax-interact.config.schema.json",
     "./target": "./dist/target.js",
+    "./verification": "./dist/verification.js",
+    "./verification/fabric": "./dist/verification-fabric.js",
     "./react": "./dist/react.js"
   },
   "bin": { "dax-interact": "./dist/cli.js" },

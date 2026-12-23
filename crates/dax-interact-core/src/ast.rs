@@ -198,6 +198,23 @@ impl Ast {
             .map(|(open, close)| (open.into(), close.into()))
     }
 
+    pub fn shadows_column(&self, table: &str, col: &str) -> bool {
+        let Some(define) = self.child(self.root(), DefineSection) else {
+            return false;
+        };
+        self.children(define)
+            .into_iter()
+            .any(|d| match self.kind(d) {
+                TableDefinition => key(self.name(d)) == key(table),
+                ColumnDefinition | MeasureDefinition => self
+                    .children(d)
+                    .first()
+                    .and_then(|&q| self.qualified_name(q))
+                    .is_some_and(|(t, c)| key(t) == key(table) && key(c) == key(col)),
+                _ => false,
+            })
+    }
+
     pub fn qualified_name(&self, i: Id) -> Option<(&str, &str)> {
         let (table, member) = self.tree.qualified_name(node(i))?;
         Some((self.name(table.index()), self.name(member.index())))

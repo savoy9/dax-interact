@@ -1,9 +1,26 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { DaxClient, type CheckResult, type ModelSchema, type QueryConfig } from "./index.js";
 import { configJson } from "./json.js";
+import { createEngine } from "./engine.js";
+import { resolveQueries, type ProjectQuery } from "./project.js";
+
+export type { ProjectQuery } from "./project.js";
+
+/** Discover from a build root, returning absolute query and schema paths. */
+export async function resolveProject(root = process.cwd(), options: Pick<CheckOptions, "schema" | "strict"> = {}): Promise<ProjectQuery[]> {
+  const engine = await createEngine();
+  try {
+    return resolveQueries(engine, root).map(query => ({
+      ...query, strict: options.strict ?? query.strict,
+      schema: options.schema === undefined ? query.schema : resolve(root, options.schema),
+    }));
+  } finally {
+    engine.free();
+  }
+}
 
 export interface CheckOptions {
   cli?: string;

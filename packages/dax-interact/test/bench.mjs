@@ -24,6 +24,16 @@ function p95(times) {
 const warmup = await engine.prepare('EVALUATE ROW("Sales", [Net sales EUR])');
 await block(warmup, 200);
 warmup.release();
+for (const file of ["03-round-1.dax", "04-round-2.dax"]) {
+  const preparations = [];
+  for (let i = 0; i < 350; i++) {
+    const before = performance.now();
+    const plan = await engine.prepare(queries[file]);
+    if (i >= 50) preparations.push(performance.now() - before);
+    plan.release(); // Evict the plan, not the warm WASM engine.
+  }
+  console.log(file, "warm preparation p95 ms", p95(preparations));
+}
 const fixtures = [];
 for (const [file, dax] of Object.entries(queries)) {
   const prepared = await engine.prepare(dax);

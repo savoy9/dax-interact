@@ -15,6 +15,19 @@ impl WasmEngine {
         Self::default()
     }
 
+    #[wasm_bindgen(js_name = resolveProject)]
+    pub fn resolve_project(
+        &self,
+        raw: &str,
+        paths: Vec<String>,
+        explicit_file: bool,
+        windows: bool,
+    ) -> Result<String, JsError> {
+        let queries = engine::resolve_project(raw, &paths, explicit_file, windows)
+            .map_err(|e| JsError::new(&e))?;
+        Ok(serde_json::to_string(&queries)?)
+    }
+
     // Keep nested JSON raw until Core validates it, including overwritten duplicate values.
     #[wasm_bindgen(js_name = cliRequest)]
     pub fn cli_request(
