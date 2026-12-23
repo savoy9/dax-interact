@@ -1,0 +1,292 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DaxClient, SchemaInvalidatedError, SharedSchemaProvider } from "dax-interact";
+
+const dax = "EVALUATE SUMMARIZECOLUMNS('T'[D])";
+const column = { table: "T", column: "D" };
+const request = { filters: [{ kind: "set", column, values: ["2026-01-01"] }] };
+const dateLiteral = /dt"2026-01-01T00:00:00"/;
+
+function connector(type, positional = false) {
+  const calls = [];
+  const source = {
+    calls, type, gate: undefined, error: undefined,
+    async executeQuery(query) {
+      calls.push(query);
+      const rows = query.includes("TABLES") ? [{ Name: "T" }]
+        : query.includes("COLUMNS") ? [{ Table: "T", Name: "D", DataType: source.type }] : [];
+      await source.gate;
+      if (source.error) throw source.error;
+      if (!positional) return { table: rows };
+      const columns = Object.keys(rows[0] ?? {}).map(name => ({ name: `[${name}]` }));
+      return { table: { columns, rows: rows.map(row => Object.values(row)) } };
+    },
+  };
+  return source;
+}
+
+function visual(t, provider, scope, source, options = {}) {
+  const client = new DaxClient({ sharedSchema: { provider, scope }, executeQuery: source.executeQuery, ...options });
+  t.after(() => client.dispose());
+  return client;
+}
+
+test("only engine use loads metadata, coalescing concurrent clients and reusing a warm snapshot", async t => {
+  const provider = new SharedSchemaProvider();
+  const source = connector("Date", true), other = connector("Text");
+  const first = visual(t, provider, "A", source);
+  const peer = visual(t, provider, "A", other);
+  const unopened = visual(t, provider, "B", other);
+  unopened.preload = () => assert.fail("bypass must not boot");
+  await first.preload();
+  assert.equal((await unopened.rewrite(dax)).dax, dax);
+  assert.equal(first.exportSchemaJson(), null);
+  assert.equal(source.calls.length, 0);
+  const [plan, analysis, result] = await Promise.all([
+    first.prepare(dax), peer.analyzeQuery(dax), peer.rewrite(dax, request), first.hydrateInBackground(),
+  ]);
+  assert.equal(analysis.outputColumns[0].dataType, "Date");
+  assert.notStrictEqual(plan.analysis, analysis);
+  assert.match(result.dax, dateLiteral);
+  first.dispose();
+  assert.equal(plan.release(), false);
+  const warm = visual(t, provider, "A", other);
+  await warm.hydrateInBackground();
+  assert.match((await warm.rewrite(dax, request)).dax, dateLiteral);
+  assert.equal(warm.exportSchemaJson(), peer.exportSchemaJson());
+  assert.equal(unopened.exportSchemaJson(), null);
+  assert.deepEqual(source.calls, ["TABLES", "COLUMNS", "RELATIONSHIPS", "MEASURES"].map(v => `EVALUATE INFO.VIEW.${v}()`));
+  assert.equal(other.calls.length, 0);
+});
+
+test("opaque scopes isolate model, permission, version and provider changes, even if options are mutated", async t => {
+  const provider = new SharedSchemaProvider();
+  const source = connector("Date"), other = connector("Text");
+  const sharedSchema = { provider, scope: "A-viewer-v1" };
+  const options = { sharedSchema, executeQuery: source.executeQuery };
+  const first = new DaxClient(options);
+  t.after(() => first.dispose());
+  sharedSchema.scope = "A-editor-v1";
+  options.executeQuery = other.executeQuery;
+  const peers = ["B-viewer-v1", "A-editor-v1", "A-viewer-v2"].map(scope => visual(t, provider, scope, other));
+  peers.push(visual(t, new SharedSchemaProvider(), "A-viewer-v1", other));
+  const [base, ...changed] = await Promise.all([first, ...peers].map(client => client.rewrite(dax, request)));
+  assert.match(base.dax, dateLiteral);
+  for (const result of changed) assert.doesNotMatch(result.dax, dateLiteral);
+  assert.equal(source.calls.length, 4);
+  assert.equal(other.calls.length, 16);
+  assert.throws(() => new DaxClient({ sharedSchema: { provider, scope: " " } }), /scope/);
+  assert.throws(() => DaxClient.fromCachedSchema(first.exportSchemaJson(), { sharedSchema }), /either/);
+  assert.throws(() => new SharedSchemaProvider(0), /positive/);
+});
+
+test("refresh serves the last good schema, updates peer handles but not captured analysis, and retries failures", async t => {
+  const provider = new SharedSchemaProvider();
+  const source = connector("Text"), errors = [];
+  const first = visual(t, provider, "A", source, { onSchemaError: error => errors.push(error) });
+  const peer = visual(t, provider, "A", source);
+  const unrelated = visual(t, provider, "B", source);
+  const plan = await peer.prepare(dax), unaffected = await unrelated.prepare(dax);
+  const captured = structuredClone(plan.analysis);
+  assert.equal(captured.outputColumns[0].dataType, "string");
+  source.error = new Error("unavailable");
+  await first.refreshSchema();
+  assert.deepEqual(errors, [source.error]);
+  assert.equal((await plan.rewrite(request)).status, "ok");
+  source.error = undefined;
+  source.type = "Date";
+  const gate = Promise.withResolvers();
+  source.gate = gate.promise;
+  const refreshing = Promise.all([first.refreshSchema(), peer.refreshSchema()]);
+  assert.doesNotMatch((await plan.rewrite(request)).dax, dateLiteral);
+  gate.resolve();
+  await refreshing;
+  assert.match((await plan.rewrite(request)).dax, dateLiteral);
+  assert.deepEqual(plan.analysis, captured);
+  assert.equal((await peer.analyzeQuery(dax)).outputColumns[0].dataType, "Date");
+  assert.doesNotMatch((await unaffected.rewrite(request)).dax, dateLiteral);
+  assert.equal(source.calls.length, 16);
+  provider.invalidate("A");
+  assert.equal(peer.exportSchemaJson(), null);
+  source.type = "Text";
+  assert.doesNotMatch((await plan.rewrite(request)).dax, dateLiteral);
+  assert.equal(source.calls.length, 20);
+  assert.equal(plan.release(), true);
+  await assert.rejects(plan.rewrite(request), /released/);
+});
+
+test("non-shared cached hydration stays a no-op until explicit refresh", async t => {
+  const source = connector("Date");
+  const cached = DaxClient.fromCachedSchema(JSON.stringify({
+    tables: [{ name: "T" }], columns: [{ table: "T", name: "D", dataType: "string" }], measures: [], relationships: [],
+  }), { executeQuery: source.executeQuery });
+  t.after(() => cached.dispose());
+  const plan = await cached.prepare(dax);
+  await cached.hydrateInBackground();
+  assert.equal(source.calls.length, 0);
+  assert.doesNotMatch((await plan.rewrite(request)).dax, dateLiteral);
+  await cached.refreshSchema();
+  assert.match((await plan.rewrite(request)).dax, dateLiteral);
+  await cached.hydrateInBackground();
+  assert.equal(source.calls.length, 4);
+});
+
+test("timeout degrades once per waiting client and permits immediate retry from the observer", async t => {
+  const provider = new SharedSchemaProvider(), source = connector("Date");
+  source.gate = new Promise(() => {});
+  const errors = [], peerErrors = [];
+  let retry;
+  const first = visual(t, provider, "A", source, { timeoutMs: 15, onSchemaError(error) {
+    errors.push(error);
+    source.gate = undefined;
+    retry = first.hydrateInBackground();
+  } });
+  const peer = visual(t, provider, "A", source, { onSchemaError: e => peerErrors.push(e) });
+  await peer.preload();
+  const [, result] = await Promise.all([first.hydrateInBackground(), peer.rewrite(dax, request), peer.hydrateInBackground()]);
+  assert.equal(result.status, "degraded");
+  assert.ok(result.diagnostics.some(d => d.code === "DAXR3001_SCHEMA_UNAVAILABLE"));
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /timed out/);
+  assert.deepEqual(peerErrors, errors);
+  await retry;
+  assert.match((await peer.rewrite(dax, request)).dax, dateLiteral);
+  assert.equal(source.calls.length, 8);
+});
+
+test("invalidation notifies explicit and engine waiters promptly, even if a replacement fails", async t => {
+  const provider = new SharedSchemaProvider(), old = connector("Text"), fresh = connector("Date");
+  const gate = Promise.withResolvers();
+  old.gate = gate.promise;
+  const errors = [], peerErrors = [], replacementErrors = [];
+  const first = visual(t, provider, "A", old, { onSchemaError: e => errors.push(e) });
+  const peer = visual(t, provider, "A", old, { onSchemaError: e => peerErrors.push(e) });
+  const replacement = visual(t, provider, "A", fresh, { onSchemaError: e => replacementErrors.push(e) });
+  await peer.preload();
+  const waiting = Promise.all([first.hydrateInBackground(), peer.rewrite(dax, request), peer.hydrateInBackground()]);
+  await Promise.resolve();
+  assert.equal(old.calls.length, 4);
+  provider.invalidate("A");
+  fresh.error = new Error("replacement failed");
+  const loading = replacement.hydrateInBackground();
+  const [, result] = await waiting;
+  assert.equal(result.status, "degraded");
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0] instanceof SchemaInvalidatedError);
+  assert.deepEqual(peerErrors, errors);
+  await loading;
+  assert.deepEqual(replacementErrors, [fresh.error]);
+  assert.equal(provider.size, 0);
+  fresh.error = undefined;
+  await replacement.hydrateInBackground();
+  gate.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match((await peer.rewrite(dax, request)).dax, dateLiteral);
+  assert.equal(old.calls.length, 4);
+  assert.equal(fresh.calls.length, 8);
+});
+
+test("clearing a session from the failure observer does not report the same wait twice", async t => {
+  const provider = new SharedSchemaProvider(), source = connector("Text"), errors = [];
+  source.error = new Error("403");
+  const client = visual(t, provider, "A", source, { onSchemaError(error) {
+    errors.push(error);
+    provider.clear();
+  } });
+  const [, result] = await Promise.all([client.hydrateInBackground(), client.rewrite(dax, request)]);
+  assert.equal(result.status, "degraded");
+  assert.deepEqual(errors, [source.error]);
+  assert.equal(source.calls.length, 4);
+});
+
+test("reentrant hydration joins the flight and clear during dispatch stops the remaining views", async t => {
+  const provider = new SharedSchemaProvider(), calls = [], errors = [];
+  let joined;
+  const client = visual(t, provider, "A", {
+    async executeQuery(query) {
+      calls.push(query);
+      joined = client.hydrateInBackground();
+      provider.clear();
+      return { table: [] };
+    },
+  }, { onSchemaError: e => errors.push(e) });
+  const pending = client.hydrateInBackground();
+  await pending;
+  assert.equal(joined, pending);
+  assert.deepEqual(calls, ["EVALUATE INFO.VIEW.TABLES()"]);
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0] instanceof SchemaInvalidatedError);
+  assert.equal(provider.size, 0);
+});
+
+test("disposing the initiator and releasing a waiting handle do not cancel a peer's metadata", async t => {
+  const provider = new SharedSchemaProvider(), source = connector("Date"), errors = [];
+  const first = visual(t, provider, "A", source, { onSchemaError: e => errors.push(e) });
+  const peer = visual(t, provider, "A", source);
+  const plan = await peer.prepare(dax);
+  provider.clear();
+  const gate = Promise.withResolvers();
+  source.gate = gate.promise;
+  const disposed = first.rewrite(dax, request);
+  const released = plan.rewrite(request);
+  const active = peer.rewrite(dax, request);
+  await Promise.resolve();
+  first.dispose();
+  plan.release();
+  await assert.rejects(disposed, /disposed/);
+  gate.resolve();
+  await assert.rejects(released, /released/);
+  assert.match((await active).dax, dateLiteral);
+  assert.equal(first.exportSchemaJson(), null);
+  assert.deepEqual(errors, []);
+  assert.equal(source.calls.length, 8);
+});
+
+test("one-entry LRU lets concurrent readers finish without retaining or resurrecting evicted snapshots", async t => {
+  const provider = new SharedSchemaProvider(1), text = connector("Text"), date = connector("Date");
+  const errors = [];
+  const first = visual(t, provider, "A", text, { onSchemaError: e => errors.push(e) });
+  const second = visual(t, provider, "B", date, { onSchemaError: e => errors.push(e) });
+  const [a, b] = await Promise.all([first.rewrite(dax, request), second.rewrite(dax, request)]);
+  assert.doesNotMatch(a.dax, dateLiteral);
+  assert.match(b.dax, dateLiteral);
+  assert.equal(provider.size, 1);
+  assert.equal(first.exportSchemaJson(), null);
+  await second.hydrateInBackground();
+  assert.equal(date.calls.length, 4);
+  await first.hydrateInBackground();
+  assert.equal(text.calls.length, 8);
+  assert.equal(second.exportSchemaJson(), null);
+  assert.deepEqual(errors, []);
+});
+
+test("a warm reader paused at boot survives LRU eviction but not explicit invalidation", async t => {
+  for (const invalidate of [false, true]) {
+    const provider = new SharedSchemaProvider(1), date = connector("Date"), text = connector("Text");
+    const errors = [];
+    const first = visual(t, provider, "A", date, { onSchemaError: e => errors.push(e) });
+    const next = visual(t, provider, "B", text);
+    await first.hydrateInBackground();
+    const gate = Promise.withResolvers();
+    const preload = first.preload.bind(first);
+    first.preload = async () => { await gate.promise; await preload(); };
+    const reading = first.rewrite(dax, request);
+    await next.hydrateInBackground();
+    if (invalidate) provider.invalidate("A");
+    gate.resolve();
+    const result = await reading;
+    if (invalidate) {
+      assert.equal(result.status, "degraded");
+      assert.equal(errors.length, 1);
+      assert.ok(errors[0] instanceof SchemaInvalidatedError);
+    } else {
+      assert.match(result.dax, dateLiteral);
+      assert.deepEqual(errors, []);
+    }
+    assert.equal(first.exportSchemaJson(), null);
+    assert.equal(provider.size, 1);
+    await next.hydrateInBackground();
+    assert.equal(text.calls.length, 4);
+    assert.equal(date.calls.length, 4);
+  }
+});
