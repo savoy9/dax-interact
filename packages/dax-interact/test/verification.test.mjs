@@ -140,6 +140,18 @@ test("missing slots are coverage gaps, never clear selections or unreasoned skip
   } } }), /selectable/);
 });
 
+test("strict coverage rejects numeric probes that serialize as null", () => {
+  for (const predicate of [
+    { type: "datePart", part: "month", values: [1, NaN] },
+    { type: "topN", orderByFieldId: "sales", count: Infinity },
+  ]) {
+    const first = { predicates: [{ fieldId: "type", ...predicate }] };
+    assert.throws(() => expandVerificationPlan(plan, {
+      sources: { slicer: { ...choices, first } },
+    }, { strict: true }), /portable/);
+  }
+});
+
 test("synthetic meaningfulness failures invalidate the case without changing coverage or claiming equivalence", () => {
   const nonempty = { kind: "nonempty", output: "sales" }, changed = { kind: "changed", output: "sales" };
   const result = expandVerificationPlan(plan, {

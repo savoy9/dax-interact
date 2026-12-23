@@ -134,6 +134,9 @@ function indexProbes(sources: InteractionDescription["sources"], probes: SourceP
             !["set", "range", "blank", "text", "datePart", "topN"].includes(p.type)))
         throw new Error(`Expected predicates on selectable fields for ${sourceId}.${slot}.`);
       for (const predicate of selection.predicates) {
+        if ((predicate.type === "datePart" && !predicate.values.every(Number.isFinite)) ||
+            (predicate.type === "topN" && !Number.isFinite(predicate.count)))
+          throw new Error(`Expected portable probe values for ${sourceId}.${slot}.`);
         const bounds = predicate.type === "set" ? predicate.values :
           predicate.type === "range" ? [predicate.min, predicate.max] : [];
         for (const bound of bounds) {
