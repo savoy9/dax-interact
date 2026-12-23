@@ -10,6 +10,58 @@ import { createEngine } from "../dist/engine.js";
 import { queries, fields, set, account, source, request, schema, read, path } from "./fixtures.mjs";
 
 const kpi = 'EVALUATE ROW("Sales", [Net sales EUR])';
+test("slicer options preserve a Fabric match-none filter and reject invalid cursors", async () => {
+  const client = new DaxClient({ schema });
+  const unhydrated = new DaxClient();
+  const options = { field: fields.type, key: fields.key, pageSize: 2 };
+  try {
+    await assert.rejects(unhydrated.buildSlicerQuery(options), /DAXR3001_SCHEMA_UNAVAILABLE: .*require a model schema/);
+    const empty = fromFabric(fields, { predicates: [set("month")] });
+    const page = await client.buildSlicerQuery(options, empty);
+    assert.match(page.dax, /TOPN\(2, CALCULATETABLE\(.+KEEPFILTERS\(FILTER\(ALL\('Trend Date'\[Month Start\]\), \(\(FALSE\(\)\)\)\)\)/);
+    assert.deepEqual(page.cursorFields.map(f => f.column), ["Account Type", "Key"]);
+    const after = { stateHash: page.stateHash, values: ["Retail", 42] };
+    await assert.rejects(client.buildSlicerQuery({ ...options, after }), /DAXR2031_CURSOR/);
+    await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail"] } }, empty), /DAXR2031_CURSOR/);
+    await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail", NaN] } }, empty), /finite number/);
+    await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: [, 42] } }, empty), /explicit null/);
+    for (const key of [Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1]) {
+      await assert.rejects(client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail", key] } }, empty), /safe integer/);
+    }
+    const boundary = await client.buildSlicerQuery({ ...options, after: { ...after, values: ["Retail", Number.MAX_SAFE_INTEGER] } }, empty);
+    assert.match(boundary.dax, /'Account'\[Key\] > 9007199254740991/);
+    const next = await client.buildSlicerQuery({ ...options, after }, empty);
+    assert.match(next.dax, /'Account'\[Key\] > 42/);
+  } finally { client.dispose(); unhydrated.dispose(); }
+});
+
+test("slicer cursors reject lossy Currency values in sort, display and key order", async () => {
+  const table = "Prices";
+  const client = new DaxClient({ schema: { tables: [{ name: table }], measures: [], relationships: [],
+    columns: [
+      { table, name: "Sort", dataType: "Currency" },
+      { table, name: "Display", dataType: "Currency", sortByColumn: "Sort" },
+      { table, name: "Key", dataType: "Currency" },
+      { table, name: "Other", dataType: "Double" },
+    ] } });
+  try {
+    const options = { field: { table, column: "Display" }, key: { table, column: "Key" } };
+    const { stateHash } = await client.buildSlicerQuery(options);
+    const seek = values => client.buildSlicerQuery({ ...options, after: { stateHash, values } });
+    const boundary = await seek([null, 900719925474.0991, -900719925474.0991]);
+    assert.match(boundary.dax, /'Prices'\[Display\] > 900719925474\.0991/);
+    assert.match(boundary.dax, /'Prices'\[Key\] > -900719925474\.0991/);
+    for (const values of [[900719925474.0992, 1, 2], [1, 900719925474.0993, 2], [1, 2, -900719925474.0992],
+      [1, 2, 900719925475], [1, 2, 549755813888.0003]]) {
+      await assert.rejects(seek(values), /DAXR2031_CURSOR: .*Currency/);
+    }
+    const field = { table, column: "Other" };
+    const first = await client.buildSlicerQuery({ field });
+    const next = await client.buildSlicerQuery({ field, after: { stateHash: first.stateHash, values: [900719925474.0992] } });
+    assert.match(next.dax, /'Prices'\[Other\] > 900719925474\.0992/);
+  } finally { client.dispose(); }
+});
+
 const parameterized = defineInteractiveQuery({
   dax: `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Account'[Account Type]))`,
   parameters: { Types: { kind: "filterValues", column: fields.type, default: ["Retail"], onEmpty: "useDefault" } },

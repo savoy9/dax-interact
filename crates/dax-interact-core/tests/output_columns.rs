@@ -111,6 +111,65 @@ fn unknown_or_ambiguous_inputs_never_supply_direct_lineage() {
 }
 
 #[test]
+fn implicit_outputs_keep_syntactic_identity_without_model_lineage() {
+    for dax in [
+        "EVALUATE UNION(VALUES('Account'[Key]), VALUES('Account'[Key]))",
+        "EVALUATE SELECTCOLUMNS('Account', 'Account'[Key])",
+    ] {
+        let analysis = run_analyze(dax, None, None);
+        assert_eq!(analysis["outputColumnsComplete"], true, "{dax}");
+        assert_eq!(
+            analysis["outputColumns"],
+            json!([
+                {"table":"Account","name":"Key","ordinal":0,"role":"unknown","lineage":{"kind":"unknown"}}
+            ]),
+            "{dax}"
+        );
+    }
+    let analysis = run_analyze(r#"EVALUATE SELECTCOLUMNS(ROW("A", 1), [A])"#, None, None);
+    assert_eq!(analysis["outputColumnsComplete"], true);
+    assert_eq!(
+        analysis["outputColumns"],
+        json!([
+            {"name":"A","ordinal":0,"role":"expression","lineage":{"kind":"derived","dependencies":[]}}
+        ])
+    );
+}
+
+#[test]
+fn local_definitions_shadow_schema_columns_and_their_types() {
+    for definition in [
+        "COLUMN 'Account'[Key] = 1",
+        r#"TABLE 'Account' = ROW("Key", 1)"#,
+    ] {
+        let dax = format!("DEFINE {definition} EVALUATE SUMMARIZECOLUMNS('Account'[Key])");
+        let analysis = run_analyze(&dax, None, Some(&schema_value()));
+        let key = &analysis["outputColumns"][0];
+        assert_eq!(key["lineage"]["kind"], "unknown", "{analysis}");
+        assert!(key.get("dataType").is_none());
+    }
+}
+
+#[test]
+fn a_sort_helper_shared_with_the_left_join_input_is_not_a_new_output() {
+    for join in ["NATURALLEFTOUTERJOIN", "NATURALINNERJOIN"] {
+        let dax = format!(
+            r#"EVALUATE {join}(
+            SUMMARIZECOLUMNS('Trend Date'[Year Month], 'Trend Date'[Month Start]),
+            SUMMARIZECOLUMNS('Trend Date'[Year Month], "Sales", [Net sales EUR]))"#
+        );
+        let result = success(&dax, &json!({"orderBy":[{"column":month_field()}]}), None);
+        assert!(
+            result["dax"]
+                .as_str()
+                .unwrap()
+                .contains("SUMMARIZECOLUMNS('Trend Date'[Month Start], ")
+        );
+        assert!(result.get("addedOutputColumns").is_none(), "{result}");
+    }
+}
+
+#[test]
 fn only_successful_shape_changes_report_added_columns_in_final_order() {
     let schema = schema_value();
     let dax = r#"EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month], "Sales", [Net sales EUR])"#;

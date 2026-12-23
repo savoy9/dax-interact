@@ -5,7 +5,9 @@ mod explanation;
 mod filters;
 mod model;
 mod parameters;
+mod schema_diff;
 mod schema_import;
+mod slicer;
 mod sorting;
 mod suggestions;
 mod writer;
@@ -18,9 +20,11 @@ use explanation::RewriteTrace;
 use filters::*;
 use indexmap::IndexMap;
 use model::*;
+pub use schema_diff::{check_failed, diff_schema};
 pub use schema_import::import_schema;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+pub use slicer::build_slicer_query;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
@@ -69,7 +73,7 @@ pub(crate) struct Refusal {
     pub message: String,
     pub code: &'static str,
     pub node: Option<Id>,
-    pub hint: &'static str,
+    pub hint: String,
 }
 
 impl Refusal {
@@ -78,7 +82,7 @@ impl Refusal {
             message: message.into(),
             code: "DAXR2001_INVALID_REQUEST",
             node: None,
-            hint: "Correct the interaction or bind an explicit parameter.",
+            hint: "Correct the interaction or bind an explicit parameter.".into(),
         }
     }
 
@@ -92,8 +96,8 @@ impl Refusal {
         self
     }
 
-    pub fn hint(mut self, v: &'static str) -> Self {
-        self.hint = v;
+    pub fn hint(mut self, v: impl Into<String>) -> Self {
+        self.hint = v.into();
         self
     }
 }
@@ -558,7 +562,7 @@ fn run<'a>(plan: &'a Plan, request: &'a Value, prepare: f64) -> Value {
             .node
             .or_else(|| plan.evaluate.and_then(|i| ast.expr(i)))
             .unwrap_or_else(|| ast.root());
-        diagnostics.push(plan.report(e.code, &e.message, e.hint, ast.span(id), "error"));
+        diagnostics.push(plan.report(e.code, &e.message, &e.hint, ast.span(id), "error"));
     }
     let mut seen = HashSet::new();
     let mut bound: Vec<_> = plan

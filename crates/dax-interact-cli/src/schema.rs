@@ -2,10 +2,7 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path, process};
 
 const CASE_HINT: &str = "--case-sensitive true|false is required. Confirm the model setting. Suggested probe (unverified on case-sensitive models): EVALUATE ROW(\"Insensitive\", \"a\" = \"A\")";
 
-pub fn run(mut args: impl Iterator<Item = String>) -> Result<u8, String> {
-    if args.next().as_deref() != Some("import") {
-        return Err(super::USAGE.into());
-    }
+pub fn import(mut args: impl Iterator<Item = String>) -> Result<u8, String> {
     let mut options = BTreeMap::new();
     while let Some(flag) = args.next() {
         match flag.as_str() {

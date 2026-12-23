@@ -150,7 +150,8 @@ impl Plan {
                 shape = input(*first);
                 shape.base = None;
                 for c in &mut shape.columns {
-                    *c = Column::unknown(c.name);
+                    c.role = "unknown";
+                    c.lineage = Lineage::Unknown;
                 }
                 return shape;
             }
@@ -199,14 +200,17 @@ impl Plan {
 
         let mut added = Vec::new();
         while let [first, rest @ ..] = projections {
-            let (name, expr) = if ast.is_label(*first) && !rest.is_empty() {
+            let (name, table, expr) = if ast.is_label(*first) && !rest.is_empty() {
                 projections = &rest[1..];
-                (ast.name(*first), rest[0])
+                (ast.name(*first), None, rest[0])
             } else if kind == "SELECTCOLUMNS"
-                && let Some((_, name)) = ast.qualified_name(*first)
+                && matches!(ast.kind(*first), QualifiedName | BracketedName)
             {
                 projections = rest;
-                (name, *first)
+                match ast.qualified_name(*first) {
+                    Some((table, name)) => (name, Some(table), *first),
+                    None => (ast.name(*first), None, *first),
+                }
             } else {
                 return Shape::default();
             };
@@ -214,9 +218,7 @@ impl Plan {
             let expr = ast.unwrap(ast.without_ignore(ast.unwrap(expr)));
             let mut c = self.projection(expr, scope);
             c.name = name;
-            if ast.is_label(*first) {
-                c.table = None;
-            }
+            c.table = table;
             added.push(c);
         }
         if kind == "SELECTCOLUMNS" {
@@ -297,6 +299,12 @@ impl Plan {
             (None, Some(m)) if measures.next().is_none() => ("measure", m),
             _ => return unknown(),
         };
+        if meta["table"]
+            .as_str()
+            .is_some_and(|t| ast.shadows_column(t, name))
+        {
+            return unknown();
+        }
         Column {
             name,
             table,

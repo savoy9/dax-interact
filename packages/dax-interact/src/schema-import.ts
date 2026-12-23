@@ -25,12 +25,14 @@ async function readCatalog(path: string) {
     if (status[0].status !== "complete" || status[0].incomplete !== 0)
       throw new Error("Incomplete catalog. Refresh with query-schema --refresh.");
     const rows = (sql: string) => JSON.stringify(db.prepare(sql).all());
+    const hasMeasureType = db.prepare("PRAGMA table_info(info_view_measures)").all()
+      .some(column => typeof column.name === "string" && column.name.toLowerCase() === "datatype");
     return [
       rows("SELECT Name, IsHidden, CalculationGroupPrecedence FROM info_view_tables"),
       rows("SELECT [Table], Name, DataType, SortByColumn, IsKey, IsHidden FROM info_view_columns"),
       rows(`SELECT FromTable, FromColumn, ToTable, ToColumn, FromCardinality, ToCardinality,
         CrossFilteringBehavior, IsActive FROM info_view_relationships`),
-      rows("SELECT [Table], Name FROM info_view_measures"),
+      rows(`SELECT [Table], Name${hasMeasureType ? ", DataType AS DataType" : ""} FROM info_view_measures`),
     ];
   } finally {
     db.close();

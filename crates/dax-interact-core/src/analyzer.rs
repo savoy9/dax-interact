@@ -62,6 +62,7 @@ pub(crate) struct Plan {
     pub analysis: Value,
     pub evaluate: Option<Id>,
     pub output: Option<Id>,
+    pub output_join_lefts: Vec<Id>,
     pub highlight_site: Option<Id>,
     pub output_ranks: IndexMap<usize, Span>,
     pub dynamic_sort_sites: Vec<Site>,
@@ -132,6 +133,7 @@ impl Plan {
             highlights: vec![],
             analysis: Value::Null,
             output: None,
+            output_join_lefts: vec![],
             highlight_site: None,
             output_ranks: IndexMap::new(),
             dynamic_sort_sites: vec![],
@@ -428,6 +430,17 @@ impl Plan {
                 expr,
                 "info",
             );
+        }
+        for trivia in &self.ast.tree.trivia {
+            if trivia.span.text(self.ast.dax()) == "/*__FILTER_ARGUMENTS__*/" {
+                self.state.diagnostics.push(self.report(
+                    "DAXR3040_RAYFIN_FILTER_MARKER",
+                    "Rayfin filter marker is not used for placement.",
+                    "Remove it after verifying the interaction wiring.",
+                    trivia.span.into(),
+                    "info",
+                ));
+            }
         }
         let sort = valid && !self.state.ambiguous && self.tops.len() <= 1 && self.output.is_some();
         let tier = if !valid || (!automatic && !explicit && self.parameters.is_empty()) {
@@ -845,10 +858,19 @@ impl Plan {
                 _ => false,
             };
             if unknown {
+                let suggestion = match self.ast.kind(n) {
+                    QualifiedName => self
+                        .qualified(n)
+                        .and_then(|(t, c)| self.model.suggest_member(Some(t), c, false)),
+                    BracketedName => self.model.suggest_member(None, name, false),
+                    _ => self.model.suggest_table(name),
+                };
+                let hint = suggestion.map(|s| format!("Did you mean {s}?"));
                 self.diagnostic(
                     "DAXR1002_UNKNOWN_REFERENCE",
                     &format!("Unknown model reference {}.", self.ast.text(n)),
-                    "Correct the reference or refresh the schema.",
+                    hint.as_deref()
+                        .unwrap_or("Correct the reference or refresh the schema."),
                     n,
                     "error",
                 );
@@ -2095,6 +2117,9 @@ impl Plan {
                 return;
             }
             "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" if args.len() == 2 => {
+                if output {
+                    self.output_join_lefts.push(args[0]);
+                }
                 self.visit(args[0], false, "", track_top);
                 self.visit(args[1], output, "", track_top);
                 if output

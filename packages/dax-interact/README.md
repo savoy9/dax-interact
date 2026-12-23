@@ -1,6 +1,6 @@
 # dax-interact
 
-ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. The adapter targets the optional `@microsoft/fabric-interaction-manager` ^1.5.0 peer without importing it at runtime.
+ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. Only the offline `/verification/fabric` entry imports the optional `@microsoft/fabric-interaction-manager` ^1.5.0 peer at runtime.
 
 ## Node CLI
 
@@ -9,11 +9,14 @@ The npm package includes the WASM engine. With Node 22.3 or newer, no Rust insta
 ```sh
 npm install dax-interact
 npx dax-interact check queries --schema schema.json --strict --json
+npx dax-interact explain DAXR1002_UNKNOWN_REFERENCE
 npx dax-interact rewrite query.dax --request request.json --config config.json --json
 npx dax-interact bench query.dax --request request.json --iterations 1000
 ```
 
 Exit codes are 0 for success, 1 for incompatibility, strict warnings or refusal, and 2 for usage or input errors. `bench` measures prepared rewrites after 50 warm-ups. Node timings include the WASM JSON bridge and result decoding, not file I/O or query execution.
+
+Use `explain CODE --json` for the [diagnostic reference](https://github.com/savoy9/dax-interact/blob/main/docs/diagnostics.md) entry matching a diagnostic's `code`. A leftover `/*__FILTER_ARGUMENTS__*/` comment produces an informational notice, not a strict warning.
 
 See the [changelog and compatibility policy](https://github.com/savoy9/dax-interact/blob/main/CHANGELOG.md) for the SDK, CLI and diagnostic codes.
 
@@ -27,6 +30,8 @@ npx dax-interact schema import --tables tables.json --columns columns.json --rel
 ```
 
 Refresh a stale cache separately with `npx fabric-app-semantic-model-tools query-schema --alias sales --refresh` (replace `sales` with the connector alias). Check that refresh succeeded before importing. See [schema import](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#import-a-model-schema) for the Rayfin export commands and required fields.
+
+Run `npx dax-interact schema diff old.json new.json queries --json` to [compare model schemas](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#compare-model-schemas) against one file or a directory. Omit `--json` for text. Exit 1 means at least one query newly fails `check` or drops to a weaker tier. Add `--strict` to count warnings as failures.
 
 ## Browser, worker and Node setup
 
@@ -72,7 +77,9 @@ await connector.executeQuery({ query: result.dax });
 
 `const prepared = await client.prepare(query)` returns a `PreparedQuery` with `analysis` and `metrics`. Reuse `await prepared.rewrite(request)` to force the engine path, including for the first page. Pass the returned `stateHash` with `startAt.values` for inclusive paging. A capped `TOPN` supports dynamic ordering but refuses a matching cursor; use an uncapped template for `START AT`.
 
-`prepared.analysis.outputColumns` and `client.analyzeQuery(query)` expose the same ordered output metadata. Use zero-based `ordinal`, not the potentially duplicated `name`. Check `outputColumnsComplete` before relying on positions. Only `lineage.kind === "direct"` with `lineage.source.kind === "column"` identifies a model column; derived dependencies and unknowns are not filter targets. Successful rewrites can include `addedOutputColumns` at their final ordinals. See [output identity and connector naming](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#prepared-output-columns).
+`prepared.analysis` is a snapshot taken at preparation. If you prepare before background schema hydration finishes, the snapshot stays syntax-only even when a rewrite refreshes the internal plan. After hydration, prepare again for updated lineage and types, or use `client.analyzeQuery(query)` for the current analysis.
+
+For `outputColumns`, use zero-based `ordinal`, not the potentially duplicated `name`. Check `outputColumnsComplete` before relying on positions. Only `lineage.kind === "direct"` with `lineage.source.kind === "column"` identifies a model column; derived dependencies and unknowns are not filter targets. Successful rewrites can include `addedOutputColumns` at their final ordinals. See [output identity and connector naming](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#prepared-output-columns).
 
 Call `prepared.release()` when finished and `client.dispose()` on teardown. Each client owns its engine and keeps 256 active plans in LRU order. Repeated preparations share a plan but can be released independently. Live prepared queries retain their templates across eviction and schema changes and re-prepare lazily. Boot and schema waits can overlap, so the timing components need not sum to `totalMs`.
 
@@ -95,6 +102,38 @@ Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDa
 The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Four parallel `INFO.VIEW` requests share one promise; the default timeout is 10 seconds. An unavailable schema yields `DAXR3001_SCHEMA_UNAVAILABLE` on engine calls. Retry hydration or use `DaxClient.fromCachedSchema(json, options)` with a prior `client.exportSchemaJson()` result (null before success). Scope caches by model, permissions and schema version. Supply model `caseSensitive` and `collation` in client options when known.
 
 `hydrateInBackground()` maps Fabric column types `Text`, `Integer` and `True/False` to `string`, `int64` and `boolean` in the exported schema. Existing types such as `Number`, `Date` and `Currency` stay distinct. Predicates, parameter bindings and cursors also recognize the original labels in older cached schemas.
+
+## Slicer option queries
+
+`client.buildSlicerQuery(options, request?)` returns DAX, not rows. It requires a loaded schema and throws `DaxInputError` for missing or ambiguous fields, invalid options or a mismatched cursor.
+
+```ts
+const options = {
+  field: { table: "Customers", column: "Account Name" },
+  key: { table: "Customers", column: "Key" },
+  nonEmptyMeasure: { table: "Invoices", name: "Invoice line count" },
+  search: "West", includeBlank: false, pageSize: 50,
+};
+const page = await client.buildSlicerQuery(options, request);
+// For a connector returning positional rows in query column order:
+const { table: { rows } } = await connector.executeQuery({ query: page.dax });
+if (rows.length === options.pageSize) {
+  const after = { stateHash: page.stateHash, values: rows[rows.length - 1] };
+  const next = await client.buildSlicerQuery({ ...options, after }, request);
+}
+```
+
+**Cascading is authored per slicer.** Omit `request` for an independent list, pass the current request for all its filters, or pass `{ filters: chosenFilters }` for a subset. Other request properties are ignored. Only intersecting, unbound predicates are supported. Predicates targeting just the display or key are omitted unless `includeSelf: true`; mixed tuples stay intact. The IR has no source IDs, so choose filters upstream to distinguish two slicers on the same field.
+
+For a cascading `topN` predicate, column and measure references in the trusted `orderBy` expression must resolve unambiguously, including in nested `incomingFilters`.
+
+Ordinary filters follow model relationships. A Region filter does not normally narrow Customers through a shared Invoices fact table. To show customers with matching invoices, supply a model `nonEmptyMeasure` that returns **BLANK** for no matching data. It is evaluated per option under the chosen filters; zero and false count as data. No relationship is reversed and no measure is inferred.
+
+Options are distinct display values, or distinct display/key pairs with a different same-table `key`. Choose a key that identifies one option. To select one of two identical labels, use `{ kind: "set", column: options.field, groupOnKeys: [options.key], values: [selectedKey] }`. Blank displays are included by default; `includeBlank: false` excludes only BLANK, not `""`. Nonempty `search` matches a literal, case-insensitive substring of nonblank displays, including literal `*`, `?` and `~`.
+
+Pages default to 100 rows. `cursorFields` lists the returned columns in ascending order: display `SortByColumn` if present, display, then key, without duplicates. Each sorts blanks first. For object rows, read the last row in that order and preserve `null` for BLANK. `after` is **exclusive** and applied before `TOPN`, unlike rewrite's inclusive `startAt`. Restart without `after` when inputs change. A short or empty page ends the list.
+
+Cursor values must match the ordered column types. If the schema lacks a known type, supply a `dataType` hint on `field` or `key` (for example, `"date"` for ISO dates). For a separate backing sort column, supply its type in the schema. The SDK rejects missing entries and integers outside JavaScript's safe integer range because rounding can skip or repeat options. For `Currency`, it also rejects values whose magnitude exceeds `Number.MAX_SAFE_INTEGER / 10000` or that round to the same JavaScript number as an adjacent four-decimal value.
 
 ## Loading a Fabric target
 
@@ -143,6 +182,53 @@ function Trend() {
 Eligible initial loads and clears skip planning. Complex predicate defaults and sets whose fields cannot be matched exactly go through Core instead of executing `defaultDax` unchecked. Filter changes reuse one target-owned prepared query. Refusals and unsupported highlights never call the executor; degraded results retain diagnostics. Publish UI changes from state, not inside `execute`: newer interactions and cleanup suppress late results and errors but do not cancel a running host request.
 
 Treat options as immutable. Unregister and register again for a new template or model (supply the new model's manager and client); the hook handles replacements automatically. Keep manager and client identities stable between renders. Cleanup releases only this registration, never the shared client. Neither the base import nor `/target` imports React or the manager at runtime.
+
+## Offline verification plans
+
+`dax-interact/verification` generates candidate interactions, not queries or equivalence verdicts. It needs no project loader, manager, browser, WASM or model. Declare the available fields and resolved effects, or use `createFabricVerification(configuration)` from `dax-interact/verification/fabric` with an Interaction Manager v1.5 configuration instead.
+
+```ts
+import { createVerificationPlan, expandVerificationPlan, assessMeaningfulness } from "dax-interact/verification";
+
+const plan = createVerificationPlan({
+  targets: ["trend", "detail"],
+  sources: {
+    region: { fields: ["Region"], sourceEffect: "filter", effects: { trend: "filter", detail: "none" } },
+    bars: { fields: ["Type"], sourceEffect: "auto", effects: { trend: "highlight", detail: "filter" } },
+  },
+});
+const pick = (fieldId: string, value: string) => ({
+  predicates: [{ type: "set", fieldId, values: [{ kind: "value", value }] }],
+} as const);
+// Synthetic example. Supply reviewed selections separately; the planner never samples values.
+const { coverage, getCase } = expandVerificationPlan(plan, {
+  sources: {
+    region: { first: pick("Region", "West"), second: pick("Region", "East") },
+    bars: { first: pick("Type", "Bike"), second: pick("Type", "Helmet") },
+  },
+  scenarios: {
+    "multiSelect:bars": { notApplicable: "The chart only supports single selection." },
+    "select:region": { sources: { region: { first: {
+      predicates: [{ type: "set", fieldId: "Region", values: [{ kind: "blank" }] }],
+    } } } },
+    "combine:bars:region": {
+      sources: { region: { first: pick("Region", "North") } },
+      assertions: [{ output: "sales", kind: "changed" }],
+    },
+  },
+}, { strict: true });
+const testCase = getCase("combine:bars:region");
+const assessment = assessMeaningfulness(testCase.assertions, { sales: { changed: false } });
+// invalidTestCase: this probe didn't exercise the expected change, not a regression.
+```
+
+Each case starts empty. Sorted source IDs (URI-encoded in scenario IDs) give stable `baseline`, `select`, `clear`, `switch` and `multiSelect` cases. Each step replaces the source's entire selection; `[]` clears it. Set `multiSelect: false` to omit that candidate. A selection can contain multiple predicates, e.g. a label and its identity keys. A `set` with `values: []` stays active and matches nothing. Override individual slots for known empty intersections; other slots still use the source defaults.
+
+Omitted effects mean `none`. Sources with no fields or no enabled targets produce no cases. Sources sharing an enabled target get a pairwise `combine` case, except that two `auto` sources switch in both directions instead of coexisting. This is not exhaustive routing coverage. The Fabric adapter returns `{ plan, resolve }`: `resolve(getCase(id))` replays the steps in a fresh manager and returns its final `ResolvedTargetInteractions` by target, including filters, highlight and ranking scope. Use the same configuration for planning and replay. The manager validates selection semantics; no application listeners run.
+
+`coverage` reports `covered` (probes supplied), `notCovered` (missing slots), or `notApplicable` (nonempty public reason required). Strict mode throws on gaps. Only covered cases can be retrieved. Optional `nonempty` and `changed` assertions use host-supplied `rowCount` and `changed` relative to the host's chosen reference. Outcomes are `notRequested`, `notObserved`, `satisfied` or `invalidTestCase`. None implies that two implementations agree.
+
+Storage is caller-owned. Save `JSON.stringify(plan)` at any path and pass the parsed object back to `expandVerificationPlan`. Keep plans and logical mapping documents apart from reviewed probes and sensitive captures. For a split layout, store `{ version, interactions }` and `scenarios` separately and reassemble with `{ ...header, scenarios }`; a private bundle can instead contain `{ plan, probes }`. Don't serialize `getCase` results or resolved states into public reports: they contain selections. The plan and coverage contain IDs, effects, steps and any public exclusion reasons, not probe values or observed rows.
 
 ## Cross-highlight results
 

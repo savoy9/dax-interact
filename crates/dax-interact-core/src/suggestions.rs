@@ -36,36 +36,21 @@ pub(crate) fn suggest(dax: String, config: &Value, schema: &Value) -> Result<Val
     let resolve_column = |field: &Value| -> Option<Value> {
         let table = field["table"].as_str().unwrap_or_default();
         let col = field["column"].as_str().unwrap_or_default();
-        let matches: Vec<&Value> = if schema.is_null() {
-            vec![]
-        } else {
-            list(&schema["columns"])
-                .iter()
-                .filter(|c| {
-                    c["table"].as_str().is_some_and(|t| key(t) == key(table))
-                        && c["name"].as_str().is_some_and(|n| key(n) == key(col))
-                })
-                .take(2)
-                .collect()
-        };
-        if !schema.is_null() && matches.len() != 1
-            || plan.model.is_measure(col, Some(table))
-            || shadows_column(ast, table, col)
-        {
+        if ast.shadows_column(table, col) {
             return None;
         }
-        if let [column] = matches.as_slice() {
-            let mut resolved = json!({
-                "table": column["table"],
-                "column": column["name"]
-            });
-            if let Some(ty) = known_data_type(column["dataType"].as_str()) {
-                resolved["dataType"] = ty.into();
-            }
-            Some(resolved)
-        } else {
-            Some(field.clone())
+        if schema.is_null() {
+            return Some(field.clone());
         }
+        let column = plan.model.unique_column(table, col)?;
+        let mut resolved = json!({
+            "table": column["table"],
+            "column": column["name"]
+        });
+        if let Some(ty) = known_data_type(column["dataType"].as_str()) {
+            resolved["dataType"] = ty.into();
+        }
+        Some(resolved)
     };
 
     // Include unsupported definition uses so a second, valid use cannot confirm the same name.
@@ -270,19 +255,4 @@ fn candidate(plan: &Plan, parameter: Id) -> Option<Value> {
         return None;
     };
     parameters::compatible(plan, parameter, &binding).then_some(binding)
-}
-
-fn shadows_column(ast: &Ast, table: &str, col: &str) -> bool {
-    let Some(define) = ast.child(ast.root(), DefineSection) else {
-        return false;
-    };
-    ast.children(define).into_iter().any(|d| match ast.kind(d) {
-        TableDefinition => key(ast.name(d)) == key(table),
-        ColumnDefinition | MeasureDefinition => ast
-            .children(d)
-            .first()
-            .and_then(|&q| ast.qualified_name(q))
-            .is_some_and(|(t, c)| key(t) == key(table) && key(c) == key(col)),
-        _ => false,
-    })
 }

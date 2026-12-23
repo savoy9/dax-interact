@@ -87,7 +87,7 @@ pub fn raw_number(v: &Value) -> Option<&str> {
 
 pub fn read_json(raw: &str, kind: &str) -> Result<Value, String> {
     let mode = match kind {
-        "request" | "config" => ReadMode::PreserveNumbers,
+        "request" | "config" | "slicer" => ReadMode::PreserveNumbers,
         _ => ReadMode::Normal,
     };
     let v = read_value(raw, 0, mode).map_err(|e| {
@@ -309,6 +309,9 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
     let fields = match kind {
         "request" => {
             "explain:bool filters:[]predicate highlights:[]predicate highlightMode:str baselineCached:bool orderBy:[]sort startAt:cursor parameters:map config:config"
+        }
+        "slicer" => {
+            "field:field key:field filters:[]predicate includeSelf:bool nonEmptyMeasure:measure search:str includeBlank:bool pageSize:int after:cursor"
         }
         "config" => "parameters:bindings",
         "field" => "table:str column:str dataType:str",

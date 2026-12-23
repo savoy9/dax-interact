@@ -317,13 +317,20 @@ impl Writer<'_, '_> {
                         |(o, _)| o.end,
                     );
                     self.insert(open_end, format!("{source}, "));
-                    self.added_output_columns.insert(
-                        leading,
-                        json!({
-                            "name": backing, "table": sort["table"], "role":"sortHelper"
-                        }),
-                    );
-                    leading += 1;
+                    // A shared natural join key is already present in the final output.
+                    if !plan
+                        .output_join_lefts
+                        .iter()
+                        .any(|&left| self.projected(left, &sort))
+                    {
+                        self.added_output_columns.insert(
+                            leading,
+                            json!({
+                                "name": backing, "table": sort["table"], "role":"sortHelper"
+                            }),
+                        );
+                        leading += 1;
+                    }
                 }
                 field = Some(sort);
             }

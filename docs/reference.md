@@ -6,6 +6,23 @@ Interaction requests and rewrite behavior. See the [README](../README.md) for an
 
 `check` accepts a file or recursive directory. `--strict` fails on warnings as well as incompatibility. `check`, `rewrite` and `bench` accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
 
+### Explain a diagnostic
+
+Both CLIs accept the full code from `check` or its short ID. No query file, model connection or schema is needed.
+
+```sh
+dax-interact explain DAXR1002_UNKNOWN_REFERENCE
+dax-interact explain DAXR1002 --json
+```
+
+Text diagnostics point to the command. With `check --json`, pass `analysis.diagnostics[].code` to `explain` for the same [catalog entry](diagnostics.md). Unknown codes exit 2. This is separate from `explain: true` on a rewrite request, which traces decisions for that query.
+
+`DAXR1002_UNKNOWN_REFERENCE` suggests a spelling in `fixHint` only for one close schema match. Both names must have at least three characters and differ by one insertion, deletion, substitution or adjacent transposition. A valid table qualifier restricts the search; a misspelled qualifier requires an exact member match. Suggestions never change the query.
+
+`DAXR3040_RAYFIN_FILTER_MARKER` locates each `/*__FILTER_ARGUMENTS__*/` comment in the DAX, not marker text inside strings or other comments. It is informational even under `--strict`. Other warnings, such as a missing schema, still fail strict checks. No files are rewritten or application call sites inspected.
+
+To regenerate the [diagnostic reference](diagnostics.md) after editing the [catalog](../crates/dax-interact-cli/src/diagnostics.json), run `cargo test --locked -p dax-interact-cli --test diagnostics` with `UPDATE_DIAGNOSTICS=1`. Without that variable the tests check the generated page, diagnostic coverage and examples without writing files.
+
 ### Import a model schema
 
 `schema import` reads local files only. **Confirm the model's case sensitivity** with its owner or collation settings. Neither input records it. Replace `false` below with `true` for a case-sensitive model. The comparison suggested in the missing-flag error has not been verified on a case-sensitive model; don't rely on it alone.
@@ -32,6 +49,21 @@ dax-interact check queries --schema schema.json --strict
 Files are UTF-8 JSON. Rayfin's `table.columns` (`{name}`) and matching positional `table.rows`, object arrays, and object rows wrapped in `table` or `rows` are accepted. Bracketed fields work. Keep `Name`, `IsHidden` and `CalculationGroupPrecedence` (nullable) on tables; `Table`, `Name`, `DataType`, `IsHidden`, `IsKey` and `SortByColumn` (nullable) on columns; `Table` and `Name` on measures; and both endpoint tables, columns and cardinalities, `CrossFilteringBehavior` and `IsActive` on relationships. Measures and relationships may be empty. Keep raw results and the SQLite cache private; review the exported names before committing a snapshot.
 
 Output is sorted, indented JSON on stdout unless `--output FILE` is supplied. Use `--output` to replace a file atomically; shell redirection can truncate it before the command runs. Missing fields, broken references, error or truncation markers, and inconsistent row counts fail with exit 2 and no schema. An unmarked, internally consistent subset cannot be distinguished from a complete result.
+
+### Compare model schemas
+
+Use `schema diff` in the native or Node CLI to check the same queries against two local snapshots. Pass one file or a directory of `.dax` files (searched recursively). As with `check`, `--config` applies to a single file only.
+
+```sh
+dax-interact schema diff old.json new.json queries
+dax-interact schema diff old.json new.json query.dax --config config.json --strict --json
+```
+
+The report lists added, removed and modified tables, columns, measures and relationships, plus changes to `caseSensitive` and `collation`. Array order does not matter. Names identify tables, table/name pairs identify members, and both endpoints identify relationships. A rename normally appears as a removal and an addition.
+
+Only queries whose tier or diagnostics change appear, in path order. `BREAK` means a query newly fails `check` or drops to a weaker tier (strongest first: `Canonical`, `Hybrid`, `Parameterized`, `Incompatible`). `--strict` counts warnings as failures on both sides. `CHANGE` covers other differences, including fixes and changed errors on an already incompatible query. Exit **1** if any query breaks, **0** otherwise, or **2** for usage or input errors. A clean diff does not prove that query results are unchanged.
+
+`--json` writes `{objects, queries, breaking}` to stdout. Each object change has `kind`, `change` (`added`, `removed`, `modified`), `old` and `new` metadata, with `null` for an absent object. Each query has `path`, `breaking`, and `old` and `new` results containing `tier` and the full `check` diagnostics. The top-level `breaking` flag is true if any query breaks.
 
 ## Integration
 
@@ -91,6 +123,10 @@ For `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Acc
 `filterValues` fills a `TREATAS` constructor. `filterTable` accepts one predicate, `filterSlot` consumes matching or remaining predicates as filter arguments, and `scalar` takes one literal. Use request `parameters` for direct values or `parameter` on a predicate to route it by name. Filter defaults are typed value arrays or predicate objects, not DAX snippets. `onEmpty` is `useDefault`, `elide` or `error`; absent defaults normally elide filter arguments. Scalar and unsafe elisions refuse. Authored `TREATAS` retains its authored context semantics; use an explicit `KEEPFILTERS` wrapper for intersection there.
 
 `check --json` reports tiers, capability flags, variable classification and source diagnostics. `rewrite --json` returns `ok`, `degraded` or `refused` with timings and strategy. Refusals omit DAX. Syntax checks do not establish model-level equivalence; validate results against your own model before deployment. The test corpus uses six data-free SpaceParts templates with legacy insertion comments removed and representative, not production, metadata.
+
+### Slicer option queries
+
+Use [client.buildSlicerQuery(options, request)](../packages/dax-interact/README.md#slicer-option-queries) for a schema-checked distinct option list. The Rust equivalent is `build_slicer_query(options_json, Some(schema_json))` with the chosen `filters` inside the options object. Select the cascading filters per slicer and optionally name a `nonEmptyMeasure` for fact-backed options. Pass the last row in `cursorFields` order with the returned `stateHash` as `after` for exclusive forward paging inside the cap.
 
 ### Suggest bindings at authoring time
 
