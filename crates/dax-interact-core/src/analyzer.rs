@@ -56,6 +56,7 @@ pub(crate) struct Plan {
     pub variables: IndexMap<Id, Variable>,
     pub parameters: Vec<Id>,
     pub sites: Vec<Site>,
+    bound_resets: Vec<(Id, Id)>,
     pub tops: Vec<Id>,
     pub aliases: IndexMap<String, Id>,
     pub highlights: Vec<Projection>,
@@ -84,6 +85,7 @@ struct AnalysisState {
     diagnostics: Vec<Value>,
     ambiguous: bool,
     visited: HashSet<(usize, bool, bool)>,
+    materialized_inputs: HashSet<Id>,
     count_only_expressions: HashSet<Span>,
     top_count_variables: HashMap<usize, bool>,
     required_scalars: HashSet<usize>,
@@ -128,6 +130,7 @@ impl Plan {
             variables: IndexMap::new(),
             parameters: vec![],
             sites: vec![],
+            bound_resets: vec![],
             tops: vec![],
             aliases: IndexMap::new(),
             highlights: vec![],
@@ -185,7 +188,7 @@ impl Plan {
     pub(crate) fn syntax_target(&self, site: &Site) -> bool {
         self.model.schema.is_null()
             && (Some(site.node) == self.output && site.kind == "SUMMARIZECOLUMNS"
-                || self.ast.function(site.node) == "CALCULATETABLE"
+                || site.kind == "CALCULATETABLE"
                     && !self.ast.ancestors(site.node).iter().any(|&i| {
                         matches!(
                             self.ast.kind(i),
@@ -529,6 +532,21 @@ impl Plan {
                     }
                 }
                 CallExpression => match self.ast.function(n) {
+                    "FILTER" if self.bound_row_source(n) => {
+                        // A shared source may be visited through another consumer first.
+                        let mut input = n;
+                        while self.state.materialized_inputs.insert(input) {
+                            let args = self.ast.args(input);
+                            let table = match self.ast.function(input) {
+                                "TOPN" => args.get(1),
+                                "FILTER" | "CALCULATETABLE" | "SELECTCOLUMNS" | "ADDCOLUMNS"
+                                | "DISTINCT" | "SUMMARIZE" => args.first(),
+                                _ => None,
+                            };
+                            let Some(&table) = table else { break };
+                            input = self.resolve_input(table);
+                        }
+                    }
                     "REMOVEFILTERS" | "ALL" => resets.push(n),
                     "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
                     | "GROUPBY" | "DATATABLE" => self
@@ -1083,6 +1101,7 @@ impl Plan {
     fn is_table(&self, e: Id) -> bool {
         let n = self.resolve_input(e);
         match self.ast.kind(n) {
+            TableConstructorExpression => self.state.materialized_inputs.contains(&n),
             QuotedName => true,
             IdentifierName => self.table_exists(self.ast.name(n)),
             CallExpression => table_function(self.ast.function(n)),
@@ -1601,6 +1620,33 @@ impl Plan {
         }
     }
 
+    pub(crate) fn bound_resets_for(&self, fields: &[Value]) -> HashMap<Id, Span> {
+        let ast = &self.ast;
+        self.bound_resets
+            .iter()
+            .filter(|&&(_, modifier)| {
+                let args = ast.args(modifier);
+                fields.iter().any(|f| {
+                    let matches = |&id: &Id| {
+                        let n = ast.unwrap(id);
+                        model::same(&f["table"], ast.name(n))
+                            && self
+                                .qualified(n)
+                                .is_none_or(|(_, col)| model::same(&f["column"], col))
+                    };
+                    match args.split_first() {
+                        None => true,
+                        Some((table, except)) if ast.function(modifier) == "ALLEXCEPT" => {
+                            matches(table) && !except.iter().any(matches)
+                        }
+                        Some(_) => args.iter().any(matches),
+                    }
+                })
+            })
+            .map(|&(call, _)| (call, ast.span(ast.args(call)[0])))
+            .collect()
+    }
+
     fn register_scalar(&mut self, v: Variable, required: bool) {
         let expr = v.expression;
         if self.ignored(v) || self.is_table(expr) {
@@ -2051,6 +2097,14 @@ impl Plan {
             return;
         }
         let forced = hint == "target";
+        let materialized = self.state.materialized_inputs.contains(&e);
+        if materialized && self.ast.kind(e) == TableConstructorExpression {
+            self.visit_table_dependencies(e, true, false);
+            if forced || self.evaluates(e) || self.reads(e) {
+                self.sites.push(Site::new(e, "table", true, vec![], forced));
+            }
+            return;
+        }
         if self.ast.kind(e) != CallExpression {
             if matches!(self.ast.kind(e), QuotedName | IdentifierName) {
                 self.sites.push(Site::new(
@@ -2128,8 +2182,8 @@ impl Plan {
                     .push(Site::new(e, &kind, false, distinct(tables), forced));
                 return;
             }
-            "FILTER" if !output && !forced && args.len() == 2 && self.bound_row_source(e) => {
-                self.visit_input(e, track_top, true);
+            "FILTER" if !output && !forced && args.len() == 2 && materialized => {
+                self.visit_input(e, track_top);
                 self.mark_grain(e, None);
                 return;
             }
@@ -2171,16 +2225,25 @@ impl Plan {
                     self.visit_table_dependencies(filter, true, false);
                 }
                 let input = args[0];
-                let resets = !forced
-                    && args[1..].iter().any(|&arg| {
-                        matches!(
-                            self.ast.function(self.ast.unwrap(arg)),
-                            "REMOVEFILTERS" | "ALL"
-                        )
-                    });
+                if !self.state.materialized_inputs.is_empty()
+                    && (materialized
+                        || self.active_dependencies(input).iter().any(|v| {
+                            let source = self.resolve_input(v.expression);
+                            self.ast.function(source) == "FILTER"
+                                && self.state.materialized_inputs.contains(&source)
+                        }))
+                {
+                    for &arg in &args[1..] {
+                        let modifier = self.ast.unwrap(arg);
+                        let name = self.ast.function(modifier);
+                        if filter_modifier(name) && name != "KEEPFILTERS" {
+                            self.bound_resets.push((e, modifier));
+                        }
+                    }
+                }
                 self.sites.push(Site::new(
                     e,
-                    if resets { "table" } else { &kind },
+                    &kind,
                     self.evaluates(input),
                     self.tables(input),
                     forced,
@@ -2190,19 +2253,9 @@ impl Plan {
                     || self.ast.kind(inner) == IdentifierName
                         && self.resolve_variable(inner, true).is_some()
                 {
-                    if !output && self.ast.function(inner) == "FILTER" {
-                        self.visit_input(input, track_top, false);
-                    } else {
-                        self.visit(input, output, "", track_top);
-                    }
+                    self.visit(input, output, "", track_top);
                     let resolved = self.resolve_input(inner);
-                    if resets {
-                        // Apply context outside the reset, never inside it. Earlier VARs
-                        // are evaluated elsewhere and retain their own placement.
-                        let span = self.ast.span(input);
-                        self.sites
-                            .retain(|s| s.forced || !contains(span, self.ast.span(s.node)));
-                    } else if contains(self.ast.span(input), self.ast.span(resolved)) {
+                    if contains(self.ast.span(input), self.ast.span(resolved)) {
                         self.sites.retain(|s| {
                             s.node != resolved
                                 || !matches!(
@@ -2227,7 +2280,14 @@ impl Plan {
                     return;
                 }
                 self.visit(args[0], false, "", track_top);
-                if self.evaluates(e) {
+                if self.evaluates(e)
+                    || materialized
+                        && self
+                            .ast
+                            .projections(e)
+                            .iter()
+                            .any(|p| self.reads(p.expression))
+                {
                     self.sites
                         .push(Site::new(e, "table", true, self.tables(e), forced));
                 }
@@ -2235,7 +2295,7 @@ impl Plan {
             }
             "ADDCOLUMNS" | "SUMMARIZE" | "DISTINCT" => {
                 if !forced {
-                    self.visit_input(args[0], track_top && kind != "SUMMARIZE", false);
+                    self.visit_input(args[0], track_top && kind != "SUMMARIZE");
                 } else {
                     if track_top && kind != "SUMMARIZE" {
                         self.track_input_caps(args[0]);
@@ -2277,6 +2337,7 @@ impl Plan {
                     self.visit_table_dependencies(arg, true, false);
                 }
             }
+            "ALL" | "ALLNOBLANKROW" if materialized => {}
             "ROW" | "VALUES" | "CALENDARAUTO" | "DATATABLE" => {}
             _ if !forced => {
                 self.ambiguous(e);
@@ -2325,8 +2386,16 @@ impl Plan {
         false
     }
 
-    fn visit_input(&mut self, input: Id, track_top: bool, materialized: bool) {
+    fn visit_input(&mut self, input: Id, track_top: bool) {
         let value = self.ast.unwrap(input);
+        let materialized = self.state.materialized_inputs.contains(&value);
+        if materialized
+            && self.ast.function(value) == "FILTER"
+            && (!self.hint(input).is_empty() || !self.hint(value).is_empty())
+        {
+            self.visit(input, false, "", track_top);
+            return;
+        }
         if self.ast.function(value) == "TREATAS" {
             if self.hint(input) == "ignore" || self.hint(value) == "ignore" {
                 return;
@@ -2341,7 +2410,7 @@ impl Plan {
         if self.ast.function(value) == "FILTER"
             && let [table, predicates @ ..] = self.ast.args(value).as_slice()
         {
-            self.visit_input(*table, track_top, materialized);
+            self.visit_input(*table, track_top);
             for &p in predicates {
                 self.visit_table_dependencies(p, true, true);
                 // The consumer's context cannot reach a predicate evaluated in a VAR.
@@ -2352,10 +2421,7 @@ impl Plan {
             }
             return;
         }
-        let needs_site = materialized
-            && !matches!(self.ast.function(value), "ALL" | "ALLNOBLANKROW")
-            && self.ast.kind(value) != TableConstructorExpression;
-        if needs_site
+        if materialized
             || self.ast.kind(value) == VariableExpression
             || self.ast.kind(value) == IdentifierName
                 && self.resolve_variable(value, true).is_some()
@@ -2446,7 +2512,7 @@ impl Plan {
                         .iter()
                         .all(|&t| contains(self.ast.span(source), self.ast.span(t)))
                 {
-                    self.visit_input(source, false, false);
+                    self.visit_input(source, false);
                     if !tops.iter().all(|&t| {
                         self.state
                             .visited
@@ -2545,10 +2611,29 @@ impl Plan {
 }
 
 impl Plan {
-    fn projected_enumeration(&self, args: &[Id], forced: bool) -> Option<Site> {
+    fn projected_enumeration(&mut self, args: &[Id], forced: bool) -> Option<Site> {
         let &[filter, label, column] = args else {
             return None;
         };
+        let bound_input = self.ast.kind(self.ast.unwrap(filter)) == IdentifierName;
+        if bound_input
+            && self.has_hints
+            && (!self.hint(filter).is_empty()
+                || self
+                    .dependencies(filter, true)
+                    .iter()
+                    .any(|&v| !self.variable_hint(v).is_empty()))
+        {
+            return None;
+        }
+        let resolve = |id| {
+            if bound_input {
+                self.resolve_input(id)
+            } else {
+                id
+            }
+        };
+        let filter = resolve(filter);
         if !self.ast.is_label(label)
             || self.ast.function(filter) != "FILTER"
             || self.omitted(filter)
@@ -2559,9 +2644,19 @@ impl Plan {
         let [all, bound] = self.ast.args(filter)[..] else {
             return None;
         };
+        let all = resolve(all);
         if self.ast.function(all) != "ALL" || self.omitted(all) || !self.hint(all).is_empty() {
             return None;
         }
+        let site = self.enumeration_site(all, bound, column, forced);
+        if site.is_none() && bound_input && !forced {
+            // Generic context around ALL cannot restrict the enumerated keys.
+            self.ambiguous(filter);
+        }
+        site
+    }
+
+    fn enumeration_site(&self, all: Id, bound: Id, column: Id, forced: bool) -> Option<Site> {
         let [field] = self.ast.args(all)[..] else {
             return None;
         };

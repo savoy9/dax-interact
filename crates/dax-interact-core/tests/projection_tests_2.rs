@@ -575,6 +575,219 @@ fn filter_input_uses_lexical_declaration_not_spelling() {
     ));
 }
 
+const RESET_GROUPS: &str =
+    "SUMMARIZECOLUMNS('Account'[Key], 'Trend Date'[Year Month], \"S\", [Net sales EUR])";
+
+#[test]
+fn inline_resets_preserve_grouping_and_intersection_sites() {
+    let schema = schema_value();
+    for modifier in [
+        "REMOVEFILTERS('Account')",
+        "REMOVEFILTERS('Trend Date')",
+        "ALL('Trend Date'[Year Month])",
+    ] {
+        let query = format!("EVALUATE CALCULATETABLE({RESET_GROUPS}, {modifier})");
+        let appended = format!("{modifier}, KEEPFILTERS(__ix_f1))");
+        for mut filter in [account_filters()[0].clone(), date_filter()] {
+            let result = success(&query, &json!({"filters": [filter]}), Some(&schema));
+            let dax = result["dax"].as_str().unwrap();
+            assert!(dax.contains(&appended), "{dax}");
+            assert_eq!(2, result["appliedStrategy"]["injectedSites"], "{dax}");
+
+            filter["mode"] = json!("nonVisual");
+            let result = success(&query, &json!({"filters": [filter]}), Some(&schema));
+            let dax = result["dax"].as_str().unwrap();
+            assert!(dax.contains("NONVISUAL("), "{dax}");
+            assert!(dax.ends_with(&format!(", {modifier})")), "{dax}");
+            assert_eq!(1, result["appliedStrategy"]["injectedSites"]);
+        }
+    }
+}
+
+#[test]
+fn inline_reset_keeps_highlight_modes_consistent() {
+    let query =
+        "EVALUATE CALCULATETABLE(ROW(\"Sales\", [Net sales EUR]), REMOVEFILTERS('Account'))";
+    let appended = "REMOVEFILTERS('Account'), KEEPFILTERS(__ix_hl1))";
+    let paired = "CALCULATE([Net sales EUR], KEEPFILTERS(__ix_hl1))";
+    for (mode, key, expected) in [
+        ("singleQuery", "dax", paired),
+        ("dualQuery", "highlightDax", appended),
+        ("highlightOnly", "dax", appended),
+    ] {
+        let request = json!({"highlights": account_filters(), "highlightMode": mode});
+        let result = success(query, &request, Some(&schema_value()));
+        let dax = result[key].as_str().unwrap();
+        assert!(dax.contains(expected), "{dax}");
+    }
+}
+
+fn account_key_request() -> serde_json::Value {
+    json!({"filters": [{"kind": "set", "column": {"table": "Account", "column": "Key"}, "values": [1]}]})
+}
+
+fn assert_placement(query: &str, request: &serde_json::Value, expected: &str) {
+    let result = success(query, request, Some(&schema_value()));
+    let dax = result["dax"].as_str().unwrap();
+    assert!(dax.contains(expected), "expected {expected} in {dax}");
+}
+
+#[test]
+fn bound_reset_keeps_unrelated_sites_and_respects_exceptions() {
+    let schema = schema_value();
+    let grouped = |modifier: &str| {
+        format!(
+            "EVALUATE VAR g = FILTER(CALCULATETABLE({RESET_GROUPS}, {modifier}), TRUE()) RETURN ADDCOLUMNS(g, \"M\", [Net sales EUR])"
+        )
+    };
+    for modifier in [
+        "REMOVEFILTERS('Trend Date')",
+        "ALLEXCEPT('Account', 'Account'[Account Type])",
+    ] {
+        let query = grouped(modifier);
+        let appended = format!("{modifier}, KEEPFILTERS(__ix_f1))");
+        let result = success(&query, &account_request(), Some(&schema));
+        let dax = result["dax"].as_str().unwrap();
+        assert!(dax.contains(&appended), "{dax}");
+        assert_eq!(3, result["appliedStrategy"]["injectedSites"], "{dax}");
+
+        let mut request = account_request();
+        request["filters"][0]["mode"] = json!("nonVisual");
+        let result = success(&query, &request, Some(&schema));
+        assert!(result["dax"].as_str().unwrap().contains("NONVISUAL("));
+    }
+    let mixed = grouped("REMOVEFILTERS('Trend Date')");
+    let request = json!({"filters": [account_filters()[0], date_filter()]});
+    let result = success(&mixed, &request, Some(&schema));
+    let dax = result["dax"].as_str().unwrap();
+    assert!(dax.contains("VAR __ix_f1 = TREATAS({ \"2026-01\" }, 'Trend Date'[Year Month])"));
+    assert!(
+        dax.contains("REMOVEFILTERS('Trend Date'), KEEPFILTERS(__ix_f2)), KEEPFILTERS(__ix_f1))"),
+        "{dax}"
+    );
+    for modifier in [
+        "ALLEXCEPT('Account', 'Account'[Account Type])",
+        "ALL('Account'[Key])",
+        "ALLNOBLANKROW('Account')",
+        "ALLSELECTED('Account')",
+    ] {
+        let source = format!("CALCULATETABLE(VALUES('Account'[Key]), {modifier})");
+        let query = format!(
+            "EVALUATE VAR g = FILTER({source}, TRUE()) RETURN ADDCOLUMNS(g, \"M\", [Net sales EUR])"
+        );
+        let expected = format!("CALCULATETABLE({source}, KEEPFILTERS(");
+        assert_placement(&query, &account_key_request(), &expected);
+    }
+}
+
+#[test]
+fn bound_projected_keys_intersect_at_the_all_source() {
+    let schema = schema_value();
+    let query = "EVALUATE VAR keysG = ALL('Account'[Key]) VAR g = FILTER(keysG, 'Account'[Key] > 0) RETURN SELECTCOLUMNS(g, \"K\", 'Account'[Key])";
+    let expected = "VAR keysG = INTERSECT(ALL('Account'[Key]), TREATAS(";
+    assert_placement(query, &account_key_request(), expected);
+    let refused = run_rewrite(query, &account_request(), Some(&schema));
+    assert!(refused["dax"].is_null());
+    assert!(has_diag(&refused, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+}
+
+#[test]
+fn bound_reset_follows_topn_input_and_nested_return() {
+    let source = "CALCULATETABLE(VALUES('Account'[Key]), REMOVEFILTERS('Account'))";
+    let query = format!(
+        "EVALUATE VAR g = FILTER(TOPN(1, {source}, 'Account'[Key], ASC), TRUE()) RETURN ADDCOLUMNS(g, \"S\", [Net sales EUR])"
+    );
+    let expected = format!("TOPN(1, CALCULATETABLE({source}, KEEPFILTERS(");
+    assert_placement(&query, &account_request(), &expected);
+    let query = concat!(
+        "EVALUATE VAR g = VAR cutoff = 0 RETURN FILTER(VALUES('Account'[Key]), 'Account'[Key] > cutoff) ",
+        "RETURN CALCULATETABLE(ADDCOLUMNS(g, \"S\", [Net sales EUR]), REMOVEFILTERS('Account'))"
+    );
+    assert_placement(
+        query,
+        &account_request(),
+        "REMOVEFILTERS('Account')), KEEPFILTERS(",
+    );
+}
+
+#[test]
+fn bound_reset_excludes_late_local_but_not_the_earlier_filter() {
+    let query = concat!(
+        "EVALUATE VAR g = FILTER(VALUES('Account'[Key]), TRUE()) ",
+        "RETURN CALCULATETABLE(VAR n = [Net sales EUR] RETURN ADDCOLUMNS(g, \"N\", n), REMOVEFILTERS('Account'))"
+    );
+    let result = success(query, &account_request(), Some(&schema_value()));
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains(
+            "VAR n = [Net sales EUR] RETURN ADDCOLUMNS(g, \"N\", n), REMOVEFILTERS('Account'))"
+        ),
+        "{dax}"
+    );
+    assert!(
+        dax.contains("VAR g = FILTER(CALCULATETABLE(VALUES("),
+        "{dax}"
+    );
+}
+
+#[test]
+fn materialized_inputs_receive_context_at_the_source() {
+    for (source, predicate) in [
+        ("{[Net sales EUR]}", "TRUE()"),
+        ("{ISFILTERED('Account'[Account Type])}", "TRUE()"),
+        ("ALL('Account'[Key])", "TRUE()"),
+        ("ALLNOBLANKROW('Account'[Key])", "TRUE()"),
+        (
+            "SELECTCOLUMNS(VALUES('Trend Date'[Month Start]), \"Flag\", ISFILTERED('Account'[Account Type]))",
+            "[Flag]",
+        ),
+    ] {
+        for (declaration, input) in [
+            (String::new(), source),
+            (format!("VAR keysG = {source} "), "keysG"),
+        ] {
+            let query = format!(
+                "EVALUATE {declaration}VAR g = FILTER({input}, {predicate}) RETURN ADDCOLUMNS(g, \"Sales\", [Net sales EUR])"
+            );
+            let result = success(&query, &account_request(), Some(&schema_value()));
+            let dax = result["dax"].as_str().unwrap();
+            assert!(
+                dax.contains(&format!("CALCULATETABLE({source}, KEEPFILTERS(__ix_f1))")),
+                "{dax}"
+            );
+            assert_eq!(2, result["appliedStrategy"]["injectedSites"], "{dax}");
+        }
+    }
+}
+
+#[test]
+fn nested_filter_hints_override_automatic_input_traversal() {
+    for hint in ["ignore-filters", "filter-target"] {
+        let hinted =
+            format!("-- @dax-interact: {hint}\nFILTER(TREATAS({{1}}, 'Account'[Key]), TRUE())");
+        for source in [
+            format!("FILTER({hinted}, TRUE())"),
+            format!("FILTER(CALCULATETABLE({hinted}), TRUE())"),
+        ] {
+            let query = format!(
+                "EVALUATE VAR g = {source} RETURN ADDCOLUMNS(g, \"Sales\", [Net sales EUR])"
+            );
+            let result = success(&query, &account_request(), Some(&schema_value()));
+            let dax = result["dax"].as_str().unwrap();
+            assert_eq!(
+                hint == "filter-target",
+                dax.contains("\nCALCULATETABLE(FILTER(TREATAS("),
+                "{dax}"
+            );
+            assert_eq!(
+                hint == "ignore-filters",
+                dax.contains("RETURN CALCULATETABLE(ADDCOLUMNS("),
+                "{dax}"
+            );
+        }
+    }
+}
+
 #[test]
 fn filter_input_keeps_removal_at_evaluation() {
     let query = concat!(
