@@ -121,6 +121,8 @@ Run [`npx dax-interact init`](docs/reference.md#initialize-a-project) at the pro
 
 By contrast, `CALCULATE([Sales], ALL('Customers'))` as a displayed value warns even for a deliberate total. A nested `SUMMARIZECOLUMNS` also warns if the interaction reaches only an outer `ROW` and cannot intersect the inner reset. `DAXR3010_FILTER_RESET` names the affected table or columns (or all tables for a global reset). Unrecognized uses and variables shared with a displayed total still warn. `filter-target` and `ignore-filters` control placement, not warning suppression.
 
+The same rules apply to `ALLNOBLANKROW`, `ALLEXCEPT` (except the fields it preserves) and `ALLCROSSFILTERED` (including filters propagated through relationships). As a `CALCULATE` modifier, `ALLSELECTED` normally keeps external selections in a visual total. But `COUNTROWS(ALLSELECTED('Customers'[Key]))` can ignore cross-filters from other columns. Inside a row expression, `ALLSELECTED` restores the nearest iterator's selection for each column. `VALUES('Customers'[Key])` keeps selected keys only if it receives the interaction. An `ignore-filters` variable or `ALL('Customers'[Key])` can restore all keys. The linter warns when it cannot establish whether an iterator input preserves the selection.
+
 Before deploying a model change, run [`npx dax-interact schema diff old.json new.json queries`](docs/reference.md#compare-model-schemas). It lists changed model objects and queries whose tier or diagnostics change, and exits 1 if a query newly fails `check` or loses support.
 
 ## What it is not

@@ -316,7 +316,7 @@ EVALUATE ROW("N", 1)
 
 **Severity:** warning
 
-ALL or REMOVEFILTERS can clear interaction filters in this expression.
+ALL, REMOVEFILTERS, ALLEXCEPT, ALLNOBLANKROW or ALLCROSSFILTERED can clear interaction filters. ALLSELECTED can ignore cross-filters when returning column values or restore a wider selection inside an iterator.
 
 **Example** (`check`)
 
