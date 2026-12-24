@@ -48,7 +48,7 @@ pub struct Ast {
     spans: Vec<Span>,
     names: HashMap<Id, String>,
     functions: HashMap<Id, String>,
-    var_declarations: HashMap<Id, Id>,
+    var_declarations: HashMap<Id, Option<Id>>,
     var_uses: HashMap<Id, Vec<Id>>,
 }
 
@@ -60,7 +60,7 @@ impl Ast {
         let mut var_declarations = HashMap::new();
         let mut var_uses: HashMap<Id, Vec<Id>> = HashMap::new();
 
-        let spans = (0..tree.nodes.len())
+        let spans: Vec<Span> = (0..tree.nodes.len())
             .map(|i| {
                 let id = node(i);
                 let kind = tree.nodes[i].kind;
@@ -90,13 +90,19 @@ impl Ast {
                         functions.insert(call.index(), key(&r.name));
                     }
                 }
-                ReferenceKind::Variable => {
-                    if let Some(decl) = r.declaration {
-                        let ref_id = r.node.index();
-                        let decl_id = decl.index();
-                        var_declarations.insert(ref_id, decl_id);
+                ReferenceKind::Variable if tree.nodes[r.node.index()].kind == IdentifierName => {
+                    let ref_id = r.node.index();
+                    let declaration = r.declaration.map(NodeId::index);
+                    if let Some(decl_id) = declaration {
+                        // dax-core binds DEFINE VAR query-wide. Only follow completed
+                        // declarations so planner dependencies stay acyclic.
+                        if spans[decl_id].end > spans[ref_id].start {
+                            continue;
+                        }
                         var_uses.entry(decl_id).or_default().push(ref_id);
                     }
+                    // Duplicate DEFINE names are variables without a unique declaration.
+                    var_declarations.insert(ref_id, declaration);
                 }
                 _ => {}
             }
@@ -149,8 +155,12 @@ impl Ast {
         self.functions.get(&i).map_or("", String::as_str)
     }
 
+    pub fn is_variable(&self, i: Id) -> bool {
+        self.var_declarations.contains_key(&i)
+    }
+
     pub fn var_declaration(&self, i: Id) -> Option<Id> {
-        self.var_declarations.get(&i).copied()
+        self.var_declarations.get(&i).copied().flatten()
     }
 
     pub fn var_uses(&self, declaration: Id) -> &[Id] {
