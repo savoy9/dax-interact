@@ -722,16 +722,33 @@ fn inline_reset_preserves_grouping_through_a_rename() {
     let query = format!(
         r#"EVALUATE CALCULATETABLE(SELECTCOLUMNS({RESET_GROUPS}, "K", 'Account'[Key], "S", [S]), REMOVEFILTERS('Account'))"#
     );
-    let result = success(&query, &account_request(), None);
-    let dax = result["dax"].as_str().unwrap();
-    assert!(
-        dax.contains(r#"KEEPFILTERS(__ix_f1), "S", [Net sales EUR]"#),
-        "{dax}"
-    );
-    assert!(
-        dax.ends_with("REMOVEFILTERS('Account'), KEEPFILTERS(__ix_f1))"),
-        "{dax}"
-    );
+    for result in [
+        success(&query, &account_request(), None),
+        run_rewrite(&query, &account_request(), None),
+    ] {
+        let dax = result["dax"].as_str().unwrap();
+        assert!(
+            dax.contains(r#"KEEPFILTERS(__ix_f1), "S", [Net sales EUR]"#),
+            "{dax}"
+        );
+        assert!(
+            dax.ends_with("REMOVEFILTERS('Account'), KEEPFILTERS(__ix_f1))"),
+            "{dax}"
+        );
+    }
+}
+
+#[test]
+fn inline_reset_follows_scalar_projections_beneath_group_only_summarize() {
+    let scalar = "ISFILTERED('Account'[Account Type])";
+    for (binding, value) in [
+        (format!("VAR n = {scalar} RETURN "), "n"),
+        (String::new(), scalar),
+    ] {
+        assert_external_account_filter(&format!(
+            r#"CALCULATETABLE({binding}SUMMARIZE(FILTER(ADDCOLUMNS(VALUES('Account'[Key]), "N", {value}), [N]), 'Account'[Key]), REMOVEFILTERS('Account'))"#
+        ));
+    }
 }
 
 #[test]

@@ -1701,6 +1701,11 @@ impl Plan {
                         {
                             return true;
                         }
+                        if self.ast.function(call) == "SUMMARIZE"
+                            && let Some(&table) = self.ast.args(call).first()
+                        {
+                            pending.push(table);
+                        }
                     }
                     "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" | "GENERATE" | "GENERATEALL" => {
                         pending.extend(self.ast.args(call));
