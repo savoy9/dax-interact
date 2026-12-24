@@ -177,12 +177,12 @@ impl<'a, 'b> Writer<'a, 'b> {
                 })
             };
             let unknown = plan.model.schema.is_null();
-            // A materialized FILTER sees context before its own modifiers. A later
-            // reset cannot change VARs declared outside the calculation's input.
+            // Match each selection after all local sites are known. A reset cannot
+            // change VARs declared outside the calculation's input.
             let resets = if forced || highlight || mode == "nonVisual" {
                 HashMap::new()
             } else {
-                plan.bound_resets_for(&fields)
+                plan.placement_resets_for(&fields)
             };
             let mut targets: Vec<_> = sites
                 .iter()

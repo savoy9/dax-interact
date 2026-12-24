@@ -56,7 +56,7 @@ pub(crate) struct Plan {
     pub variables: IndexMap<Id, Variable>,
     pub parameters: Vec<Id>,
     pub sites: Vec<Site>,
-    bound_resets: Vec<(Id, Id)>,
+    placement_resets: Vec<(Id, Id)>,
     pub tops: Vec<Id>,
     pub aliases: IndexMap<String, Id>,
     pub highlights: Vec<Projection>,
@@ -131,7 +131,7 @@ impl Plan {
             variables: IndexMap::new(),
             parameters: vec![],
             sites: vec![],
-            bound_resets: vec![],
+            placement_resets: vec![],
             tops: vec![],
             aliases: IndexMap::new(),
             highlights: vec![],
@@ -1670,9 +1670,39 @@ impl Plan {
         }
     }
 
-    pub(crate) fn bound_resets_for(&self, fields: &[Value]) -> HashMap<Id, Span> {
+    fn reset_scopes_input(&self, input: Id, materialized: bool) -> bool {
+        let span = self.ast.span(input);
+        if materialized
+            || self
+                .state
+                .required_locals
+                .values()
+                .any(|v| contains(span, self.ast.span(v.declaration)))
+        {
+            return true;
+        }
+        // Follow wrappers to an inline scalar projection, but not through a
+        // previously evaluated table VAR or a direct SUMMARIZECOLUMNS group.
+        if self.projection_lineage(input).into_iter().any(|call| {
+            contains(span, self.ast.span(call))
+                && matches!(
+                    self.ast.function(call),
+                    "ROW" | "ADDCOLUMNS" | "SELECTCOLUMNS" | "SUMMARIZE"
+                )
+        }) {
+            return true;
+        }
+        !self.state.materialized_inputs.is_empty()
+            && self.active_dependencies(input).iter().any(|v| {
+                let source = self.resolve_input(v.expression);
+                self.ast.function(source) == "FILTER"
+                    && self.state.materialized_inputs.contains(&source)
+            })
+    }
+
+    pub(crate) fn placement_resets_for(&self, fields: &[Value]) -> HashMap<Id, Span> {
         let ast = &self.ast;
-        self.bound_resets
+        self.placement_resets
             .iter()
             .filter(|&&(_, modifier)| {
                 let args = ast.args(modifier);
@@ -2307,26 +2337,17 @@ impl Plan {
                 return;
             }
             "CALCULATETABLE" => {
+                let mut resets = vec![];
                 for &filter in &args[1..] {
                     self.visit_table_dependencies(filter, true, false);
-                }
-                let input = args[0];
-                if !self.state.materialized_inputs.is_empty()
-                    && (materialized
-                        || self.active_dependencies(input).iter().any(|v| {
-                            let source = self.resolve_input(v.expression);
-                            self.ast.function(source) == "FILTER"
-                                && self.state.materialized_inputs.contains(&source)
-                        }))
-                {
-                    for &arg in &args[1..] {
-                        let modifier = self.ast.unwrap(arg);
-                        let name = self.ast.function(modifier);
-                        if filter_modifier(name) && name != "KEEPFILTERS" {
-                            self.bound_resets.push((e, modifier));
-                        }
+                    let modifier = self.ast.unwrap(filter);
+                    let name = self.ast.function(modifier);
+                    if filter_modifier(name) && name != "KEEPFILTERS" {
+                        resets.push((e, modifier));
                     }
                 }
+                let input = args[0];
+                let inner = self.ast.unwrap(input);
                 self.sites.push(Site::new(
                     e,
                     &kind,
@@ -2334,7 +2355,6 @@ impl Plan {
                     self.tables(input),
                     forced,
                 ));
-                let inner = self.ast.unwrap(input);
                 if matches!(self.ast.kind(inner), CallExpression | VariableExpression)
                     || self.ast.kind(inner) == IdentifierName
                         && self.resolve_variable(inner, true).is_some()
@@ -2352,6 +2372,9 @@ impl Plan {
                     }
                 } else if output {
                     self.output.get_or_insert(e);
+                }
+                if !resets.is_empty() && self.reset_scopes_input(inner, materialized) {
+                    self.placement_resets.extend(resets);
                 }
                 return;
             }
