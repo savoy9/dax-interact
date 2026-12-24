@@ -101,19 +101,21 @@ struct Shape<'a> {
     inherited_tables: HashSet<&'a str>,
     columns: Vec<Column<'a>>,
     complete: bool,
+    // SELECTCOLUMNS can publish a complete shape while dropping grouping keys.
+    grouping_keys_complete: bool,
 }
 
 impl Plan {
     pub(super) fn output_columns(
         &mut self,
         ordinary_query: bool,
-    ) -> (Vec<Value>, bool, Vec<ProjectionFact>) {
+    ) -> (Vec<Value>, bool, bool, Vec<ProjectionFact>) {
         let Some(expr) = self
             .evaluate
             .and_then(|e| self.ast.expr(e))
             .filter(|_| ordinary_query)
         else {
-            return (vec![], false, vec![]);
+            return (vec![], false, false, vec![]);
         };
         let shape = self.shape(expr, 0, &mut HashMap::new());
         let mut backing = HashSet::new();
@@ -126,6 +128,7 @@ impl Plan {
             }
         }
         let complete = shape.complete;
+        let mut grouping_keys_complete = complete && shape.grouping_keys_complete;
         let mut names: HashSet<_> = shape.columns.iter().map(|c| key(c.name)).collect();
         for table in shape.inherited_tables {
             for column in list(&self.model.schema["columns"]) {
@@ -148,6 +151,9 @@ impl Plan {
                     key(m.meta["name"].as_str().unwrap()),
                 ))
             {
+                if c.role == "groupingKey" {
+                    grouping_keys_complete = false;
+                }
                 c.role = "sortHelper";
             }
             let ordinal = complete.then_some(ordinal);
@@ -168,7 +174,7 @@ impl Plan {
             });
         }
         self.syntax_measures = syntax_measures;
-        (columns, complete, projections)
+        (columns, complete, grouping_keys_complete, projections)
     }
 
     pub(super) fn register_highlights(&mut self, projections: Vec<ProjectionFact>) {
@@ -303,6 +309,7 @@ impl Plan {
             ("VALUES" | "DISTINCT" | "ALL", [arg]) => {
                 if let Some(c) = self.group_column(ast.unwrap(*arg)) {
                     shape.columns.push(c);
+                    shape.grouping_keys_complete = true;
                     return shape;
                 }
                 return input(*arg);
@@ -312,6 +319,7 @@ impl Plan {
                 // necessarily that operand's lineage or data types.
                 shape = input(*first);
                 shape.base = None;
+                shape.grouping_keys_complete = false;
                 for c in &mut shape.columns {
                     c.role = "unknown";
                     c.lineage = Lineage::Unknown;
@@ -380,6 +388,7 @@ impl Plan {
             }
             ("ROW", _) => {}
             ("SUMMARIZECOLUMNS", _) | ("SUMMARIZE" | "GROUPBY", [_, ..]) => {
+                let mut unflagged_rollup = false;
                 if kind != "SUMMARIZECOLUMNS" {
                     projections = &projections[1..];
                     shape.complete = kind == "SUMMARIZE";
@@ -408,11 +417,13 @@ impl Plan {
                         || ast.function(arg).starts_with("ROLLUP")
                         || kind != "SUMMARIZECOLUMNS" && ast.kind(arg) == BracketedName
                     {
+                        unflagged_rollup |= ast.function(arg) == "ROLLUP";
                         self.add_grouping_keys(&mut shape, arg);
                     } else if kind != "SUMMARIZECOLUMNS" {
                         return Shape::default();
                     }
                 }
+                shape.grouping_keys_complete = !shape.columns.is_empty() && !unflagged_rollup;
                 shape.columns.extend(flags);
             }
             ("SELECTCOLUMNS" | "ADDCOLUMNS", [table, rest @ ..]) => {
