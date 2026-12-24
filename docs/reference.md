@@ -6,6 +6,20 @@ Interaction requests and rewrite behavior. See the [README](../README.md) for an
 
 `check` accepts a file, a recursive directory or, in a configured project, no path. `--strict` fails on warnings as well as incompatibility. `check`, `rewrite` and `bench` accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
 
+### Initialize a project
+
+Run `dax-interact init` (or `npx dax-interact init` with the installed npm package) **from the intended project root**. Both CLIs create `dax-interact.config.json` in the current directory, not an ancestor. An existing file is an error unless you use `init --force`, which replaces it entirely, without merging. Neither command edits DAX or application code, installs skills, contacts a model or runs queries.
+
+Initialization lists `.dax` files and `model.sqlite` catalogs recursively in stable, project-relative order. It skips links and directories named `.git`, `node_modules`, `dist` or `target`. The starter selects `**/*.dax` and excludes those directories. The scan looks for local Model Schema snapshots named `schema.json`, `*-schema.json`, `*.schema.json` or any JSON file under a `models` directory. On Windows, matching ignores case but preserves the original paths.
+
+Both CLIs require UTF-8 snapshots for `init`, with at most one leading byte-order mark. Convert UTF-16 or UTF-32 files to UTF-8 first. Invalid candidates are reported and skipped. File access errors stop initialization. Valid snapshots become named models keyed by their relative paths, so two snapshots with the same filename stay distinct.
+
+The shared project resolver validates the starter before writing. Exit 0 means the file was written, **not** that the queries passed analysis. Missing inputs are listed, not invented. With no queries, add a `.dax` file before `check` can match the include. Usage and file errors exit 2.
+
+1. If you only have a Rayfin catalog, confirm case sensitivity and [import a snapshot](#import-a-model-schema) separately. `init` reports the catalog path without opening it.
+2. Checks are syntax-only until you set `"schema": "schema.json"` for a shared model or explicitly assign named models, for example `"queries": { "sales/**/*.dax": { "model": "models/sales.json" } }`. Even a single snapshot is not assigned automatically. Add other snapshot paths manually.
+3. Run `dax-interact check`, add any required [parameter bindings](#project-configuration) and rerun. Choose highlight outputs explicitly when wiring the visual; `init` does not infer intent from the query.
+
 ### Project configuration
 
 Both CLIs search upward from the working directory for the nearest `dax-interact.config.json`. They never merge parent files. Project paths are relative to that file, not to the shell. For example:
