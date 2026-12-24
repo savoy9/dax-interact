@@ -18,7 +18,7 @@ When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the 
 
 | Label                | Color     | Meaning                                                           |
 | -------------------- | --------- | ----------------------------------------------------------------- |
-| `human-review-required` | `#b60205` | Issue and PR: human review and manual merge, not a block on coding |
+| `human-review-required` | `#b60205` | Human review and manual merge required. On PRs, also ready for maintainer review now. |
 | `automerge:approved` | `#5319e7` | Approved by automated review for auto-merge (non-holdout PRs)     |
 | `factory`            | `#0b7285` | PR is owned by the software factory: it may finish, review and merge it |
 
@@ -29,19 +29,27 @@ Triage leaves claimed (assigned) issues alone; see [Claiming work](issue-tracker
 Every newly filed or unlabelled issue starts in `needs-triage` and is routed to one mutually exclusive outcome:
 
 1. **`needs-triage` → `needs-info`**: Required context is missing (for example, no reproducing `.dax` query or schema fixture, ambiguous expected rewrite/diagnostic behavior, or an unsettled product question). Leave a concise comment asking for the missing details.
-2. **`needs-triage` → `ready-for-agent`**: Scope and acceptance criteria are clear, decisions are settled and no blockers remain (including native dependencies and `Blocked by #N`). An agent may implement and open a PR even when human PR review is mandatory.
+2. **`needs-triage` → `ready-for-agent`**: Scope and acceptance criteria are clear, decisions are settled and no blockers remain except unfinished prerequisite issues. These determine [build order](issue-tracker.md#dependent-issues), not triage eligibility. Mandatory human PR review does not block implementation.
 3. **`needs-triage` → `ready-for-human`**: Identify the decision or action an agent cannot take, such as choosing semantics or resolving a boundary question. A future PR review alone is not a reason to use this label.
 4. **`needs-triage` → `wontfix`**: Out of scope (for example, explicitly deferred v2 scope or unsupported request) or declined. Close with a brief explanation.
 
 When transitioning out of `needs-triage`, remove `needs-triage` and apply the destination label. If a `needs-info` issue receives the requested details, return it to `needs-triage` (or directly to `ready-for-agent` / `ready-for-human` once evaluated).
 
-Record decisions from a design discussion on the issue. If work is now scoped and unblocked, replace `ready-for-human` with `ready-for-agent` and release the claim for handoff. Apply `human-review-required` **before** making work eligible if a holdout is expected or a maintainer requests review. Preserve it across triage changes.
+Record decisions from a design discussion on the issue. Once the issue meets the criteria above, replace `ready-for-human` with `ready-for-agent` and release the claim for handoff. At triage, apply `human-review-required` **before** making work eligible if a holdout is expected or a maintainer requests review. A maintainer may also set it directly. It does not block coding. Agents must never remove it from an issue.
 
 For example, a specified breaking parser upgrade can be `ready-for-agent` + `human-review-required`. An undecided change to strict-mode exit behavior is `ready-for-human` + `human-review-required` until the semantics are settled.
 
 ## Before merge: who reviews the implementation?
 
-Copy `human-review-required` from any linked issue to the PR at creation, before handing it to automation. Check the PR, linked issues and current diff again before automated approval or merge. If any carries the flag or the diff touches a holdout below, keep the flag on the PR, remove any stale `automerge:approved`, disable auto-merge and leave review and merge to a human. Never grant `automerge:approved` on these PRs. If the checks cannot be completed, stop automated approval and merge.
+**Review requirement.** Before any automated approval or merge, check the PR and every linked issue (including non-closing references) for `human-review-required`, check for explicit maintainer requests and `Held for human review: <reason>` comments, and compare the current diff with the holdouts below. Each is an independent hold. A present PR label always holds the PR; a missing label never clears a hold. If any check cannot be completed, stop automated approval and merge. If any hold applies, remove any stale `automerge:approved`, disable auto-merge and leave review and merge to a human. Never grant `automerge:approved` or auto-merge a held PR.
+
+Link the issue in the PR description with `Fixes #N` for completed work or `Part of #N` for partial work. Check both in the body even when GitHub reports no closing references, as on stacked PRs. You may also note the review reason there.
+
+**Review readiness.** Do not copy `human-review-required` to the PR at creation. The factory (or the owning session for PRs outside the factory) adds it only when human review is required, the current head has a clean automated review, `rust` and `sdk` are green, and there are no conflicts or unresolved threads.
+
+**Stacked PRs.** Wait until every `ready-for-agent` slice in the chain passes the review, CI, conflict and thread checks above, then label only the PRs that require human review. If a slice is stuck, label the held PRs in the ready portion below it.
+
+Record any hold not covered by a linked issue label or a diff holdout in a `Held for human review: <reason>` PR comment. If readiness lapses, including when fixes are needed or new non-merge commits land, remove the PR label **only after** confirming a linked issue carries the label, the diff touches a holdout, or that comment exists. If none applies, post the comment first. Neither a clean merge of `main` nor a restack that leaves the layer's diff unchanged removes the label.
 
 The following are mandatory human-review holdouts even if triage missed the label:
 
