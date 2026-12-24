@@ -85,7 +85,6 @@ pub(crate) struct Plan {
 struct AnalysisState {
     diagnostics: Vec<Value>,
     ambiguous: bool,
-    duplicate_alias: bool,
     pairable: HashSet<Id>,
     visited: HashSet<(usize, bool, bool)>,
     materialized_inputs: HashSet<Id>,
@@ -446,11 +445,7 @@ impl Plan {
                 ));
             }
         }
-        let sort = valid
-            && !self.state.ambiguous
-            && !self.state.duplicate_alias
-            && self.tops.len() <= 1
-            && self.output.is_some();
+        let sort = valid && !self.state.ambiguous && self.tops.len() <= 1 && self.output.is_some();
         let tier = if !valid || (!automatic && !explicit && self.parameters.is_empty()) {
             "Incompatible"
         } else if self.parameters.is_empty() {
@@ -539,9 +534,15 @@ impl Plan {
                     "FILTER" if self.bound_row_source(n) => self.mark_materialized_input(n),
                     "REMOVEFILTERS" | "ALL" => resets.push(n),
                     "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
-                    | "GROUPBY" | "DATATABLE" => self
-                        .locals
-                        .extend(self.ast.projections(n).iter().map(|p| key(&p.alias))),
+                    | "GROUPBY" | "DATATABLE" => {
+                        let mut aliases = HashSet::new();
+                        for p in self.ast.projections(n) {
+                            if !aliases.insert(key(&p.alias)) {
+                                self.ambiguous(n);
+                            }
+                        }
+                        self.locals.extend(aliases);
+                    }
                     "GENERATESERIES" => {
                         self.locals.insert("VALUE".into());
                     }
@@ -2640,9 +2641,32 @@ impl Plan {
                 complete = false;
             }
         }
+        let iterator = matches!(self.ast.function(c), "ADDCOLUMNS" | "SELECTCOLUMNS");
         for p in self.ast.projections(c) {
             let expr = self.ast.without_ignore(p.expression);
-            let mut pairable = !self.references(expr, &computed);
+            // In an iterator, CALCULATE transitions the current row. Only
+            // replay measures and scalar combinations known to preserve it.
+            let mut pairable = !self.references(expr, &computed)
+                && (!iterator
+                    || self.nodes(expr).all(|n| match self.ast.kind(n) {
+                        CallExpression => matches!(
+                            self.ast.function(n),
+                            "CALCULATE"
+                                | "DIVIDE"
+                                | "IF"
+                                | "SWITCH"
+                                | "COALESCE"
+                                | "ROUND"
+                                | "ABS"
+                                | "BLANK"
+                        ),
+                        IdentifierName | QuotedName
+                            if self.parent_kind(n) != Some(QualifiedName) =>
+                        {
+                            !self.is_table(n)
+                        }
+                        _ => true,
+                    }));
             for dep in self.active_dependencies(expr) {
                 let outer_local = !self.in_query_chain(dep.declaration);
                 if outer_local && !self.encloses(dep.declaration, c) {
@@ -2677,13 +2701,7 @@ impl Plan {
             if !output {
                 continue;
             }
-            if self.aliases.contains_key(&key(&p.alias)) {
-                // An ordinal can still identify either projection, but an
-                // alias-based sort cannot safely choose between them.
-                self.state.duplicate_alias = true;
-            } else {
-                self.aliases.insert(key(&p.alias), p.expression);
-            }
+            self.aliases.entry(key(&p.alias)).or_insert(p.expression);
             if pairable && self.evaluates(expr) {
                 self.state.pairable.insert(p.expression);
             }
@@ -2999,6 +3017,8 @@ fn aggregate(name: &str) -> bool {
         name,
         "SUM"
             | "SUMX"
+            | "RANKX"
+            | "GEOMEANX"
             | "COUNTROWS"
             | "AVERAGE"
             | "MIN"

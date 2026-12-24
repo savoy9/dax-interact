@@ -270,7 +270,9 @@ const result = await prepared.rewrite({
 
 Use `prepared.analysis.outputColumns` names, not connector headers. Use `{ ordinal: 2 }` or `{ name: "Sales", ordinal: 2 }` to disambiguate duplicates by zero-based prepared position. Missing, empty, ambiguous, repeated, wildcard and unsupported selections are refused. `singleQuery` appends only the selected measures or recalculable expressions (including ratios). Read each `role: "highlight"` entry in `result.addedOutputColumns` for its generated `name`, final `ordinal` and original `baseline` identity. `dualQuery` and `highlightOnly` retain every original output. `auto` chooses the strategy; forcing unsafe pairing refuses rather than returning partial pairs.
 
-Use `normalizeHighlightResult` in a highlight-capable Interaction Manager target loader after a successful rewrite. Pass the **applied** strategy, not the requested `auto`. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column. Use exact connector column names, including brackets when present.
+Key-only and whole-table queries without a selectable calculation cannot highlight. Duplicate extension aliases are invalid DAX; ordinals do not make them valid. For incomplete shapes, use a unique published name, not a guessed position.
+
+Use `normalizeHighlightResult` in a highlight-capable Interaction Manager target loader after a successful rewrite. Pass the **applied** strategy, not the requested `auto`. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column. Use exact connector column names, including brackets when present. This helper currently requires unique connector headers and rejects undeclared `__hl_` columns in paired results. If headers repeat or an unrelated authored column uses that prefix, align results in the host using explicit connector mappings and `addedOutputColumns` instead.
 
 ```ts
 import { normalizeHighlightResult } from "dax-interact";

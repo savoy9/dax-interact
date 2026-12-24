@@ -17,6 +17,7 @@ struct ProjectionFact {
     name: String,
     ordinal: Option<usize>,
     expression: Option<Id>,
+    evaluations: HashSet<Id>,
     role: &'static str,
 }
 
@@ -46,6 +47,9 @@ struct Column<'a> {
     role: &'static str,
     lineage: Lineage<'a>,
     expression: Option<Id>,
+    // Recomputing the full query can reevaluate upstream expressions even
+    // when this column has no expression that is safe to replay locally.
+    evaluations: HashSet<Id>,
 }
 
 impl<'a> Column<'a> {
@@ -56,6 +60,7 @@ impl<'a> Column<'a> {
             role: "unknown",
             lineage: Lineage::Unknown,
             expression: None,
+            evaluations: HashSet::new(),
         }
     }
 
@@ -82,9 +87,10 @@ impl<'a> Column<'a> {
 
 // A schema lists members, not their physical result order. A bare table can
 // resolve references without supplying ordinals for an inherited prefix.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Shape<'a> {
     base: Option<&'a str>,
+    inherited_tables: HashSet<&'a str>,
     columns: Vec<Column<'a>>,
     complete: bool,
 }
@@ -98,7 +104,7 @@ impl Plan {
         else {
             return (vec![], false);
         };
-        let shape = self.shape(expr, 0);
+        let shape = self.shape(expr, 0, &mut HashMap::new());
         let mut backing = HashSet::new();
         for c in &shape.columns {
             if let Lineage::Direct(m) = c.lineage
@@ -109,6 +115,16 @@ impl Plan {
             }
         }
         let complete = shape.complete;
+        let mut names: HashSet<_> = shape.columns.iter().map(|c| key(c.name)).collect();
+        for table in shape.inherited_tables {
+            for column in list(&self.model.schema["columns"]) {
+                if same(&column["table"], table)
+                    && let Some(name) = column["name"].as_str()
+                {
+                    names.insert(key(name));
+                }
+            }
+        }
         let mut columns = Vec::with_capacity(shape.columns.len());
         let mut projections = Vec::with_capacity(shape.columns.len());
         for (ordinal, mut c) in shape.columns.into_iter().enumerate() {
@@ -123,41 +139,30 @@ impl Plan {
                 c.role = "sortHelper";
             }
             let ordinal = complete.then_some(ordinal);
+            columns.push(c.json(ordinal));
             projections.push(ProjectionFact {
                 name: c.name.to_owned(),
                 ordinal,
                 expression: c.expression,
+                evaluations: c.evaluations,
                 role: c.role,
             });
-            columns.push(c.json(ordinal));
-        }
-        // A join or iterator can expose named extensions without proving
-        // its result order or lineage. Never assign ordinals in that case.
-        if !complete && columns.is_empty() {
-            let root = self.resolve_input(expr);
-            let sources = match self.ast.function(root) {
-                "GENERATE" | "GENERATEALL" => self.ast.args(root),
-                _ => vec![expr],
-            };
-            for source in sources {
-                self.named_extensions(source, &mut projections, &mut HashSet::new());
-            }
         }
         let can_pair =
             self.highlight_site.is_some() && !self.model.schema.is_null() && !self.state.ambiguous;
-        let names: HashSet<_> = projections.iter().map(|p| key(&p.name)).collect();
         for ProjectionFact {
             name,
             ordinal,
             expression,
+            evaluations,
             role,
         } in projections
         {
             let supported = role == "measure"
-                || expression.is_some_and(|e| {
-                    matches!(role, "unknown" | "expression")
-                        && (self.depends_on_evaluation(e) || self.reads_filter_context(e))
-                });
+                || matches!(role, "unknown" | "expression")
+                    && evaluations
+                        .into_iter()
+                        .any(|e| self.depends_on_evaluation(e) || self.reads_filter_context(e));
             let pair = expression.filter(|e| {
                 supported
                     && can_pair
@@ -172,39 +177,6 @@ impl Plan {
             });
         }
         (columns, complete)
-    }
-
-    fn named_extensions(
-        &self,
-        input: Id,
-        result: &mut Vec<ProjectionFact>,
-        seen: &mut HashSet<Id>,
-    ) {
-        for call in self.projection_lineage(input) {
-            if !seen.insert(call) {
-                return;
-            }
-            if matches!(
-                self.ast.function(call),
-                "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN"
-            ) {
-                for side in self.ast.args(call) {
-                    self.named_extensions(side, result, seen);
-                }
-                return;
-            }
-            for p in self.ast.projections(call) {
-                result.push(ProjectionFact {
-                    name: p.alias,
-                    ordinal: None,
-                    expression: Some(p.expression),
-                    role: "expression",
-                });
-            }
-            if self.ast.function(call) != "ADDCOLUMNS" {
-                break;
-            }
-        }
     }
 
     pub(crate) fn select_highlights(
@@ -252,14 +224,9 @@ impl Plan {
                 ));
             }
             if let Some(expression) = output.pair {
-                let mut name = format!("__hl_{}", output.name);
+                let name = format!("__hl_{}", output.name);
                 if !aliases.insert(key(&name)) {
-                    name = format!("{name}_{index}");
-                    if !aliases.insert(key(&name))
-                        || self.highlight_outputs.iter().any(|o| eq(&name, &o.name))
-                    {
-                        continue;
-                    }
+                    continue;
                 }
                 pairs.push(HighlightPair {
                     baseline: output,
@@ -271,15 +238,24 @@ impl Plan {
         Ok((pairs.len() == selected.len()).then_some(pairs))
     }
 
-    fn shape(&self, expr: Id, depth: usize) -> Shape<'_> {
+    fn shape<'a>(
+        &'a self,
+        expr: Id,
+        depth: usize,
+        cache: &mut HashMap<Id, Shape<'a>>,
+    ) -> Shape<'a> {
         if depth >= 64 {
             return Shape::default();
         }
         let ast = &self.ast;
         let e = self.resolve_input(expr);
+        if let Some(shape) = cache.get(&e) {
+            return shape.clone();
+        }
         if matches!(ast.kind(e), IdentifierName | QuotedName) && self.table_exists(ast.name(e)) {
             return Shape {
                 base: Some(ast.name(e)),
+                inherited_tables: HashSet::from([ast.name(e)]),
                 ..Shape::default()
             };
         }
@@ -288,7 +264,7 @@ impl Plan {
         }
         let args = ast.args(e);
         let kind = ast.function(e);
-        let input = |id| self.shape(id, depth + 1);
+        let mut input = |id| self.shape(id, depth + 1, cache);
         let mut shape = Shape {
             complete: true,
             ..Shape::default()
@@ -312,7 +288,7 @@ impl Plan {
                 }
                 return input(*arg);
             }
-            ("UNION", [first, _, ..]) => {
+            ("UNION", [first, others @ ..]) if !others.is_empty() => {
                 // UNION takes names by position from its first operand, not
                 // necessarily that operand's lineage or data types.
                 shape = input(*first);
@@ -322,7 +298,75 @@ impl Plan {
                     c.lineage = Lineage::Unknown;
                     c.expression = None;
                 }
-                return shape;
+                if shape.complete {
+                    for &other in others {
+                        let side = input(other);
+                        if side.complete && side.columns.len() == shape.columns.len() {
+                            for (c, source) in shape.columns.iter_mut().zip(side.columns) {
+                                c.evaluations.extend(source.evaluations);
+                            }
+                        }
+                    }
+                }
+                projections = &[];
+            }
+            (
+                "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" | "GENERATE" | "GENERATEALL",
+                [left, right],
+            ) => {
+                // Keep visible names, not ordinals or lineage across the join.
+                shape.complete = false;
+                for side in [input(*left), input(*right)] {
+                    shape.inherited_tables.extend(side.inherited_tables);
+                    for mut c in side.columns {
+                        if kind.starts_with("NATURAL")
+                            && shape
+                                .columns
+                                .iter()
+                                .any(|other| eq(c.name, other.name) && c.table == other.table)
+                        {
+                            continue;
+                        }
+                        c.role = "unknown";
+                        c.lineage = Lineage::Unknown;
+                        shape.columns.push(c);
+                    }
+                }
+                projections = &[];
+            }
+            ("SUMMARIZE" | "GROUPBY", [_, rest @ ..]) => {
+                // Ordinary SUMMARIZE lists its keys then its extensions,
+                // so UNION can match these positions to the other inputs.
+                shape.complete = kind == "SUMMARIZE";
+                projections = rest;
+                while let [arg, rest @ ..] = projections {
+                    if ast.is_label(*arg) {
+                        break;
+                    }
+                    let arg = ast.unwrap(*arg);
+                    let column = if let Some(c) = self.group_column(arg) {
+                        c
+                    } else if ast.kind(arg) == BracketedName {
+                        Column {
+                            role: "groupingKey",
+                            ..Column::unknown(ast.name(arg))
+                        }
+                    } else {
+                        return Shape::default();
+                    };
+                    shape.columns.push(column);
+                    projections = rest;
+                }
+            }
+            ("DATATABLE", [definitions @ .., _]) => {
+                let (pairs, rest) = definitions.as_chunks::<2>();
+                if !rest.is_empty() || pairs.iter().any(|p| !ast.is_label(p[0])) {
+                    return Shape::default();
+                }
+                shape
+                    .columns
+                    .extend(pairs.iter().map(|p| Column::unknown(ast.name(p[0]))));
+                projections = &[];
             }
             ("ROW", _) => {}
             ("SUMMARIZECOLUMNS", _) => {
@@ -385,6 +429,26 @@ impl Plan {
             };
             let scope = matches!(kind, "SELECTCOLUMNS" | "ADDCOLUMNS").then_some(&shape);
             let mut c = self.projection(ast.unwrap(ast.without_ignore(ast.unwrap(expr))), scope);
+            c.evaluations.insert(expr);
+            if let Some(scope) = scope {
+                for id in self.nodes(expr).filter(|&id| {
+                    ast.kind(id) == BracketedName && self.parent_kind(id) != Some(QualifiedName)
+                }) {
+                    let mut matches = scope
+                        .columns
+                        .iter()
+                        .filter(|input| eq(input.name, ast.name(id)));
+                    if let Some(source) = matches.next()
+                        && matches.next().is_none()
+                    {
+                        c.evaluations.extend(&source.evaluations);
+                    }
+                }
+            }
+            if kind == "GROUPBY" {
+                c.role = "unknown";
+                c.lineage = Lineage::Unknown;
+            }
             // A rename retains the original calculation. Replaying its
             // materialized alias at a later projection would not reevaluate it.
             c.expression.get_or_insert(expr);
@@ -393,13 +457,15 @@ impl Plan {
             added.push(c);
         }
         if kind == "SELECTCOLUMNS" {
-            return Shape {
+            shape = Shape {
                 columns: added,
                 complete: true,
-                base: None,
+                ..Shape::default()
             };
+        } else {
+            shape.columns.extend(added);
         }
-        shape.columns.extend(added);
+        cache.insert(e, shape.clone());
         shape
     }
 
@@ -482,6 +548,7 @@ impl Plan {
             role: kind,
             lineage: Lineage::Direct(Member { kind, meta }),
             expression: None,
+            evaluations: HashSet::new(),
         }
     }
 

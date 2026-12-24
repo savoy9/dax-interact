@@ -286,6 +286,27 @@ impl Ast {
 
     pub fn projections(&self, i: Id) -> Vec<Projection> {
         let args = self.args(i);
+        if self.function(i) == "SELECTCOLUMNS" {
+            let mut result = vec![];
+            let mut columns = args.into_iter().skip(1);
+            while let Some(name) = columns.next() {
+                let expression = if self.is_label(name) {
+                    let Some(value) = columns.next() else { break };
+                    value
+                } else if self.kind(name) == BracketedName {
+                    // An implicit extension keeps its input alias. Qualified
+                    // columns, in contrast, are not extension aliases.
+                    name
+                } else {
+                    continue;
+                };
+                result.push(Projection {
+                    alias: self.name(name).to_owned(),
+                    expression,
+                });
+            }
+            return result;
+        }
         let start = args
             .iter()
             .position(|&a| self.is_label(a))

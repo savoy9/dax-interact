@@ -587,7 +587,10 @@ test("unauthorized and stalled views degrade to syntax-only rewrites", async () 
 const capabilities = { crossFilter: true, singleQueryHighlight: true, dynamicSort: true, topNPaging: false };
 const roundTwoAnalysis = {
   tier: "Canonical", capabilities, diagnostics: [],
-  outputColumnsComplete: false, outputColumns: [],
+  outputColumnsComplete: false,
+  outputColumns: ["Year Month", "Month Start", "Sales", "Budget", "ReturnsPct", "OTD"].map((name, i) => ({
+    name, ...(i < 2 ? { table: "Trend Date" } : {}), ordinal: null, role: "unknown", lineage: { kind: "unknown" },
+  })),
   variables: [
     { name: "WindowStart", classification: "evaluation", tables: [] },
     { name: "WindowEnd", classification: "evaluation", tables: [] },
@@ -646,7 +649,7 @@ test("build checks support strict warnings and match the reference CLI with and 
 });
 
 test("SDK and WASM select prepared outputs and report the actual strategy and pair mapping", async () => {
-  const dax = `EVALUATE ROW("Amount", [Net sales EUR], "Amount", [Invoiced EUR], "Rate", DIVIDE([Net sales EUR], [Invoiced EUR]))`;
+  const dax = `EVALUATE ROW("Sales", [Net sales EUR], "Amount", [Invoiced EUR], "Rate", DIVIDE([Net sales EUR], [Invoiced EUR]))`;
   const bridge = await createEngine();
   const client = new DaxClient({ schema });
   const metadata = JSON.stringify(schema);
@@ -679,11 +682,21 @@ test("SDK and WASM select prepared outputs and report the actual strategy and pa
         }
       }
     }
-    for (const highlightOutputs of [undefined, [], "all", [{ name: "Amount" }], [{ ordinal: 9 }]]) {
+    for (const highlightOutputs of [undefined, [], "all", [{ name: "Missing" }], [{ ordinal: 9 }]]) {
       const input = { ...active, highlightOutputs };
       assert.equal((await plan.rewrite(input)).status, "refused");
       assert.equal(JSON.parse(bridge.rewritePrepared(handle, JSON.stringify(input))).status, "refused");
     }
+    const keys = `EVALUATE SUMMARIZECOLUMNS('Account'[Key], 'Customers'[Key], "Amount", [Invoiced EUR])`;
+    const ambiguous = await client.rewrite(keys, { ...active, highlightOutputs: [{ name: "Key" }] });
+    assert.equal(ambiguous.status, "refused");
+    assert.ok(ambiguous.diagnostics.some(d => d.message.includes("Ambiguous highlight output")));
+    const byPosition = await client.rewrite(keys, { ...active, highlightOutputs: [{ ordinal: 2 }] });
+    assert.deepEqual(byPosition.addedOutputColumns[0].baseline, { name: "Amount", ordinal: 2 });
+    const duplicate = dax.replace('"Sales"', '"AMOUNT"');
+    const refused = JSON.parse(bridge.rewrite(duplicate, JSON.stringify({ ...active, highlightOutputs: [{ ordinal: 1 }] }), metadata));
+    assert.equal(refused.status, "refused");
+    assert.ok(refused.diagnostics.some(d => d.code === "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
     const empty = fromFabric(fields, { revision: 2, filters: [], highlight: source(set("type")) });
     assert.equal((await plan.rewrite(empty)).status, "refused");
     assert.match((await plan.rewrite({ ...empty, highlightOutputs: [{ name: "Rate" }] })).dax, /FALSE\(\)/);

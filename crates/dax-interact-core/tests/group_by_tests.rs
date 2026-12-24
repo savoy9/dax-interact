@@ -98,6 +98,11 @@ fn group_by_filters_the_summary_before_counting_positive_keys() {
         assert_eq!("Canonical", analysis["tier"]);
         assert_eq!(true, analysis["capabilities"]["crossFilter"]);
         assert_eq!(false, analysis["capabilities"]["singleQueryHighlight"]);
+        assert_eq!(analysis["outputColumnsComplete"], false);
+        assert_eq!(
+            analysis["outputColumns"][1],
+            json!({"name":"N","role":"unknown","ordinal":null,"lineage":{"kind":"unknown"}})
+        );
 
         let date = run_rewrite(
             GROUPED_SUMMARY,
