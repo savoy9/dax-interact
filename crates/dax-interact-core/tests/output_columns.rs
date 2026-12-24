@@ -285,6 +285,33 @@ fn syntax_only_output_aliases_do_not_hide_measure_dependencies() {
 }
 
 #[test]
+fn shared_natural_join_outputs_keep_both_operands_measure_dependencies() {
+    let request = json!({"highlights":account_filters(),"highlightMode":"dualQuery","highlightOutputs":[{"name":"A"}]});
+    for join in ["NATURALINNERJOIN", "NATURALLEFTOUTERJOIN"] {
+        let dax = format!(r#"EVALUATE {join}(ROW("A", [A]), ROW("A", [A]))"#);
+        let result = run_rewrite(&dax, &request, None);
+        assert_eq!(result["dax"], dax);
+        let filtered = r#"CALCULATETABLE(ROW("A", [A]), KEEPFILTERS(__ix_hl1))"#;
+        assert!(
+            result["highlightDax"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("{join}({filtered}, {filtered})")),
+            "{result}"
+        );
+
+        let right_only = format!(r#"EVALUATE {join}(ROW("A", 1), ROW("A", [Net sales EUR]))"#);
+        let result = success(&right_only, &request, None);
+        assert!(
+            result["highlightDax"]
+                .as_str()
+                .unwrap()
+                .contains(r#"CALCULATETABLE(ROW("A", [Net sales EUR]), KEEPFILTERS(__ix_hl1))"#)
+        );
+    }
+}
+
+#[test]
 fn correlated_scalar_variables_bind_where_declared() {
     let request = json!({"highlights":account_filters(),"highlightMode":"dualQuery","highlightOutputs":[{"name":"Sales"}]});
     let left = r#"ADDCOLUMNS(VALUES('Account'[Key]), "Computed", [Net sales EUR])"#;

@@ -67,6 +67,11 @@ impl<'a> Column<'a> {
         }
     }
 
+    fn merge_dependencies(&mut self, source: Self) {
+        self.evaluations.extend(source.evaluations);
+        self.unresolved.extend(source.unresolved);
+    }
+
     fn json(&self, ordinal: Option<usize>) -> Value {
         let mut result = json!({"ordinal": ordinal, "name": self.name, "role": self.role});
         if let Some(table) = self.table {
@@ -317,8 +322,7 @@ impl Plan {
                         let side = input(other);
                         if side.complete && side.columns.len() == shape.columns.len() {
                             for (c, source) in shape.columns.iter_mut().zip(side.columns) {
-                                c.evaluations.extend(source.evaluations);
-                                c.unresolved.extend(source.unresolved);
+                                c.merge_dependencies(source);
                             }
                         }
                     }
@@ -349,11 +353,12 @@ impl Plan {
                     shape.inherited_tables.extend(side.inherited_tables);
                     for mut c in side.columns {
                         if kind.starts_with("NATURAL")
-                            && shape
+                            && let Some(shared) = shape
                                 .columns
-                                .iter()
-                                .any(|other| eq(c.name, other.name) && c.table == other.table)
+                                .iter_mut()
+                                .find(|other| eq(c.name, other.name) && c.table == other.table)
                         {
+                            shared.merge_dependencies(c);
                             continue;
                         }
                         c.role = "unknown";
