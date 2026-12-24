@@ -107,6 +107,36 @@ The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}
 
 `hydrateInBackground()` maps Fabric column types `Text`, `Integer` and `True/False` to `string`, `int64` and `boolean` in the exported schema. Existing types such as `Number`, `Date` and `Currency` stay distinct. Predicates, parameter bindings and cursors also recognize the original labels in older cached schemas.
 
+### Sharing metadata across visuals
+
+Create one `SharedSchemaProvider` per host session. Give clients the same non-empty opaque `scope` **only** for the same model, effective permission context (including tenant, identity and roles) and schema version. The host authenticates requests, enforces access and assigns these keys. Never use just a model ID or put credentials in a key. The SDK neither inspects the key nor authorizes access.
+
+```ts
+import { DaxClient, SharedSchemaProvider } from "dax-interact";
+
+const provider = new SharedSchemaProvider(8);
+const scope = host.schemaScope; // Host-issued key for this model, permission context and version.
+const visual = () => new DaxClient({
+  sharedSchema: { provider, scope },
+  executeQuery: dax => connector.executeQuery({ query: dax }),
+  onSchemaError: console.warn,
+});
+const chart = visual(), grid = visual();
+await Promise.all([chart.analyzeQuery(chartDax), grid.analyzeQuery(gridDax)]); // Four views total.
+await chart.refreshSchema(); // Explicit reload for this scope, not a permission switch.
+chart.dispose();
+grid.dispose();
+provider.invalidate(scope);
+```
+
+Construction, `preload()` and eligible no-interaction rewrites never fetch metadata. With `sharedSchema`, the first engine operation or `hydrateInBackground()` loads the four views. Concurrent consumers join that load. The initiator supplies the connector, timeout and model settings, so keep them consistent within a scope. Only validated schema JSON is shared, never engines, prepared queries, analysis or query results. `schema` and `fromCachedSchema` are local alternatives, not ways to seed the provider.
+
+The provider retains at most `maxEntries` successful snapshots in memory (default 16, least recently used first for eviction). `size` counts retained snapshots; active calls can finish with an evicted snapshot. `exportSchemaJson()` reads the retained snapshot without fetching and returns `null` on a miss. Disposing a client releases its plans and stops its waits, not the provider's load or other clients. No persistent storage or prefetch is involved.
+
+`hydrateInBackground()` is a no-op with a cached schema, including without sharing. `refreshSchema()` explicitly reloads using `executeQuery`; reads continue using the last good schema during refresh and after failure. Changed metadata causes live handles to re-prepare on next use, not mutation of `prepared.analysis`. Both hydration methods settle without throwing for metadata errors: set `onSchemaError` to receive failures once per waiting client. Without a snapshot the engine uses the normal unavailable-schema behavior. Retry explicitly or, with sharing, on the next engine operation.
+
+`provider.invalidate(scope)` drops one snapshot; `provider.clear()` drops all. Waiting clients receive `SchemaInvalidatedError` via `onSchemaError` and engine calls proceed without that schema. Already dispatched host requests may finish but cannot publish their results or restart hydration. A later use can load again. On model, permission or version changes, dispose old clients, invalidate the old scope and construct new clients with a new key and connector. At sign-out dispose all clients and clear the session provider. Invalidation cannot revoke previously exported JSON, captured analyses or host-held results.
+
 ## Inspect rewrites during development
 
 **Development only.** Installing `onInspect` exposes full query text, model names and selected values to your subscriber. Treat it like enabling full query logging. For timings alone, use `onMetrics` instead.
