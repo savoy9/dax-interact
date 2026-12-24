@@ -72,6 +72,77 @@ function projectCheck(cwd, status, ...args) {
   return status === 2 ? node.stderr : JSON.parse(node.stdout);
 }
 
+test("init produces repeatable, unassigned projects in both CLIs", async t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-init-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = join(root, "dax-interact.config.json");
+  const node = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+  function init(status, ...args) {
+    const options = { cwd: root, encoding: "utf8" };
+    const result = spawnSync(process.execPath, [node, "init", ...args], options);
+    assert.equal(result.status, status, result.stderr);
+    const settings = readFileSync(config, "utf8");
+    if (process.env.DAX_INTERACT_CLI) {
+      if (!status) rmSync(config);
+      const native = spawnSync(process.env.DAX_INTERACT_CLI, ["init", ...args], options);
+      assert.equal(native.status, status, native.stderr);
+      assert.equal(native.stdout, result.stdout);
+      assert.equal(native.stderr, result.stderr);
+      assert.equal(readFileSync(config, "utf8"), settings);
+    }
+    return result.stdout;
+  }
+  assert.match(init(0), /No \.dax files found/);
+  assert.match(projectCheck(root, 2), /No \.dax/);
+  writeFileSync(config, '{"strict":true}');
+  init(2);
+  init(2, "--force", "extra");
+  assert.equal(readFileSync(config, "utf8"), '{"strict":true}');
+  const query = join(root, "q.dax");
+  writeFileSync(query, 'EVALUATE ROW("N", 1)');
+  writeFileSync(join(root, "schema.json"), JSON.stringify(schema));
+  const simple = init(0, "--force");
+  assert.match(simple, /Named model: schema.json/);
+  assert.equal((await resolveProject(root))[0].schema, undefined);
+  assert.equal(projectCheck(root, 0).length, 1);
+
+  mkdirSync(join(root, "archive", "Models"), { recursive: true });
+  const mixed = "archive/Models/stock.json";
+  writeFileSync(join(root, mixed), JSON.stringify(schema));
+  const report = init(0, "--force");
+  assert.equal(report.includes(`Named model: ${mixed}`), process.platform === "win32");
+  const models = JSON.parse(readFileSync(config)).models;
+  assert.equal(models[mixed]?.schema, process.platform === "win32" ? mixed : undefined);
+
+  mkdirSync(join(root, "models"));
+  mkdirSync(join(root, "dist"));
+  writeFileSync(join(root, "models", "stock.json"), JSON.stringify(schema));
+  writeFileSync(join(root, "models", "bad.json"), Buffer.from([0xff]));
+  writeFileSync(join(root, "models", "missing.json"), "{");
+  writeFileSync(join(root, "models", "model.sqlite"), "unopened");
+  writeFileSync(join(root, "dist", "ignored.dax"), "EVALUATE @Missing");
+  writeFileSync(join(root, "a.dax"), 'EVALUATE ROW("N", 2)');
+  const multi = init(0, "--force");
+  assert.equal(init(0, "--force"), multi);
+  assert.match(multi, /Query: a.dax\nQuery: q.dax/);
+  assert.match(multi, /Skipped models\/bad\.json: expected UTF-8\nSkipped models\/missing\.json/);
+  assert.match(multi, /Skipped models\/missing.json/);
+  assert.match(multi, /models\/model.sqlite/);
+  assert.doesNotMatch(multi, /ignored/);
+  const expected = ["models/stock.json", "schema.json"];
+  if (process.platform === "win32") expected.unshift(mixed);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(config)).models), expected);
+  assert.deepEqual((await resolveProject(root)).map(q => q.schema), [undefined, undefined]);
+  assert.equal(projectCheck(root, 0).length, 2);
+
+  const bom = join(root, "schema.json");
+  writeFileSync(bom, "\uFEFF" + JSON.stringify(schema));
+  assert.match(init(0, "--force"), /Named model: schema\.json/);
+  writeFileSync(bom, "\uFEFF\uFEFF" + JSON.stringify(schema));
+  assert.match(init(0, "--force"), /Skipped schema\.json:/);
+  assert.equal(JSON.parse(readFileSync(config)).models["schema.json"], undefined);
+});
+
 test("project checks apply per-query settings from the nearest root in both CLIs", async t => {
   const parent = mkdtempSync(join(tmpdir(), "dax-project-"));
   t.after(() => rmSync(parent, { recursive: true, force: true }));

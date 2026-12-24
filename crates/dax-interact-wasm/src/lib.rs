@@ -15,6 +15,20 @@ impl WasmEngine {
         Self::default()
     }
 
+    #[wasm_bindgen(js_name = cliInitProject)]
+    pub fn cli_init_project(
+        &self,
+        queries: Vec<String>,
+        snapshots: &str,
+        catalogs: Vec<String>,
+        windows: bool,
+    ) -> Result<String, JsError> {
+        let starter =
+            engine::init_project(queries, serde_json::from_str(snapshots)?, catalogs, windows)
+                .map_err(|e| JsError::new(&e))?;
+        Ok(serde_json::to_string(&starter)?)
+    }
+
     #[wasm_bindgen(js_name = resolveProject)]
     pub fn resolve_project(
         &self,

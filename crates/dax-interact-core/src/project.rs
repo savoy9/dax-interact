@@ -60,6 +60,60 @@ pub struct ProjectQuery {
     pub config: Option<String>,
 }
 
+/// Build a starter from local, project-relative paths. A snapshot's presence
+/// never establishes which queries use it, even if there is only one.
+/// A `None` snapshot marks a file that was read but was not valid UTF-8.
+pub fn init_project(
+    mut queries: Vec<String>,
+    snapshots: BTreeMap<String, Option<String>>,
+    mut catalogs: Vec<String>,
+    windows: bool,
+) -> Result<(String, String), String> {
+    queries.sort();
+    catalogs.sort();
+    let mut project = json!({
+        "version": 1,
+        "include": ["**/*.dax"],
+        "exclude": ["**/.git/**", "**/node_modules/**", "**/dist/**", "**/target/**"],
+    });
+    let mut lines = vec!["Created dax-interact.config.json".to_owned()];
+    for path in &queries {
+        lines.push(format!("Query: {path}"));
+    }
+    if queries.is_empty() {
+        lines.push("No .dax files found. Add a query before running check.".into());
+    }
+    for (path, raw) in snapshots {
+        let Some(raw) = raw else {
+            lines.push(format!("Skipped {path}: expected UTF-8"));
+            continue;
+        };
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        match contracts::read_json(raw, "schema").and_then(|value| Model::new(&value)) {
+            Ok(_) => {
+                project["models"][&path] = json!({"schema": path});
+                lines.push(format!("Named model: {path}"));
+            }
+            Err(error) => lines.push(format!("Skipped {path}: {error}")),
+        }
+    }
+    for path in &catalogs {
+        lines.push(format!("Rayfin catalog (not imported): {path}"));
+    }
+    if !catalogs.is_empty() {
+        lines.push("Confirm case sensitivity, then use the Node CLI's schema import --catalog with --case-sensitive and --output.".into());
+    } else if project.get("models").is_none() {
+        lines.push("No model snapshot found. Supply a Model Schema or use schema import with saved INFO.VIEW results.".into());
+    }
+    lines.push("Syntax-only: set schema for a shared snapshot or assign models explicitly with queries.<pattern>.model.".into());
+    lines.push("Declare required parameters and choose highlight outputs explicitly. Run dax-interact check.".into());
+
+    let config = format!("{project:#}\n");
+    // With no files, validate settings without requiring an include match.
+    resolve_project(&config, &queries, queries.is_empty(), windows)?;
+    Ok((config, lines.join("\n")))
+}
+
 fn field(value: &Value) -> bool {
     ["table", "column"]
         .iter()
