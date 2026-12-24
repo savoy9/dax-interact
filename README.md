@@ -170,7 +170,7 @@ npm run bench
 
 `npm run bench` measures local cold preload and first-block and steady prepared rewrite p95 across the six SpaceParts templates. It also measures warm preparation p95 for a projected summary and a join (50 warm-ups, 300 fresh plans each, releasing between calls). Run it on your target hardware.
 
-The engine is built on [dax-core v0.1.1](https://github.com/savoy9/DaxParse-RS/tree/v0.1.1). Keep `Cargo.lock` committed and build with `--locked`.
+The engine is built on [dax-core v0.2.0](https://github.com/savoy9/DaxParse-RS/tree/v0.2.0). Keep `Cargo.lock` committed and build with `--locked`.
 
 ## License
 
