@@ -105,6 +105,31 @@ The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}
 
 `hydrateInBackground()` maps Fabric column types `Text`, `Integer` and `True/False` to `string`, `int64` and `boolean` in the exported schema. Existing types such as `Number`, `Date` and `Currency` stay distinct. Predicates, parameter bindings and cursors also recognize the original labels in older cached schemas.
 
+## Inspect rewrites during development
+
+**Development only.** Installing `onInspect` exposes full query text, model names and selected values to your subscriber. Treat it like enabling full query logging. For timings alone, use `onMetrics` instead.
+
+```ts
+import { DaxClient, type RewriteInspection } from "dax-interact";
+
+function showRewrite({ query, request, result }: RewriteInspection) {
+  const output = document.querySelector("#rewrite-preview");
+  if (!output) return;
+  output.textContent = [
+    `${result.status} (${result.metrics.totalMs.toFixed(1)} ms)`,
+    query.dax, JSON.stringify(request), result.dax, result.highlightDax,
+    result.explanation?.summary,
+    ...result.diagnostics.map(d => `${d.code}: ${d.fixHint}`),
+  ].filter(Boolean).join("\n");
+}
+
+const client = new DaxClient({ onInspect: showRewrite });
+```
+
+Each completed `client.rewrite` or `prepared.rewrite` produces one detached snapshot, including `degraded` and `refused` results. `query` is the original template (a string becomes `{ dax }`), `request` includes the supplied values, and `result` includes the applied strategy and any available planner explanation. The caller still gets an explanation only with `explain: true`. A cold bypass, including `defaultDax`, still skips WASM. Thrown errors do not produce events.
+
+This reports rewrites, **not execution**. The client keeps no event history and does not log, persist or transmit snapshots. Subscriber mutations and errors do not affect the rewrite.
+
 ## Slicer option queries
 
 `client.buildSlicerQuery(options, request?)` returns DAX, not rows. It requires a loaded schema and throws `DaxInputError` for missing or ambiguous fields, invalid options or a mismatched cursor.
