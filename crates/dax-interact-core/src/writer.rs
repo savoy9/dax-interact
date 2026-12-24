@@ -154,6 +154,7 @@ impl<'a, 'b> Writer<'a, 'b> {
             &plan.sites
         };
         let mut applications = Applications::new();
+        let mut outside_resets = Applications::new();
         for (filter, highlight) in filters
             .iter()
             .map(|f| (f, false))
@@ -176,10 +177,22 @@ impl<'a, 'b> Writer<'a, 'b> {
                 })
             };
             let unknown = plan.model.schema.is_null();
+            // A materialized FILTER sees context before its own modifiers. A later
+            // reset cannot change VARs declared outside the calculation's input.
+            let resets = if forced || highlight || mode == "nonVisual" {
+                HashMap::new()
+            } else {
+                plan.bound_resets_for(&fields)
+            };
             let mut targets: Vec<_> = sites
                 .iter()
                 .filter(|s| plan.filter_target(s, forced, reaches))
                 .filter(|s| mode != "nonVisual" || s.kind == "SUMMARIZECOLUMNS")
+                .filter(|s| {
+                    !resets
+                        .values()
+                        .any(|input| input.contains(ast.span(s.node)))
+                })
                 .collect();
             if highlight {
                 let grain = |s: &Site| {
@@ -277,6 +290,12 @@ impl<'a, 'b> Writer<'a, 'b> {
                     continue;
                 }
                 used = true;
+                if resets.contains_key(&t.node) {
+                    let mut outer = t.clone();
+                    outer.kind = "table".into();
+                    self.add(&mut outside_resets, &outer, p, applied.clone())?;
+                    continue;
+                }
                 self.add(
                     &mut applications,
                     t,
@@ -296,6 +315,7 @@ impl<'a, 'b> Writer<'a, 'b> {
             }
         }
         self.apply_filters(applications);
+        self.apply_filters(outside_resets);
         Ok(())
     }
 
