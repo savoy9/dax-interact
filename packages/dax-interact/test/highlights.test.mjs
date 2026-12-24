@@ -158,6 +158,14 @@ test("real rewrites align duplicate headers across strategies, keeping hidden ke
       appliedStrategy: result.appliedStrategy, addedOutputColumns: result.addedOutputColumns };
     const before = structuredClone(input);
     assert.deepEqual(normalizeHighlightResult({ ...input, connectorMapping: "ordinal" }), expected);
+    assert.deepEqual(normalizeHighlightResult({ ...input, connectorMapping: "ordinal", groupingKeys: [2, 1] }), expected);
+    assert.throws(() => normalizeHighlightResult({ ...input, connectorMapping: "ordinal", groupingKeys: [0, 1] }),
+      /Insufficient groupingKeys/);
+    const mapped = overrides => normalizeHighlightResult({ ...input, connectorMapping: "ordinal",
+      highlightOutputs: [{ ...highlightOutputs[0], ...overrides }] });
+    assert.deepEqual(mapped({ baseline: 3, highlight: highlightMode === "singleQuery" ? 5 : 3 }), expected);
+    assert.throws(() => mapped({ baseline: 4 }), /ordinal/);
+    assert.throws(() => mapped({ highlight: "__hl_Units" }), /ordinal/);
     assert.deepEqual(input, before);
     assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: ["Month"] }), /Ambiguous baseline column/);
     assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: [1] }), /Insufficient groupingKeys/);
@@ -168,6 +176,7 @@ test("real rewrites align duplicate headers across strategies, keeping hidden ke
 
 const analysis = {
   outputColumnsComplete: true,
+  groupingKeysComplete: true,
   outputColumns: [
     { name: "ID", table: "Item", role: "groupingKey", ordinal: 0 },
     { name: "Sales", role: "measure", ordinal: 1 },
@@ -193,7 +202,7 @@ const selectedPairs = {
 test("actual pair identities, not prefixes or selection order, distinguish unknown, absent, BLANK and zero", () => {
   const unknown = normalizeHighlightResult(selectedPairs);
   assert.deepEqual(unknown.all, selected.table);
-  assert.deepEqual(unknown.matched, [null, true, null]);
+  assert.deepEqual(unknown.matched, [null, null, null]);
   assert.deepEqual(unknown.highlighted.rows, [[1, null, null, 4], [2, 0, null, 4], [3, null, null, 5]]);
   const known = normalizeHighlightResult({ ...selectedPairs, pairedPresence: [false, true, true] });
   assert.deepEqual(known.highlighted.rows, [[1, 0, null, 4], [2, 0, null, 4], [3, null, null, 5]]);
@@ -203,6 +212,63 @@ test("actual pair identities, not prefixes or selection order, distinguish unkno
       rows: [[null, 3, null, 80], [4, 99, 20, 5], [null, 2, 0, 40]] },
   });
   assert.deepEqual(separate, { ...known, extraSubsetRows: [1] });
+});
+
+test("non-BLANK pairs cannot establish membership, even when all selected values are non-BLANK", () => {
+  const table = { ...selectedPairs.table, rows: [[1, 12, 3, 4, 5, 0]] };
+  const input = { ...selectedPairs, table };
+  const unknown = normalizeHighlightResult(input);
+  assert.deepEqual(unknown.matched, [null]);
+  assert.deepEqual(unknown.highlighted.rows, [[1, 0, 5, 4]]);
+  const absent = normalizeHighlightResult({ ...input, pairedPresence: [false] });
+  assert.deepEqual(absent.matched, [false]);
+  assert.deepEqual(absent.highlighted.rows, [[1, 0, null, 4]]);
+});
+
+test("overrides must pair every proven key and rollup flag across reordered connector tables", () => {
+  const total = { name: "Total" };
+  const columns = [month, id, label, total, sales];
+  const roles = ["groupingKey", "groupingKey", "expression", "rollupFlag", "measure"];
+  const input = {
+    analysis: { outputColumnsComplete: true, groupingKeysComplete: true,
+      outputColumns: columns.map(({ name }, ordinal) => ({ name, ordinal, role: roles[ordinal] })) },
+    appliedStrategy: dual.appliedStrategy, highlightOutputs: [{ name: "Sales" }],
+    table: { columns, rows: [["Jan", 1, "Bolt", false, 10]] },
+    highlightTable: { columns: [sales, total, label, month, id], rows: [[99, false, "Bolt", "Jan", 2]] },
+  };
+  const keys = [{ baseline: 1, highlight: 4 }, "Month", "Total"];
+  const result = normalizeHighlightResult({ ...input, groupingKeys: keys });
+  assert.deepEqual(result.matched, [false]);
+  assert.deepEqual(result.extraSubsetRows, [0]);
+  assert.deepEqual(result.highlighted.rows, [["Jan", 1, "Bolt", false, null]]);
+  for (const groupingKeys of [
+    ["Month", "Product", "Total"], ["Month", "ID", "Product"],
+    [{ baseline: 1, highlight: 2 }, "Month", "Total"],
+    [{ baseline: 2, highlight: 4 }, "Month", "Total"],
+    [{ baseline: 1, highlight: 1 }, "Month", { baseline: 3, highlight: 4 }],
+  ]) assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys }), /Insufficient groupingKeys/);
+  const repeated = input.analysis.outputColumns.map(c => c.name === "ID" ? { ...c, name: "Month" } : c);
+  assert.throws(() => normalizeHighlightResult({ ...input, analysis: { ...input.analysis, outputColumns: repeated },
+    groupingKeys: keys }), /Insufficient groupingKeys/);
+});
+
+test("a complete SELECTCOLUMNS shape cannot prove identity after dropping part or all of a ranked grouping", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const ranked = `TOPN(1, SUMMARIZECOLUMNS('Account'[Key], 'Account'[Account Type], "Sales", [Net sales EUR]), [Sales])`;
+  for (const keepType of [true, false]) {
+    const plan = await client.prepare(`EVALUATE SELECTCOLUMNS(${ranked}, ${keepType ? "'Account'[Account Type]," : ""} "Sales", [Sales])`);
+    const columns = plan.analysis.outputColumns;
+    assert.equal(plan.analysis.outputColumnsComplete, true);
+    assert.deepEqual(columns.map(c => c.role), keepType ? ["groupingKey", "measure"] : ["measure"]);
+    const input = {
+      analysis: plan.analysis, appliedStrategy: dual.appliedStrategy, highlightOutputs: [{ name: "Sales" }],
+      table: { columns, rows: [keepType ? ["A", 10] : [10]] },
+      highlightTable: { columns, rows: [keepType ? ["A", 99] : [99]] },
+    };
+    assert.throws(() => normalizeHighlightResult(input), /explicit groupingKeys/);
+    if (keepType) assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: [] }), /Insufficient groupingKeys/);
+  }
 });
 
 test("active empty membership agrees across applied strategies, unlike a clear", () => {
@@ -231,7 +297,7 @@ test("prepared names match Core without expanding sharp s to SS or folding dotle
   const result = await plan.rewrite({ highlights: request.filters, highlightOutputs, highlightMode: "singleQuery" });
   assert.equal(result.status, "ok");
   const columns = [...plan.analysis.outputColumns, ...result.addedOutputColumns];
-  const aligned = normalizeHighlightResult({ analysis: plan.analysis, highlightOutputs,
+  const aligned = normalizeHighlightResult({ analysis: plan.analysis, highlightOutputs, groupingKeys: [],
     appliedStrategy: result.appliedStrategy, addedOutputColumns: result.addedOutputColumns,
     table: { columns, rows: [[1, 2, 3, 4, 5, 6]] } });
   assert.deepEqual(aligned.highlighted.rows, [[5, 2, 3, 6]]);
@@ -241,15 +307,19 @@ test("a clear needs no selection; an empty subset replaces only selected KPI out
   const table = { columns: [sales, units], rows: [[12, 4]] };
   const analysis = { outputColumnsComplete: true, outputColumns: table.columns.map(({ name }, ordinal) =>
     ({ name, ordinal, role: "measure" })) };
-  const clear = normalizeHighlightResult({ table, analysis, appliedStrategy: {} });
+  const clear = normalizeHighlightResult({ table, analysis, groupingKeys: [], appliedStrategy: {} });
   assert.equal(clear.highlighted, clear.all);
   assert.deepEqual(clear.all, table);
   assert.equal(clear.matched, null);
   const input = { table, analysis, appliedStrategy: dual.appliedStrategy, highlightTable: { ...table, rows: [] } };
   assert.throws(() => normalizeHighlightResult(input), /highlightOutputs/);
-  const result = normalizeHighlightResult({ ...input, highlightOutputs: [{ ordinal: 0 }] });
+  const active = { ...input, highlightOutputs: [{ ordinal: 0 }] };
+  assert.throws(() => normalizeHighlightResult(active), /explicit groupingKeys/);
+  const result = normalizeHighlightResult({ ...active, groupingKeys: [] });
   assert.deepEqual(result.matched, [false]);
   assert.deepEqual(result.highlighted.rows, [[null, 4]]);
+  assert.throws(() => normalizeHighlightResult({ ...active, groupingKeys: [], table: { ...table, rows: [[12, 4], [2, 1]] } }),
+    /Duplicate baseline grouping key/);
 });
 
 test("unproven shapes need explicit connector keys; both tables must have unique identities", () => {

@@ -353,7 +353,8 @@ impl Plan {
             }
         }
         let resets = parsed.then(|| self.collect_declarations());
-        let (columns, complete, projections) = self.output_columns(parsed && !unsupported_query);
+        let (columns, complete, grouping_keys_complete, projections) =
+            self.output_columns(parsed && !unsupported_query);
         if let Some(resets) = resets {
             for (name, binding) in names {
                 self.validate_binding(name, binding);
@@ -487,6 +488,9 @@ impl Plan {
             "diagnostics": self.state.diagnostics
         });
         self.analysis["outputColumns"] = Value::Array(columns);
+        if grouping_keys_complete {
+            self.analysis["groupingKeysComplete"] = true.into();
+        }
     }
 }
 

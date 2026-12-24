@@ -114,6 +114,8 @@ export interface QueryAnalysis {
   outputColumns: OutputColumn[];
   /** All output positions are known; individual lineages may still be unknown. */
   outputColumnsComplete: boolean;
+  /** True only when grouping keys and rollup flags establish the full row identity. */
+  groupingKeysComplete?: boolean;
 }
 export interface TimingMetrics {
   wasmBootMs: number; schemaWaitMs: number; prepareMs: number; rewriteMs: number; totalMs: number;
