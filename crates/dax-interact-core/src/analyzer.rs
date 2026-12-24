@@ -650,10 +650,11 @@ impl Plan {
         }
         let base = ast.name(table);
         let columns = list(&self.model.schema["columns"]);
+        let expanded = self.model.expanded_tables(base);
         columns.iter().any(|c| model::same(&c["table"], base))
             && columns.iter().all(|column| {
                 let table = column["table"].as_str().unwrap();
-                !eq(base, table) && !self.model.can_relate(base, table)
+                !expanded.contains(&key(table))
                     || except.iter().any(|&id| {
                         eq(ast.name(id), table)
                             && self
@@ -697,6 +698,11 @@ impl Plan {
                     .is_none_or(|(_, a)| self.qualified(target).is_some_and(|(_, b)| eq(a, b)))
         };
         let mut preserved = Vec::new();
+        let wider = if selected.is_empty() {
+            ResetRole::Modifier
+        } else {
+            ResetRole::Table
+        };
         for call in ast.ancestors(reset) {
             let Some(input) = self.iterator_input(call, reset) else {
                 continue;
@@ -715,41 +721,44 @@ impl Plan {
                 source = self.resolve_input(inner);
             }
             let args = ast.args(source);
-            let columns = match ast.function(source) {
-                "VALUES" => {
-                    preserved.extend_from_slice(&args);
-                    continue;
-                }
+            let (columns, inherits_filters) = match ast.function(source) {
+                "VALUES" => (args.as_slice(), true),
                 "" if matches!(
                     ast.kind(source),
                     QuotedName | IdentifierName | QualifiedName
                 ) =>
                 {
-                    preserved.push(source);
-                    continue;
+                    (std::slice::from_ref(&source), true)
                 }
-                "ALL" | "ALLNOBLANKROW" => args.as_slice(),
-                "TREATAS"
-                    if args.first().is_some_and(|&a| {
-                        ast.kind(self.resolve_input(a)) == TableConstructorExpression
-                    }) =>
-                {
-                    &args[1..]
-                }
-                _ => continue,
+                "ALL" | "ALLNOBLANKROW" => (args.as_slice(), false),
+                "TREATAS" if args.len() > 1 => (&args[1..], false),
+                "" if ast.kind(source) == TableConstructorExpression => continue,
+                // Unclassified inputs may project a wider shadow with lineage.
+                _ => return Some(wider),
             };
+            if inherits_filters && self.filtered_at(source, &self.tables(source)) {
+                preserved.extend_from_slice(columns);
+                if !selected.is_empty()
+                    && selected
+                        .iter()
+                        .all(|&target| preserved.iter().any(|&p| covers(p, target)))
+                {
+                    return None;
+                }
+                continue;
+            }
             for &column in columns {
                 if preserved.iter().any(|&p| covers(p, column)) {
                     continue;
                 }
-                if selected.is_empty() {
-                    return Some(ResetRole::Modifier);
-                }
-                if selected.iter().any(|&target| {
-                    covers(target, column)
-                        || covers(column, target) && !preserved.iter().any(|&p| covers(p, target))
-                }) {
-                    return Some(ResetRole::Table);
+                if selected.is_empty()
+                    || selected.iter().any(|&target| {
+                        covers(target, column)
+                            || covers(column, target)
+                                && !preserved.iter().any(|&p| covers(p, target))
+                    })
+                {
+                    return Some(wider);
                 }
             }
         }
@@ -936,14 +945,18 @@ impl Plan {
         self.tables(e)
     }
 
+    // A VAR is evaluated at its initializer, not where an alias is read.
+    fn filtered_at(&self, value: Id, tables: &[String]) -> bool {
+        self.sites.iter().any(|site| {
+            self.ast.span(site.node).contains(self.ast.span(value))
+                && self.receives_filters_from(site, tables)
+        })
+    }
+
     fn comparison_value(&self, expr: Id, reset: Id) -> bool {
         let value = self.resolve_input(expr);
         let tables = self.tables(reset);
-        // A VAR is evaluated at its initializer, not where an alias is read.
-        if !self.sites.iter().any(|site| {
-            self.ast.span(site.node).contains(self.ast.span(value))
-                && self.receives_filters_from(site, &tables)
-        }) {
+        if !self.filtered_at(value, &tables) {
             return false;
         }
         match self.ast.kind(value) {

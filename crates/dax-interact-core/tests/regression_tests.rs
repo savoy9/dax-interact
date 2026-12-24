@@ -451,6 +451,33 @@ fn filter_reset_allexcept_distinguishes_preserved_fields_from_cleared_fields() {
 }
 
 #[test]
+fn filter_reset_allexcept_checks_reversed_lookup_relationships() {
+    let mut schema = json!({
+        "tables": [{"name":"Product"}, {"name":"Sales"}],
+        "columns": [
+            {"table":"Product","name":"Key"}, {"table":"Product","name":"Color"},
+            {"table":"Sales","name":"Product Key"}, {"table":"Sales","name":"Amount"}
+        ],
+        "measures": [],
+        "relationships": [{
+            "fromTable":"Product", "fromColumn":"Key", "fromCardinality":"one",
+            "toTable":"Sales", "toColumn":"Product Key", "toCardinality":"many"
+        }]
+    });
+    let query = r#"EVALUATE ROW("N", CALCULATE(COUNTROWS('Sales'), ALLEXCEPT('Sales', 'Sales'[Product Key], 'Sales'[Amount])))"#;
+    for active in [false, true] {
+        schema["relationships"][0]["isActive"] = json!(active);
+        let result = run_analyze(query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1002_UNKNOWN_REFERENCE"), "{result}");
+        assert_eq!(
+            has_diag(&result, "DAXR3010_FILTER_RESET"),
+            active,
+            "{result}"
+        );
+    }
+}
+
+#[test]
 fn filter_reset_related_functions_follow_the_displayed_value() {
     let schema = schema_value();
     for (query, warn) in [
@@ -603,6 +630,54 @@ fn filter_reset_allselected_only_inherits_row_expressions() {
         let query = format!(r#"EVALUATE ROW("N", {value})"#);
         let result = run_analyze(&query, None, Some(&schema));
         assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+        assert_eq!(
+            has_diag(&result, "DAXR3010_FILTER_RESET"),
+            warn,
+            "{query}: {result}"
+        );
+    }
+}
+
+#[test]
+fn filter_reset_allselected_checks_the_var_initializer_filter_placement() {
+    let schema = schema_value();
+    for source in [
+        "VALUES('Account'[Key])",
+        "DISTINCT('Account'[Key])",
+        "'Account'",
+    ] {
+        for (hint, warn) in [("filter-target", false), ("ignore-filters", true)] {
+            let query = format!(
+                "DEFINE\n-- @dax-interact: {hint}\nVAR keysToShow = {source}\nEVALUATE ROW(\"N\", SUMX(keysToShow, COUNTROWS(ALLSELECTED('Account'[Key]))))"
+            );
+            let result = run_analyze(&query, None, Some(&schema));
+            assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+            assert_eq!(
+                has_diag(&result, "DAXR3010_FILTER_RESET"),
+                warn,
+                "{query}: {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn filter_reset_allselected_warns_for_a_projected_wider_shadow() {
+    for (value, warn) in [
+        ("COUNTROWS(ALLSELECTED('Account'))", true),
+        ("CALCULATE([Net sales EUR], ALLSELECTED())", true),
+        (
+            "SUMX(VALUES('Account'[Key]), COUNTROWS(ALLSELECTED('Account'[Key])))",
+            false,
+        ),
+    ] {
+        let query = format!(
+            r#"EVALUATE
+-- @dax-interact: filter-target
+ROW("N", SUMX(SELECTCOLUMNS(TREATAS({{1, 2}}, 'Account'[Key]), "K", 'Account'[Key]), {value}))"#
+        );
+        let result = run_analyze(&query, None, Some(&schema_value()));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{result}");
         assert_eq!(
             has_diag(&result, "DAXR3010_FILTER_RESET"),
             warn,

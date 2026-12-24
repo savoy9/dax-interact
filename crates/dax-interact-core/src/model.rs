@@ -29,6 +29,7 @@ pub struct Model {
     pub schema: Value,
     reachable: HashMap<String, HashSet<String>>,
     related: HashMap<String, Vec<String>>,
+    reverse_lookups: HashMap<String, Vec<String>>,
 }
 
 fn is_one(r: &Value, name: &str, default: bool) -> bool {
@@ -43,6 +44,7 @@ impl Model {
             schema: schema.clone(),
             reachable: HashMap::new(),
             related: HashMap::new(),
+            reverse_lookups: HashMap::new(),
         };
         if schema.is_null() {
             return Ok(model);
@@ -107,6 +109,8 @@ impl Model {
                 if from_one {
                     model.related.entry(to).or_default().push(from);
                 }
+            } else if from_one {
+                model.reverse_lookups.entry(to).or_default().push(from);
             }
         }
         for table in list(&schema["tables"]) {
@@ -245,6 +249,22 @@ impl Model {
             }
         }
         false
+    }
+
+    // Expanded tables include every active lookup, even when the relationship
+    // is stored one-to-many. Keep RELATED sort generation independent of this.
+    pub fn expanded_tables(&self, base: &str) -> HashSet<String> {
+        let mut expanded = HashSet::new();
+        let mut pending = vec![key(base)];
+        while let Some(table) = pending.pop() {
+            if !expanded.insert(table.clone()) {
+                continue;
+            }
+            for lookups in [&self.related, &self.reverse_lookups] {
+                pending.extend(lookups.get(&table).into_iter().flatten().cloned());
+            }
+        }
+        expanded
     }
 }
 
