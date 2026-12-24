@@ -9,6 +9,7 @@ mod project;
 mod schema;
 
 const USAGE: &str = "Usage: dax-interact check [PATH] [--config FILE] [--schema FILE] [--strict] [--json]
+       dax-interact init [--force]
        dax-interact rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--json] [--iterations N]
        dax-interact explain CODE [--json]
        dax-interact schema import --tables FILE --columns FILE --relationships FILE --measures FILE --case-sensitive true|false [--output FILE]
@@ -28,6 +29,7 @@ fn run() -> Result<u8, String> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(USAGE)?;
     let diff = match command.as_str() {
+        "init" => return project::init(args),
         "explain" => return explain::run(args),
         "schema" => match args.next().as_deref() {
             Some("import") => return schema::import(args),
