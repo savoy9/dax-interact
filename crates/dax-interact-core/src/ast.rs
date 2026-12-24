@@ -303,6 +303,20 @@ impl Ast {
         self.kind(i) == LiteralExpression && self.text(i).starts_with('"')
     }
 
+    pub fn rollup_flags(&self, summary: Id) -> Vec<Id> {
+        if self.function(summary) != "SUMMARIZECOLUMNS" {
+            return vec![];
+        }
+        self.args(summary)
+            .into_iter()
+            .take_while(|&arg| !self.is_label(arg))
+            .map(|arg| self.unwrap(arg))
+            .filter(|&arg| self.function(arg) == "ROLLUPADDISSUBTOTAL")
+            .flat_map(|arg| self.args(arg))
+            .filter(|&arg| self.is_label(arg))
+            .collect()
+    }
+
     pub fn without_ignore(&self, i: Id) -> Id {
         if self.function(i) == "IGNORE"
             && let [v] = self.args(i)[..]

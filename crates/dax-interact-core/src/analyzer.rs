@@ -536,6 +536,11 @@ impl Plan {
                     "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
                     | "GROUPBY" | "DATATABLE" => {
                         let mut aliases = HashSet::new();
+                        for flag in self.ast.rollup_flags(n) {
+                            if !aliases.insert(key(self.ast.name(flag))) {
+                                self.ambiguous(n);
+                            }
+                        }
                         for p in self.ast.projections(n) {
                             if !aliases.insert(key(&p.alias)) {
                                 self.ambiguous(n);
@@ -1398,6 +1403,11 @@ impl Plan {
                 .projections(call)
                 .iter()
                 .any(|p| eq(&p.alias, name))
+                || self
+                    .ast
+                    .rollup_flags(call)
+                    .iter()
+                    .any(|&flag| eq(self.ast.name(flag), name))
             {
                 return true;
             }
@@ -3021,6 +3031,7 @@ fn aggregate(name: &str) -> bool {
         "SUM"
             | "SUMX"
             | "RANKX"
+            | "GEOMEAN"
             | "GEOMEANX"
             | "COUNTROWS"
             | "AVERAGE"

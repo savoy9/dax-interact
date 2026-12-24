@@ -123,6 +123,25 @@ fn duplicate_extension_aliases_refuse_filters_and_ordinal_highlights() {
 }
 
 #[test]
+fn precomputed_geomean_is_recalculated_in_the_highlight_query() {
+    let dax = r#"EVALUATE VAR g = GEOMEAN('Account'[Key]) RETURN ROW("Sales", DIVIDE([Net sales EUR], g))"#;
+    let mut request = json!({"highlights":account_filters(),"highlightOutputs":[{"name":"Sales"}]});
+    let result = success(dax, &request, None);
+    assert_eq!(result["appliedStrategy"]["highlightMode"], "dualQuery");
+    assert!(
+        result["highlightDax"]
+            .as_str()
+            .unwrap()
+            .contains("VAR g = CALCULATE(GEOMEAN('Account'[Key]), KEEPFILTERS(__ix_hl1))")
+    );
+    request["highlightMode"] = "singleQuery".into();
+    assert!(has_diag(
+        &run_rewrite(dax, &request, Some(&schema_value())),
+        "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT"
+    ));
+}
+
+#[test]
 fn column_only_iterators_remain_computed_through_implicit_projection() {
     for function in ["RANKX", "GEOMEANX"] {
         let dax = format!(
@@ -390,6 +409,32 @@ fn rollup_keys_and_subtotals_are_structural_outputs() {
             );
         }
     }
+}
+
+#[test]
+fn rollup_flag_references_remain_local_in_rank_and_order() {
+    let summary = r#"SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL('Account'[Account Type], "Total"), "Sales", [Net sales EUR])"#;
+    let dax = format!("EVALUATE TOPN(5, {summary}, [Total], DESC) ORDER BY [Total] DESC");
+    let request = json!({"highlights":account_filters(),"highlightMode":"dualQuery","highlightOutputs":[{"name":"Sales"}]});
+    for schema in [Some(schema_value()), None] {
+        let result = run_rewrite(&dax, &request, schema.as_ref());
+        assert_eq!(result["dax"], dax, "{result}");
+        assert!(
+            result["highlightDax"]
+                .as_str()
+                .unwrap()
+                .ends_with(", [Total], DESC) ORDER BY [Total] DESC")
+        );
+    }
+    let duplicate = summary.replace("\"Total\"", "\"Sales\"");
+    assert!(has_diag(
+        &run_analyze(
+            &format!("EVALUATE {duplicate}"),
+            None,
+            Some(&schema_value())
+        ),
+        "DAXR2004_AMBIGUOUS_FILTER_TARGET"
+    ));
 }
 
 #[test]
