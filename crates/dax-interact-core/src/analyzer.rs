@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 mod output;
+mod packet;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Projection {
@@ -74,6 +75,7 @@ pub(crate) struct Plan {
     pub grain_table_spans: HashSet<Span>,
     pub shared_top_count_tables: HashSet<Span>,
     pub top_after_output: bool,
+    pub ranked_packet: bool,
     locals: HashSet<String>,
     local_measures: HashSet<String>,
     has_hints: bool,
@@ -148,6 +150,7 @@ impl Plan {
             grain_table_spans: HashSet::new(),
             shared_top_count_tables: HashSet::new(),
             top_after_output: false,
+            ranked_packet: false,
             locals: HashSet::new(),
             local_measures: HashSet::new(),
             state: AnalysisState::default(),
@@ -1660,6 +1663,7 @@ impl Plan {
         }
         self.sites = unique.into_values().collect();
         if let [top] = self.tops[..]
+            && !self.ranked_packet
             && !self.aligned(top)
         {
             self.diagnostic(
@@ -2180,6 +2184,29 @@ impl Plan {
             return;
         }
         match kind.as_str() {
+            "UNION" if !forced => {
+                if output
+                    && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
+                    && let Some((title, summary, top)) = self.packet_sites(&args)
+                {
+                    // Both projections read materialized values. Only the two
+                    // summaries evaluate measures, including in syntax-only mode.
+                    self.ranked_packet = true;
+                    self.track_top(top, false);
+                    for node in [title, summary] {
+                        self.sites.push(Site::new(
+                            node,
+                            "SUMMARIZECOLUMNS",
+                            true,
+                            self.tables(node),
+                            false,
+                        ));
+                    }
+                } else {
+                    self.ambiguous(e);
+                }
+                return;
+            }
             "TOPN" if args.len() >= 2 => {
                 self.visit_top_count(e, args[0], forced);
                 if track_top {
