@@ -58,11 +58,7 @@ fn align(model: &Model, kind: &str, bound: &[Value], f: &mut Filter) -> Result<(
 }
 
 fn uses(plan: &Plan, declaration: Id) -> Result<Vec<Id>, Refusal> {
-    if !plan
-        .variables
-        .values()
-        .any(|v| v.declaration == declaration)
-    {
+    if !plan.variables.contains_key(&declaration) {
         return Err(Refusal::new("Unsupported local filter scope.").at(declaration));
     }
     Ok(identifiers(plan, declaration))
