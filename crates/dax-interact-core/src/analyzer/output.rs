@@ -334,30 +334,6 @@ impl Plan {
                 }
                 projections = &[];
             }
-            ("SUMMARIZE" | "GROUPBY", [_, rest @ ..]) => {
-                // Ordinary SUMMARIZE lists its keys then its extensions,
-                // so UNION can match these positions to the other inputs.
-                shape.complete = kind == "SUMMARIZE";
-                projections = rest;
-                while let [arg, rest @ ..] = projections {
-                    if ast.is_label(*arg) {
-                        break;
-                    }
-                    let arg = ast.unwrap(*arg);
-                    let column = if let Some(c) = self.group_column(arg) {
-                        c
-                    } else if ast.kind(arg) == BracketedName {
-                        Column {
-                            role: "groupingKey",
-                            ..Column::unknown(ast.name(arg))
-                        }
-                    } else {
-                        return Shape::default();
-                    };
-                    shape.columns.push(column);
-                    projections = rest;
-                }
-            }
             ("DATATABLE", [definitions @ .., _]) => {
                 let (pairs, rest) = definitions.as_chunks::<2>();
                 if !rest.is_empty() || pairs.iter().any(|p| !ast.is_label(p[0])) {
@@ -369,7 +345,11 @@ impl Plan {
                 projections = &[];
             }
             ("ROW", _) => {}
-            ("SUMMARIZECOLUMNS", _) => {
+            ("SUMMARIZECOLUMNS", _) | ("SUMMARIZE" | "GROUPBY", [_, ..]) => {
+                if kind != "SUMMARIZECOLUMNS" {
+                    projections = &projections[1..];
+                    shape.complete = kind == "SUMMARIZE";
+                }
                 let mut flags = vec![];
                 while let [arg, rest @ ..] = projections {
                     if ast.is_label(*arg) {
@@ -377,28 +357,26 @@ impl Plan {
                     }
                     projections = rest;
                     let arg = ast.unwrap(*arg);
-                    if let Some(c) = self.group_column(arg) {
-                        shape.columns.push(c);
-                    } else if ast.function(arg) == "ROLLUPADDISSUBTOTAL" {
+                    if matches!(
+                        ast.function(arg),
+                        "ROLLUPADDISSUBTOTAL" | "ROLLUPISSUBTOTAL"
+                    ) {
+                        // Level filters are not outputs. Only a group followed
+                        // by its flag name contributes columns.
                         for pair in ast.args(arg).windows(2).filter(|p| ast.is_label(p[1])) {
-                            let group = pair[0];
-                            let keys = if ast.function(group) == "ROLLUPGROUP" {
-                                ast.args(group)
-                            } else {
-                                vec![group]
-                            };
-                            for k in keys {
-                                let Some(c) = self.group_column(k) else {
-                                    return Shape::default();
-                                };
-                                shape.columns.push(c);
-                            }
+                            self.add_grouping_keys(&mut shape, pair[0]);
                             flags.push(Column {
                                 role: "rollupFlag",
                                 ..Column::unknown(ast.name(pair[1]))
                             });
                         }
-                    } else if ast.function(arg).starts_with("ROLLUP") {
+                    } else if let Some(column) = self.group_column(arg) {
+                        shape.columns.push(column);
+                    } else if ast.function(arg).starts_with("ROLLUP")
+                        || kind != "SUMMARIZECOLUMNS" && ast.kind(arg) == BracketedName
+                    {
+                        self.add_grouping_keys(&mut shape, arg);
+                    } else if kind != "SUMMARIZECOLUMNS" {
                         return Shape::default();
                     }
                 }
@@ -427,6 +405,13 @@ impl Plan {
             } else {
                 return Shape::default();
             };
+            if kind == "SUMMARIZE" && ast.function(ast.unwrap(expr)) == "ISSUBTOTAL" {
+                added.push(Column {
+                    role: "rollupFlag",
+                    ..Column::unknown(name)
+                });
+                continue;
+            }
             let scope = matches!(kind, "SELECTCOLUMNS" | "ADDCOLUMNS").then_some(&shape);
             let mut c = self.projection(ast.unwrap(ast.without_ignore(ast.unwrap(expr))), scope);
             c.evaluations.insert(expr);
@@ -467,6 +452,21 @@ impl Plan {
         }
         cache.insert(e, shape.clone());
         shape
+    }
+
+    fn add_grouping_keys<'a>(&'a self, shape: &mut Shape<'a>, arg: Id) {
+        for key in self.ast.grouping_keys(arg) {
+            if let Some(c) = self.group_column(key) {
+                shape.columns.push(c);
+            } else if self.ast.kind(key) == BracketedName {
+                shape.columns.push(Column {
+                    role: "groupingKey",
+                    ..Column::unknown(self.ast.name(key))
+                });
+            } else {
+                shape.complete = false;
+            }
+        }
     }
 
     fn group_column(&self, id: Id) -> Option<Column<'_>> {

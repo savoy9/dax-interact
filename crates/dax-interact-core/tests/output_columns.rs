@@ -349,6 +349,61 @@ RETURN TOPN(5, SELECTCOLUMNS(Projected, "Item", [Id], "Item", [Label], "Total", 
 }
 
 #[test]
+fn summarize_rollup_keeps_named_highlight_outputs() {
+    let dax = r#"EVALUATE SUMMARIZE('Account', ROLLUP('Account'[Account Type]), "Sales", [Net sales EUR])"#;
+    let request = json!({"highlights":account_filters(),"highlightMode":"dualQuery","highlightOutputs":[{"name":"Sales"}]});
+    let result = success(dax, &request, None);
+    assert_eq!(result["dax"], dax);
+    assert!(
+        result["highlightDax"]
+            .as_str()
+            .unwrap()
+            .contains(dax.trim_start_matches("EVALUATE "))
+    );
+}
+
+#[test]
+fn rollup_keys_and_subtotals_are_structural_outputs() {
+    for dax in [
+        r#"EVALUATE SUMMARIZE('Account', ROLLUP(ROLLUPGROUP('Account'[Account Type], 'Account'[Key])), "Total", ISSUBTOTAL('Account'[Key]), "Sales", [Net sales EUR])"#,
+        r#"EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP('Account'[Account Type], 'Account'[Key]), "Total"), "Sales", [Net sales EUR])"#,
+    ] {
+        let schema = schema_value();
+        let analysis = run_analyze(dax, None, Some(&schema));
+        let columns = &analysis["outputColumns"];
+        assert_eq!(columns[0]["name"], "Account Type", "{analysis}");
+        assert_eq!(columns[1]["name"], "Key");
+        assert_eq!(columns[2]["role"], "rollupFlag");
+        assert_eq!(columns[3]["name"], "Sales");
+        let mut request =
+            json!({"highlights":account_filters(),"highlightOutputs":[{"ordinal":3}]});
+        let result = success(dax, &request, Some(&schema));
+        assert_eq!(
+            result["addedOutputColumns"][0]["baseline"],
+            json!({"name":"Sales","ordinal":3})
+        );
+        for name in ["Key", "Total"] {
+            request["highlightOutputs"] = json!([{"name":name}]);
+            assert_eq!(
+                run_rewrite(dax, &request, Some(&schema))["status"],
+                "refused"
+            );
+        }
+    }
+}
+
+#[test]
+fn rollup_of_computed_grouping_key_still_requires_separate_queries() {
+    let dax = r#"EVALUATE SUMMARIZE(ADDCOLUMNS(VALUES('Account'[Key]), "A", [Net sales EUR]), ROLLUP([A]), "B", [Invoiced EUR])"#;
+    let result = success(
+        dax,
+        &json!({"highlights":account_filters(),"highlightOutputs":[{"name":"B"}]}),
+        None,
+    );
+    assert_eq!(result["appliedStrategy"]["highlightMode"], "dualQuery");
+}
+
+#[test]
 fn rollup_groups_precede_flags_and_filters_are_not_outputs() {
     let dax = r#"EVALUATE SUMMARIZECOLUMNS(
         ROLLUPADDISSUBTOTAL(ROLLUPGROUP('Trend Date'[Year Month], 'Trend Date'[Month Start]), "All months",

@@ -184,6 +184,25 @@ impl Ast {
         self.tree.arguments(node(i)).map(NodeId::index).collect()
     }
 
+    pub fn grouping_keys(&self, arg: Id) -> Vec<Id> {
+        let arg = self.unwrap(arg);
+        let groups = match self.function(arg) {
+            "ROLLUP" => self.args(arg),
+            "ROLLUPGROUP" => return self.args(arg).into_iter().map(|k| self.unwrap(k)).collect(),
+            _ => return vec![arg],
+        };
+        let mut keys = Vec::new();
+        for group in groups {
+            let group = self.unwrap(group);
+            if self.function(group) == "ROLLUPGROUP" {
+                keys.extend(self.args(group).into_iter().map(|k| self.unwrap(k)));
+            } else {
+                keys.push(group);
+            }
+        }
+        keys
+    }
+
     pub fn argument_slot_count(&self, i: Id) -> usize {
         self.tree.argument_slots(node(i)).count()
     }

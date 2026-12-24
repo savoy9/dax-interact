@@ -1311,6 +1311,7 @@ impl Plan {
             .into_iter()
             .skip(1)
             .take_while(|&a| !self.ast.is_label(a))
+            .flat_map(|a| self.ast.grouping_keys(a))
             .filter(|&a| self.ast.kind(a) == BracketedName)
             .map(|n| key(self.ast.name(n)))
             .collect()
