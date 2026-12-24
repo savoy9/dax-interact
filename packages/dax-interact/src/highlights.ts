@@ -26,7 +26,7 @@ interface Tables<T extends HighlightTable, B extends HighlightTable, H extends H
   highlightTable?: H;
   cachedBaseline?: { id: string; table: B };
   expectedBaselineId?: string;
-  /** Optional membership information when paired BLANKs alone cannot identify absent groups. */
+  /** Independent membership evidence in paired result order. */
   pairedPresence?: readonly boolean[];
 }
 
@@ -44,13 +44,13 @@ export interface SelectedHighlightOptions<
   T extends HighlightTable = HighlightTable, B extends HighlightTable = T,
   H extends HighlightTable = HighlightTable, M extends Mode = Mode,
 > extends Tables<T, B, H, M> {
-  analysis: Pick<QueryAnalysis, "outputColumns" | "outputColumnsComplete">;
+  analysis: Pick<QueryAnalysis, "outputColumns" | "outputColumnsComplete" | "groupingKeysComplete">;
   addedOutputColumns?: readonly AddedOutputColumn[];
   /** Prepared references from the request, optionally annotated with exact connector headers or positions. */
   highlightOutputs?: readonly (OutputReference & { baseline?: Header; highlight?: Header; missing?: 0 | null })[];
   /** Use final DAX positions only if the connector preserves projection order. */
   connectorMapping?: "name" | "ordinal";
-  /** Override inferred keys with exact connector headers or zero-based connector positions. */
+  /** Include every proven key and flag. Use [] only to assert a single-row KPI. */
   groupingKeys?: readonly (Header | { baseline: Header; highlight: Header })[];
 }
 
@@ -175,15 +175,30 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
       keys.push(column(typeof key === "object" ? key.baseline : key));
       if (subset) sourceKeys.push(source(typeof key === "object" ? key.highlight : key));
     }
-    if (keys.length < proven.length)
-      throw new Error("Insufficient groupingKeys. Include all grouping keys and rollup flags, even hidden identifiers.");
-  } else {
-    if (!complete || (!proven.length && outputs.some(o => o.role === "column" || o.role === "unknown")))
-      throw new Error("Supply explicit groupingKeys when row identity is not proven.");
-    for (const key of proven) {
-      keys.push(column(header(key)));
-      if (subset) sourceKeys.push(source(header(key)));
+  } else if (!complete || analysis.groupingKeysComplete !== true || !proven.length) {
+    throw new Error("Supply explicit groupingKeys when row identity is not proven.");
+  }
+  const insufficient = "Insufficient groupingKeys. Include all grouping keys and rollup flags, even hidden identifiers.";
+  if (groupingKeys && keys.length < proven.length) throw new Error(insufficient);
+  const covered = new Set<number>();
+  for (const key of proven) {
+    const ref = header(key);
+    const position = column(ref);
+    if (groupingKeys) {
+      const index = keys.indexOf(position);
+      if (index < 0 || covered.has(index) || (subset && sourceKeys[index] !== source(ref))) throw new Error(insufficient);
+      covered.add(index);
+    } else {
+      keys.push(position);
+      if (subset) sourceKeys.push(source(ref));
     }
+  }
+  function outputPosition(lookup: ColumnLookup, output: OutputIdentity, override?: Header) {
+    const expected = header(output);
+    const position = lookup(override ?? expected);
+    if (typeof expected === "number" && position !== expected)
+      throw new Error(`Connector mapping for ${output.name} conflicts with its final ordinal ${expected}.`);
+    return position;
   }
   const targets: number[] = [], sources: number[] = [];
   const selected = new Set<OutputIdentity>();
@@ -198,14 +213,14 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
     const output = matches[0];
     if (selected.has(output)) throw new Error(`Repeated highlight output: ${output.name}.`);
     selected.add(output);
-    targets.push(column(ref.baseline ?? header(output)));
+    targets.push(outputPosition(column, output, ref.baseline));
     if (paired) {
       const aliases = pairs.filter(({ baseline: b }) =>
         b.ordinal === output.ordinal && b.name === output.name && b.table === output.table);
       if (aliases.length !== 1) throw new Error(`Missing or ambiguous highlight pair for ${output.name}.`);
-      sources.push(source(ref.highlight ?? header(aliases[0])));
+      sources.push(outputPosition(source, aliases[0], ref.highlight));
     } else {
-      sources.push(source(ref.highlight ?? header(output)));
+      sources.push(outputPosition(source, output, ref.highlight));
     }
   }
   return { keys, sourceKeys, targets, sources, measures };
@@ -313,7 +328,7 @@ export function normalizeHighlightResult(options: HighlightOptions | SelectedHig
     if (pairedPresence && typeof pairedPresence[index] !== "boolean")
       throw new Error(`Expected a boolean in pairedPresence at row ${index}.`);
     const match = pairedPresence?.[index] === false ? undefined : highlights.get(key);
-    const unknown = !legacy && paired && !pairedPresence && sources.every(i => row[i] === null);
+    const unknown = !legacy && paired && !pairedPresence;
     matched.push(unknown ? null : match !== undefined);
     const overlay = values.slice();
     measures.forEach((m, i) => {

@@ -503,6 +503,24 @@ RETURN TOPN(5, SELECTCOLUMNS(Projected, "Item", [Id], "Item", [Label], "Total", 
 }
 
 #[test]
+fn grouping_identity_is_distinct_from_projection_width() {
+    let schema = schema_value();
+    let grouped = r#"SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL('Account'[Key], "Total"), "Sales", [Net sales EUR])"#;
+    let ranked = format!("TOPN(1, {grouped}, [Sales])");
+    let analysis = run_analyze(&format!("EVALUATE {ranked}"), None, Some(&schema));
+    assert_eq!(analysis["groupingKeysComplete"], true);
+    for expr in [
+        format!("SELECTCOLUMNS({ranked}, 'Account'[Key], [Sales])"),
+        format!("UNION({ranked}, {ranked})"),
+        r#"SUMMARIZE('Account', ROLLUP('Account'[Key]), "Sales", [Net sales EUR])"#.into(),
+    ] {
+        let analysis = run_analyze(&format!("EVALUATE {expr}"), None, Some(&schema));
+        assert_eq!(analysis["outputColumnsComplete"], true, "{expr}");
+        assert_ne!(analysis["groupingKeysComplete"], true, "{expr}");
+    }
+}
+
+#[test]
 fn summarize_rollup_keeps_named_highlight_outputs() {
     let dax = r#"EVALUATE SUMMARIZE('Account', ROLLUP('Account'[Account Type]), "Sales", [Net sales EUR])"#;
     let request = json!({"highlights":account_filters(),"highlightMode":"dualQuery","highlightOutputs":[{"name":"Sales"}]});
