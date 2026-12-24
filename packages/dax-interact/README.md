@@ -264,9 +264,10 @@ Storage is caller-owned. Save `JSON.stringify(plan)` at any path and pass the pa
 **Breaking change:** choose the outputs to recalculate on each active highlight, including an active empty Fabric set. `fromFabric` supplies predicates, not this choice. Clearing the highlight needs no selection.
 
 ```ts
+const highlightOutputs = [{ name: "Sales" }, { name: "Units", missing: 0 }] as const;
 const result = await prepared.rewrite({
   ...fromFabric(fields, state),
-  highlightOutputs: [{ name: "Sales" }, { name: "Units" }],
+  highlightOutputs,
 });
 ```
 
@@ -274,35 +275,41 @@ Use `prepared.analysis.outputColumns` names, not connector headers. Use `{ ordin
 
 Key-only and whole-table queries without a selectable calculation cannot highlight. Duplicate extension aliases are invalid DAX; ordinals do not make them valid. For incomplete shapes, use a unique published name, not a guessed position.
 
-Use `normalizeHighlightResult` in a highlight-capable Interaction Manager target loader after a successful rewrite. Pass the **applied** strategy, not the requested `auto`. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column. Use exact connector column names, including brackets when present. This helper currently requires unique connector headers and rejects undeclared `__hl_` columns in paired results. If headers repeat or an unrelated authored column uses that prefix, align results in the host using explicit connector mappings and `addedOutputColumns` instead.
+Use `normalizeHighlightResult` after a successful rewrite. Pass the same selection, the Prepared Query's analysis and the **applied** strategy, not the requested `auto`. Only `name` and `ordinal` go to the engine; `missing` and connector mappings are for normalization. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column.
 
 ```ts
 import { normalizeHighlightResult } from "dax-interact";
 
 // Inside the loader, after checking result.status !== "refused":
-const { all, highlighted, matched } = normalizeHighlightResult({
+const { all, highlighted, matched, extraSubsetRows } = normalizeHighlightResult({
+  analysis: prepared.analysis,
+  highlightOutputs,
   appliedStrategy: result.appliedStrategy,
+  addedOutputColumns: result.addedOutputColumns,
   table: (await connector.executeQuery({ query: result.dax })).table,
   highlightTable: result.highlightDax === undefined ? undefined
     : (await connector.executeQuery({ query: result.highlightDax })).table,
-  groupingKeys: ["Month", "ProductID"], // include hidden IDs, not just display labels
-  measures: [
-    { name: "Sales", paired: "__hl_Sales", highlight: "Sales", missing: null },
-    { name: "Units", missing: 0 },
-  ],
   cachedBaseline,     // { id, table } saved by the host
   expectedBaselineId, // independent ID for the baseline this load needs
 });
 return { all, highlighted }; // Interaction Manager target data; already aligned
 ```
 
-`all` is the baseline without paired projections. `highlighted` has the same columns, metadata, row order and non-measure values, with mapped measures replaced. Return the pair directly, without a second `createHighlightData` pass. The adapter does not rescale or replace the baseline. `matched` is `null` when there is no highlight (`highlighted === all`); otherwise it has one boolean per baseline row. An active empty subset yields all `false`. Only absent groups use each measure's `missing` value (`null` by default or `0`); matched BLANKs (`null`) and numeric zeroes are preserved.
+`all` is the baseline without the actual `role: "highlight"` projections. `highlighted` has the same columns, metadata and row order. Only selected values change: unselected measures, authored `__hl_` columns and sort helpers retain their baseline values. Return the pair directly, without a second `createHighlightData` pass. TypeScript infers metadata from the baseline (`cachedBaseline.table` for `highlightOnly`, otherwise `table`).
 
-TypeScript infers table metadata such as `all.caption` and `highlighted.caption` from the baseline (`cachedBaseline.table` for `highlightOnly`, otherwise `table`), not from the subset.
+`matched` is `null` on a clear (`highlighted === all`). During an active highlight each baseline row has an entry: `true` for present, `false` for absent, `null` for unknown. **Only absent groups** use the selected output's `missing` replacement (`null` by default or `0`). Returned BLANKs and zeroes are preserved.
 
-- `singleQuery`: map every paired alias. By default `paired` prefixes the measure name with `__hl_` inside any connector brackets (`[Sales]` becomes `[__hl_Sales]`). Declared grouping keys and baseline measures can themselves start with `__hl_`. A paired row is present by default: all-BLANK measures alone cannot prove absence. If the host knows membership, supply `pairedPresence: boolean[]` in result order, or use a separate subset when membership matters.
+- `singleQuery`: the SDK matches each pair's `baseline` identity to the selection. An all-BLANK pair row has unknown membership. Supply `pairedPresence: boolean[]` in result order when you have independent evidence, or use a separate subset when membership matters.
 - `dualQuery`: pass the `highlightDax` result as `highlightTable`. `highlightOnly`: `table` itself is the subset; supply a cached baseline with a nonempty `id` matching `expectedBaselineId`. Scope that ID to the query, model/data version, permissions, parameters, filters, sort and page, excluding the highlight. Do not use the rewrite's cursor `stateHash` as a baseline identity.
-- Separate results use `highlight` (default `name`) for the subset measure column and match the full ordered `groupingKeys` tuple by value and type (strings, finite numbers, booleans and `null`). Use `[]` for a single-row KPI. Subset-only groups are ignored. Duplicate keys, ambiguous mappings, missing columns, malformed rows and stale identities throw errors.
+- Separate results match the full grouping tuple by value and type (strings, finite numbers, booleans and `null`). An active empty subset yields all `false`. Subset-only groups never extend the baseline; `extraSubsetRows` reports their zero-based subset indices.
+
+**Keys and connector mappings**
+
+- Complete analysis supplies every `groupingKey` (including hidden IDs) and `rollupFlag`. For incomplete or unproven identities, supply `groupingKeys` explicitly, e.g. `["Month", { baseline: "ProductID", highlight: "ID" }]`. Include every proven key and flag in overrides. Use `[]` only for a single-row KPI. Duplicate identities in either table throw.
+- The default matches unique connector headers such as `Sales`, `[Sales]` or `Item[ID]` for a qualified key. Ambiguous or missing mappings throw. For renamed or reordered columns, use exact connector names or zero-based connector positions in `groupingKeys` and on the selected reference, e.g. `{ ordinal: 2, baseline: 3, highlight: "Amount" }`. `highlight` addresses the paired alias or the separate subset value.
+- For repeated headers on an order-preserving connector, set `connectorMapping: "ordinal"`. This requires complete analysis and the full rewritten width. The SDK translates prepared positions through **all** additions, including leading sort helpers, and uses final positions for pairs. Do not pre-shift `highlightOutputs`.
+
+Calls without `analysis` retain the legacy `groupingKeys` and `measures` interface: unique headers, `paired` defaulting to a `__hl_` prefix inside connector brackets, and paired rows considered present unless `pairedPresence` says otherwise. Use the analysis-aware interface for selected outputs and unknown membership.
 
 ## Suggest bindings at authoring time
 
