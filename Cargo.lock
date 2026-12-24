@@ -59,8 +59,8 @@ dependencies = [
 
 [[package]]
 name = "dax-core"
-version = "0.1.1"
-source = "git+https://github.com/savoy9/DaxParse-RS.git?tag=v0.1.1#1a368e21802b67d4c6fe709ad00756c348d4846a"
+version = "0.2.0"
+source = "git+https://github.com/savoy9/DaxParse-RS.git?tag=v0.2.0#52352594875ed8841ab061456d8efffbc3faf631"
 
 [[package]]
 name = "dax-interact-cli"

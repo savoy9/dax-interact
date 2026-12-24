@@ -39,11 +39,11 @@ async function readCatalog(path: string) {
   }
 }
 
-function publish(path: string, schema: string) {
+export function publish(path: string, contents: string) {
   const temp = join(dirname(path), `.dax-schema-${randomUUID()}.tmp`);
   const fd = openSync(temp, "wx");
   try {
-    try { writeFileSync(fd, schema); }
+    try { writeFileSync(fd, contents); }
     finally { closeSync(fd); }
     renameSync(temp, path);
   } catch (error) {
