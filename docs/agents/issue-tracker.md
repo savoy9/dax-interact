@@ -27,7 +27,7 @@ These rules apply to every session, including ones the user starts by hand.
 - **An assignee means claimed.** Claim before any work on an issue, including implementing, design or grilling discussion, or queuing it behind other work: `gh issue edit <n> --add-assignee @me`. All sessions run as `@savoy9`, so also comment with the session name (and branch, if any); the comment says who holds the claim.
 - **Another session's claim**: don't start work on the issue; ask the user.
 - **Release** when you stop without finishing or want to hand the issue to the software factory: `gh issue edit <n> --remove-assignee @me`, with a short comment. The factory skips assigned issues for both triage and building.
-- **PRs**: `factory` marks automation ownership, not merge permission. Its own PRs get the label; add it to another PR only to hand that PR to automation. Follow the [pre-merge gate](triage-labels.md#before-merge-who-reviews-the-implementation): `human-review-required` follows the issue onto the PR and overrides automated approval and merge.
+- **PRs**: `factory` marks automation ownership, not merge permission. Its own PRs get the label; add it to another PR only to hand that PR to automation. Link the issue with `Fixes #N` (`Part of #N` for partial work) rather than copying `human-review-required` at creation. Follow the [pre-merge gate](triage-labels.md#before-merge-who-reviews-the-implementation): the PR label signals readiness and always blocks automated approval and merge. Its absence never clears a hold.
 - **Stale claims** (no activity for 3 days) are reported by the factory's weekly retro and never released automatically.
 
 ## Pull requests as a triage surface
