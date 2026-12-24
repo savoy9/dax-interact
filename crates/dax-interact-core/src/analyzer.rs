@@ -532,19 +532,10 @@ impl Plan {
                     }
                 }
                 CallExpression => match self.ast.function(n) {
-                    "FILTER" if self.bound_row_source(n) => {
-                        // A shared source may be visited through another consumer first.
-                        let mut input = n;
-                        while self.state.materialized_inputs.insert(input) {
-                            let args = self.ast.args(input);
-                            let table = match self.ast.function(input) {
-                                "TOPN" => args.get(1),
-                                "FILTER" | "CALCULATETABLE" | "SELECTCOLUMNS" | "ADDCOLUMNS"
-                                | "DISTINCT" | "SUMMARIZE" => args.first(),
-                                _ => None,
-                            };
-                            let Some(&table) = table else { break };
-                            input = self.resolve_input(table);
+                    "FILTER" if self.bound_row_source(n) => self.mark_materialized_input(n),
+                    "GENERATE" | "GENERATEALL" => {
+                        for arg in self.ast.args(n) {
+                            self.mark_materialized_input(self.resolve_input(arg));
                         }
                     }
                     "REMOVEFILTERS" | "ALL" => resets.push(n),
@@ -564,6 +555,31 @@ impl Plan {
             }
         }
         resets
+    }
+
+    // Find independent evaluation sites before a shared source is visited via another consumer.
+    fn mark_materialized_input(&mut self, mut input: Id) {
+        let mut filter_source = false;
+        loop {
+            let kind = self.ast.function(input);
+            // These operators already supply context to their inline input.
+            if !filter_source && matches!(kind, "ADDCOLUMNS" | "DISTINCT" | "SUMMARIZE") {
+                break;
+            }
+            if !self.state.materialized_inputs.insert(input) && !filter_source {
+                break;
+            }
+            filter_source |= kind == "FILTER";
+            let args = self.ast.args(input);
+            let table = match kind {
+                "TOPN" => args.get(1),
+                "FILTER" | "CALCULATETABLE" | "SELECTCOLUMNS" | "ADDCOLUMNS" | "DISTINCT"
+                | "SUMMARIZE" => args.first(),
+                _ => None,
+            };
+            let Some(&table) = table else { break };
+            input = self.resolve_input(table);
+        }
     }
 
     fn diagnose_resets(&mut self, resets: Vec<Id>) {
@@ -902,8 +918,10 @@ impl Plan {
                 .ancestors(n)
                 .into_iter()
                 .find(|&a| self.ast.kind(a) == CallExpression)
-                .is_some_and(|a| {
-                    self.ast.function(a) == "CALCULATETABLE" && self.ast.args(a).first() == Some(&n)
+                .is_some_and(|a| match self.ast.function(a) {
+                    "CALCULATETABLE" => self.ast.args(a).first() == Some(&n),
+                    "GENERATE" | "GENERATEALL" => self.ast.args(a).contains(&n),
+                    _ => false,
                 })
     }
 
@@ -1870,6 +1888,8 @@ impl Plan {
                 | "SUMMARIZECOLUMNS"
                 | "SUMMARIZE"
                 | "ROW"
+                | "GENERATE"
+                | "GENERATEALL"
                 | "NATURALLEFTOUTERJOIN"
                 | "NATURALINNERJOIN"
                 | "ADDMISSINGITEMS"
@@ -2143,6 +2163,14 @@ impl Plan {
                         self.sites
                             .push(Site::new(rank, "ranking", true, vec![], forced));
                     }
+                }
+                return;
+            }
+            "GENERATE" | "GENERATEALL" if args.len() == 2 && !forced => {
+                // Neither operand is the output projection or a cap on the combined rows.
+                for input in args {
+                    self.mark_grain(input, Some(e));
+                    self.visit(input, false, "", false);
                 }
                 return;
             }
@@ -2428,6 +2456,8 @@ impl Plan {
             || matches!(
                 self.ast.function(value),
                 "TOPN"
+                    | "GENERATE"
+                    | "GENERATEALL"
                     | "NATURALLEFTOUTERJOIN"
                     | "NATURALINNERJOIN"
                     | "ADDMISSINGITEMS"
@@ -2980,6 +3010,8 @@ fn table_function(name: &str) -> bool {
                 | "TOPN"
                 | "FILTER"
                 | "TREATAS"
+                | "GENERATE"
+                | "GENERATEALL"
                 | "ADDMISSINGITEMS"
                 | "NATURALLEFTOUTERJOIN"
                 | "NATURALINNERJOIN"
