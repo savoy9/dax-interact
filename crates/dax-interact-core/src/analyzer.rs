@@ -534,7 +534,8 @@ impl Plan {
                 }
                 CallExpression => match self.ast.function(n) {
                     "FILTER" if self.bound_row_source(n) => self.mark_materialized_input(n),
-                    "REMOVEFILTERS" | "ALL" => resets.push(n),
+                    "REMOVEFILTERS" | "ALL" | "ALLEXCEPT" | "ALLNOBLANKROW"
+                    | "ALLCROSSFILTERED" | "ALLSELECTED" => resets.push(n),
                     "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
                     | "GROUPBY" | "DATATABLE" => self
                         .locals
@@ -580,29 +581,138 @@ impl Plan {
 
     fn diagnose_resets(&mut self, resets: Vec<Id>) {
         for reset in resets {
-            if self.scoped_reset(reset) {
+            let function = self.ast.function(reset);
+            let args = self.ast.args(reset);
+            let can_clear = match function {
+                "ALLSELECTED" => self.wider_selection(reset, &args),
+                "ALLEXCEPT" => !self.preserves_all_fields(reset, &args),
+                _ => true,
+            };
+            if !can_clear || self.scoped_reset(reset) {
                 continue;
             }
-            let args = self.ast.args(reset);
-            let target = if args.is_empty() {
-                "all tables".to_owned()
-            } else {
+            let names = |args: &[Id]| {
                 args.iter()
                     .map(|&a| self.ast.text(a))
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let target = match (function, args.as_slice()) {
+                (_, []) => "all tables".to_owned(),
+                ("ALLEXCEPT", [table, except @ ..]) if !except.is_empty() => {
+                    format!("{} except {}", self.ast.text(*table), names(except))
+                }
+                ("ALLCROSSFILTERED", [table]) => {
+                    let table = self.ast.text(*table);
+                    format!("{table}, including filters propagated to {table}")
+                }
+                _ => names(&args),
+            };
             self.diagnostic(
                 "DAXR3010_FILTER_RESET",
-                &format!(
-                    "{} can clear interactions on {target}.",
-                    self.ast.function(reset)
-                ),
+                &format!("{function} can clear interactions on {target}."),
                 "Check the intended filter scope.",
                 reset,
                 "warning",
             );
         }
+    }
+
+    // As a modifier ALLEXCEPT also clears filters on the expanded table.
+    // Only a schema can establish that the exceptions cover every field.
+    fn preserves_all_fields(&self, reset: Id, args: &[Id]) -> bool {
+        let ast = &self.ast;
+        let Some((&table, except)) = args.split_first() else {
+            return false;
+        };
+        let expr = self.consumer_expression(reset);
+        if !parameters::argument_call(ast, expr).is_some_and(|call| {
+            matches!(ast.function(call), "CALCULATE" | "CALCULATETABLE")
+                && parameters::is_filter_argument(ast, expr)
+        }) {
+            return false;
+        }
+        let base = ast.name(table);
+        let columns = list(&self.model.schema["columns"]);
+        columns.iter().any(|c| model::same(&c["table"], base))
+            && columns.iter().all(|column| {
+                let table = column["table"].as_str().unwrap();
+                !eq(base, table) && !self.model.can_relate(base, table)
+                    || except.iter().any(|&id| {
+                        eq(ast.name(id), table)
+                            && self
+                                .qualified(id)
+                                .is_none_or(|(_, name)| model::same(&column["name"], name))
+                    })
+            })
+    }
+
+    // ALLSELECTED normally restores the external selection. An iterator over
+    // unfiltered rows can instead supply a wider shadow context for its columns.
+    fn wider_selection(&self, reset: Id, selected: &[Id]) -> bool {
+        let ast = &self.ast;
+        for call in ast.ancestors(reset) {
+            let function = ast.function(call);
+            let input_index = match function {
+                "TOPN" => 1,
+                "ADDCOLUMNS" | "SELECTCOLUMNS" | "FILTER" | "GENERATE" | "GENERATEALL"
+                | "RANKX" => 0,
+                _ if aggregate(function) => 0,
+                _ => continue,
+            };
+            let args = ast.args(call);
+            let Some(&input) = args.get(input_index) else {
+                continue;
+            };
+            // RANKX evaluates its optional current value outside the iteration.
+            if ast.span(reset).start < ast.span(input).end
+                || function == "RANKX"
+                    && !args
+                        .get(1)
+                        .is_some_and(|&a| ast.span(a).contains(ast.span(reset)))
+            {
+                continue;
+            }
+            let mut source = self.resolve_input(input);
+            let mut seen = HashSet::new();
+            while seen.insert(source) {
+                let index = match ast.function(source) {
+                    "FILTER" | "KEEPFILTERS" | "DISTINCT" => 0,
+                    "TOPN" => 1,
+                    _ => break,
+                };
+                let Some(&inner) = ast.args(source).get(index) else {
+                    break;
+                };
+                source = self.resolve_input(inner);
+            }
+            let args = ast.args(source);
+            let columns = match ast.function(source) {
+                "ALL" | "ALLNOBLANKROW" => args.as_slice(),
+                "TREATAS"
+                    if args.first().is_some_and(|&a| {
+                        ast.kind(self.resolve_input(a)) == TableConstructorExpression
+                    }) =>
+                {
+                    &args[1..]
+                }
+                _ => continue,
+            };
+            if selected.is_empty()
+                || selected.iter().any(|&target| {
+                    columns.iter().any(|&column| {
+                        eq(ast.name(column), ast.name(target))
+                            && match (self.qualified(column), self.qualified(target)) {
+                                (Some((_, a)), Some((_, b))) => eq(a, b),
+                                _ => true,
+                            }
+                    })
+                })
+            {
+                return true;
+            }
+        }
+        false
     }
 
     // Follow the reset's result, not arbitrary descendants of a filter or denominator.
@@ -617,7 +727,11 @@ impl Plan {
         use Role::*;
 
         let ast = &self.ast;
-        let role = if ast.function(reset) == "ALL" && !ast.args(reset).is_empty() {
+        let role = if matches!(
+            ast.function(reset),
+            "ALL" | "ALLEXCEPT" | "ALLNOBLANKROW" | "ALLSELECTED"
+        ) && !ast.args(reset).is_empty()
+        {
             Table
         } else {
             Modifier

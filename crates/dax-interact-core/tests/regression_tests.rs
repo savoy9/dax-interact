@@ -411,6 +411,149 @@ fn filter_resets_follow_only_known_filter_and_comparison_uses() {
 }
 
 #[test]
+fn filter_reset_allexcept_distinguishes_preserved_fields_from_cleared_fields() {
+    let schema = schema_value();
+    for (table, exceptions, warn) in [
+        ("Account", "'Account'[Key]", true),
+        ("Account", "'Account'[Key], 'Account'[Account Type]", false),
+        // Keeping every local column does not protect lookup-table filters.
+        (
+            "Products",
+            "'Products'[Key], 'Products'[Type Key], 'Products'[Product Name]",
+            true,
+        ),
+    ] {
+        let reset = format!("ALLEXCEPT('{table}', {exceptions})");
+        let query = format!(r#"EVALUATE ROW("Total", CALCULATE([Net sales EUR], {reset}))"#);
+        let result = run_analyze(&query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1002_UNKNOWN_REFERENCE"), "{result}");
+        assert_eq!(has_diag(&result, "DAXR3010_FILTER_RESET"), warn, "{result}");
+        if warn {
+            let diagnostic = diagnostics(&result)
+                .iter()
+                .find(|d| d["code"] == "DAXR3010_FILTER_RESET")
+                .unwrap();
+            assert_eq!(span_slice(&query, &diagnostic["span"]), reset);
+            assert!(
+                diagnostic["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("'{table}' except {exceptions}"))
+            );
+        } else {
+            let syntax_only = run_analyze(&query, None, None);
+            assert!(
+                has_diag(&syntax_only, "DAXR3010_FILTER_RESET"),
+                "{syntax_only}"
+            );
+        }
+    }
+}
+
+#[test]
+fn filter_reset_related_functions_follow_the_displayed_value() {
+    let schema = schema_value();
+    for (query, warn) in [
+        (
+            r#"EVALUATE ROW("N", COUNTROWS(ALLNOBLANKROW('Account'[Key])))"#,
+            true,
+        ),
+        (
+            r#"EVALUATE ROW("Total", CALCULATE([Net sales EUR], ALLNOBLANKROW('Account')))"#,
+            true,
+        ),
+        (
+            r#"EVALUATE SUMMARIZECOLUMNS('Account'[Key], FILTER(ALLNOBLANKROW('Account'), 'Account'[Key] > 0), "Sales", [Net sales EUR])"#,
+            false,
+        ),
+        (
+            r#"EVALUATE ROW("Rank", RANKX(ALLEXCEPT('Account', 'Account'[Key]), [Net sales EUR]))"#,
+            false,
+        ),
+        (
+            r#"EVALUATE ROW("Share", [Net sales EUR] / CALCULATE([Net sales EUR], ALLEXCEPT('Account', 'Account'[Key])))"#,
+            false,
+        ),
+        (
+            r#"EVALUATE SUMMARIZECOLUMNS('Account'[Account Type], "Total", CALCULATE([Net sales EUR], ALLCROSSFILTERED('Invoices')))"#,
+            true,
+        ),
+        (
+            r#"EVALUATE ROW("Share", DIVIDE(COUNTROWS('Invoices'), CALCULATE(COUNTROWS('Invoices'), ALLCROSSFILTERED('Invoices'))))"#,
+            false,
+        ),
+        (
+            r#"EVALUATE ROW("Unknown", CUSTOM(ALLNOBLANKROW('Account')))"#,
+            true,
+        ),
+    ] {
+        let result = run_analyze(query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+        assert_eq!(
+            has_diag(&result, "DAXR3010_FILTER_RESET"),
+            warn,
+            "{query}: {result}"
+        );
+        if warn && query.contains("ALLCROSSFILTERED") {
+            assert!(
+                diagnostics(&result).iter().any(|d| d["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("propagated to 'Invoices'")),
+                "{result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn filter_reset_allselected_can_restore_a_wider_iterator_but_keeps_external_selections() {
+    let schema = schema_value();
+    for (query, warn) in [
+        (
+            r#"EVALUATE SUMMARIZECOLUMNS('Account'[Key], TREATAS({1}, 'Account'[Key]), "Selected", CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key])))"#,
+            false,
+        ),
+        (
+            r#"EVALUATE ROW("Selected", CALCULATE([Net sales EUR], ALLSELECTED()), "N", COUNTROWS(ALLSELECTED('Account')))"#,
+            false,
+        ),
+        (
+            r#"EVALUATE ADDCOLUMNS(VALUES('Account'[Key]), "Selected", CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key])))"#,
+            false,
+        ),
+        (
+            r#"EVALUATE ADDCOLUMNS(ALL('Account'[Key]), "Total", CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key])))"#,
+            true,
+        ),
+        (
+            r#"EVALUATE ADDCOLUMNS(TREATAS({1, 2}, 'Account'[Key]), "Total", CALCULATE([Net sales EUR], ALLSELECTED()))"#,
+            true,
+        ),
+        (
+            r#"EVALUATE VAR keysToShow = FILTER(ALLNOBLANKROW('Account'[Key]), 'Account'[Key] > 0) RETURN ADDCOLUMNS(keysToShow, "Total", CALCULATE([Net sales EUR], ALLSELECTED('Account')))"#,
+            true,
+        ),
+        (
+            r#"EVALUATE ADDCOLUMNS(ALL('Account'[Key]), "Selected", CALCULATE([Net sales EUR], ALLSELECTED('Account'[Account Type])))"#,
+            false,
+        ),
+        (
+            r#"EVALUATE ROW("Rank", RANKX(ALL('Account'[Key]), [Net sales EUR], CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key]))))"#,
+            false,
+        ),
+    ] {
+        let result = run_analyze(query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+        let selected_reset = diagnostics(&result).iter().any(|d| {
+            d["code"] == "DAXR3010_FILTER_RESET"
+                && span_slice(query, &d["span"]).starts_with("ALLSELECTED(")
+        });
+        assert_eq!(selected_reset, warn, "{query}: {result}");
+    }
+}
+
+#[test]
 fn filter_reset_comparison_requires_a_filtered_numerator_through_aliases() {
     for (declaration, alias) in [("", "n"), ("VAR aliasN = (n)\n", "aliasN")] {
         for (hint, warn) in [("-- @dax-interact: ignore-filters", true), ("", false)] {

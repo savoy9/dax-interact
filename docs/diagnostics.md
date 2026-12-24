@@ -316,7 +316,7 @@ EVALUATE ROW("N", 1)
 
 **Severity:** warning
 
-ALL or REMOVEFILTERS can clear interaction filters in this expression.
+ALL, REMOVEFILTERS, ALLEXCEPT, ALLNOBLANKROW or ALLCROSSFILTERED can clear interaction filters. ALLSELECTED can also restore a wider set of rows inside an iterator.
 
 **Example** (`check`)
 
