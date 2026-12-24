@@ -1,4 +1,4 @@
-import type { AppliedStrategy } from "./contracts.js";
+import type { AddedOutputColumn, AppliedStrategy, OutputIdentity, OutputReference, QueryAnalysis } from "./contracts.js";
 
 type Column = { name: string };
 export interface HighlightTable<C extends Column = Column> {
@@ -18,10 +18,7 @@ export interface HighlightResult<T extends HighlightTable = HighlightTable> {
 }
 
 type Mode = AppliedStrategy["highlightMode"];
-export interface HighlightOptions<
-  T extends HighlightTable = HighlightTable, B extends HighlightTable = T,
-  H extends HighlightTable = HighlightTable, M extends Mode = Mode,
-> {
+interface Tables<T extends HighlightTable, B extends HighlightTable, H extends HighlightTable, M extends Mode> {
   appliedStrategy: { highlightMode?: M };
   /** Result of dax (the subset, not the baseline, for highlightOnly). */
   table: T;
@@ -29,30 +26,192 @@ export interface HighlightOptions<
   highlightTable?: H;
   cachedBaseline?: { id: string; table: B };
   expectedBaselineId?: string;
-  groupingKeys: readonly string[];
-  measures: readonly { name: string; paired?: string; highlight?: string; missing?: 0 | null }[];
   /** Optional membership information when paired BLANKs alone cannot identify absent groups. */
   pairedPresence?: readonly boolean[];
 }
 
-function columnsOf(table: HighlightTable, role: string) {
+/** Legacy connector-name mappings for callers without prepared output metadata. */
+export interface HighlightOptions<
+  T extends HighlightTable = HighlightTable, B extends HighlightTable = T,
+  H extends HighlightTable = HighlightTable, M extends Mode = Mode,
+> extends Tables<T, B, H, M> {
+  groupingKeys: readonly string[];
+  measures: readonly { name: string; paired?: string; highlight?: string; missing?: 0 | null }[];
+}
+
+type Header = string | number;
+export interface SelectedHighlightOptions<
+  T extends HighlightTable = HighlightTable, B extends HighlightTable = T,
+  H extends HighlightTable = HighlightTable, M extends Mode = Mode,
+> extends Tables<T, B, H, M> {
+  analysis: Pick<QueryAnalysis, "outputColumns" | "outputColumnsComplete">;
+  addedOutputColumns?: readonly AddedOutputColumn[];
+  /** Prepared references from the request, optionally annotated with exact connector headers or positions. */
+  highlightOutputs?: readonly (OutputReference & { baseline?: Header; highlight?: Header; missing?: 0 | null })[];
+  /** Use final DAX positions only if the connector preserves projection order. */
+  connectorMapping?: "name" | "ordinal";
+  /** Override inferred keys with exact connector headers or zero-based connector positions. */
+  groupingKeys?: readonly (Header | { baseline: Header; highlight: Header })[];
+}
+
+export interface SelectedHighlightResult<T extends HighlightTable = HighlightTable> {
+  all: VisualTable<T>;
+  highlighted: VisualTable<T>;
+  /** null for a clear; a null entry means paired membership is unknown. */
+  matched: (boolean | null)[] | null;
+  /** Indices in the subset with no baseline group. Never appended to the visual tables. */
+  extraSubsetRows: number[];
+}
+
+function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
   if (!Array.isArray(table?.columns) || !Array.isArray(table.rows))
     throw new Error(`Expected a ${role} table with columns and rows.`);
   const columns = new Map<string, number>();
   for (const [index, column] of table.columns.entries()) {
     const name = column?.name;
     if (typeof name !== "string" || !name.trim()) throw new Error(`Missing ${role} column name at index ${index}.`);
-    if (columns.has(name)) throw new Error(`Ambiguous ${role} column: ${name}.`);
-    columns.set(name, index);
+    if (legacy && columns.has(name)) throw new Error(`Ambiguous ${role} column: ${name}.`);
+    columns.set(name, columns.has(name) ? -1 : index);
   }
-  return (name: string) => {
-    const index = columns.get(name);
-    if (index === undefined) throw new Error(`Missing ${role} column: ${name}.`);
+  return (ref: Header | OutputIdentity) => {
+    if (typeof ref === "number") {
+      if (!Number.isInteger(ref) || ref < 0 || ref >= table.columns.length)
+        throw new Error(`Invalid ${role} column position: ${ref}.`);
+      return ref;
+    }
+    const names = typeof ref === "string" ? [ref] : [ref.name, `[${ref.name}]`];
+    if (typeof ref !== "string" && ref.table) names.push(`${ref.table}[${ref.name}]`);
+    const matches = names.map(name => columns.get(name)).filter(i => i !== undefined);
+    if (!matches.length) throw new Error(`Missing ${role} column: ${names[0]}.`);
+    const index = matches[0];
+    if (matches.length > 1 || index < 0) throw new Error(`Ambiguous ${role} column: ${names[0]}.`);
     return index;
   };
 }
 
-function indexRows(table: HighlightTable, role: string, keys: number[], measures: number[]) {
+type ColumnLookup = ReturnType<typeof columnsOf>;
+
+function validateMissing(missing: unknown) {
+  if (missing !== undefined && missing !== null && missing !== 0)
+    throw new Error("Missing replacement must be null or 0.");
+}
+
+function legacyMapping({ groupingKeys, measures }: HighlightOptions, column: ColumnLookup, source: ColumnLookup, mode: Mode) {
+  if (!Array.isArray(groupingKeys) || !Array.isArray(measures) || !measures.length)
+    throw new Error("Supply groupingKeys and at least one measure mapping.");
+  const keys = groupingKeys.map(column);
+  const targets = measures.map(m => column(m?.name));
+  const sources = measures.map(m => {
+    validateMissing(m.missing);
+    if (mode === "singleQuery") {
+      const bracketed = m.name.startsWith("[") && m.name.endsWith("]");
+      return source(m.paired ?? (bracketed ? `[__hl_${m.name.slice(1)}` : `__hl_${m.name}`));
+    }
+    return source(mode ? m.highlight ?? m.name : m.name);
+  });
+  return { keys, sourceKeys: groupingKeys.map(source), targets, sources, measures };
+}
+
+function connectorHeader({ analysis, addedOutputColumns: added = [], connectorMapping = "name" }: SelectedHighlightOptions,
+  baseline: HighlightTable, subset?: HighlightTable) {
+  if (connectorMapping === "name") return (output: OutputIdentity) => output;
+  if (connectorMapping !== "ordinal")
+    throw new Error("Expected name or ordinal connectorMapping.");
+  const outputs = analysis.outputColumns;
+  const width = outputs.length + added.length;
+  if (!analysis.outputColumnsComplete || outputs.some((o, i) => o.ordinal !== i) ||
+      baseline.columns.length !== width || (subset && subset.columns.length !== width))
+    throw new Error("Ordinal mapping requires complete analysis and the full rewritten connector shape.");
+  // Prepared ordinals skip every inserted column; added ordinals are already final.
+  const positions = new Map<OutputIdentity, number>();
+  const inserted = new Set<number>();
+  for (const a of added) {
+    const i = a.ordinal;
+    if (i === null || !Number.isInteger(i) || i < 0 || i >= width || inserted.has(i))
+      throw new Error("Invalid or duplicate final ordinal in addedOutputColumns.");
+    inserted.add(i);
+    positions.set(a, i);
+  }
+  let next = 0;
+  for (const output of outputs) {
+    while (inserted.has(next)) next++;
+    positions.set(output, next++);
+  }
+  return (output: OutputIdentity) => {
+    const position = positions.get(output);
+    if (position === undefined) throw new Error(`Missing final position for ${output.name}.`);
+    return position;
+  };
+}
+
+// Match Core's identifier key: simple uppercase, without expansions or non-ASCII to ASCII folding.
+function outputKey(name: string) {
+  return Array.from(name, c => {
+    const upper = c.toUpperCase();
+    if (c <= "\x7f") return upper;
+    if (/^[\u1f80-\u1f87\u1f90-\u1f97\u1fa0-\u1fa7]$/.test(c)) return String.fromCharCode(c.charCodeAt(0) + 8);
+    if (/^[\u1fb3\u1fc3\u1ff3]$/.test(c)) return String.fromCharCode(c.charCodeAt(0) + 9);
+    return upper > "\x7f" && [...upper].length === 1 ? upper : c;
+  }).join("");
+}
+
+function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightTable, subset: HighlightTable | undefined,
+  column: ColumnLookup, source: ColumnLookup, mode: Mode) {
+  const { analysis, highlightOutputs, groupingKeys, addedOutputColumns: added = [] } = options;
+  const { outputColumns: outputs, outputColumnsComplete: complete } = analysis;
+  const pairs = added.filter(a => a.role === "highlight");
+  const paired = mode === "singleQuery";
+  const measures = mode ? highlightOutputs ?? [] : [];
+  if (mode && (!Array.isArray(measures) || !measures.length))
+    throw new Error("Supply the explicit highlightOutputs from the active request.");
+  if (pairs.length !== (paired ? measures.length : 0))
+    throw new Error("Expected exactly the selected highlight pairs in addedOutputColumns for singleQuery only.");
+  const header = connectorHeader(options, baseline, subset);
+  const keys: number[] = [], sourceKeys: number[] = [];
+  const proven = outputs.filter(o => o.role === "groupingKey" || o.role === "rollupFlag");
+  if (groupingKeys !== undefined) {
+    if (!Array.isArray(groupingKeys)) throw new Error("Supply groupingKeys as an array.");
+    for (const key of groupingKeys) {
+      keys.push(column(typeof key === "object" ? key.baseline : key));
+      if (subset) sourceKeys.push(source(typeof key === "object" ? key.highlight : key));
+    }
+    if (keys.length < proven.length)
+      throw new Error("Insufficient groupingKeys. Include all grouping keys and rollup flags, even hidden identifiers.");
+  } else {
+    if (!complete || (!proven.length && outputs.some(o => o.role === "column" || o.role === "unknown")))
+      throw new Error("Supply explicit groupingKeys when row identity is not proven.");
+    for (const key of proven) {
+      keys.push(column(header(key)));
+      if (subset) sourceKeys.push(source(header(key)));
+    }
+  }
+  const targets: number[] = [], sources: number[] = [];
+  const selected = new Set<OutputIdentity>();
+  for (const ref of measures) {
+    validateMissing(ref.missing);
+    const name = ref.name === undefined ? undefined : outputKey(ref.name);
+    const matches = outputs.filter(o =>
+      (name === undefined || name === outputKey(o.name)) &&
+      (ref.ordinal === undefined || (complete && ref.ordinal === o.ordinal)));
+    if ((ref.name === undefined && ref.ordinal === undefined) || matches.length !== 1)
+      throw new Error("Missing or ambiguous prepared highlight output. Supply a unique name or prepared ordinal.");
+    const output = matches[0];
+    if (selected.has(output)) throw new Error(`Repeated highlight output: ${output.name}.`);
+    selected.add(output);
+    targets.push(column(ref.baseline ?? header(output)));
+    if (paired) {
+      const aliases = pairs.filter(({ baseline: b }) =>
+        b.ordinal === output.ordinal && b.name === output.name && b.table === output.table);
+      if (aliases.length !== 1) throw new Error(`Missing or ambiguous highlight pair for ${output.name}.`);
+      sources.push(source(ref.highlight ?? header(aliases[0])));
+    } else {
+      sources.push(source(ref.highlight ?? header(output)));
+    }
+  }
+  return { keys, sourceKeys, targets, sources, measures };
+}
+
+function indexRows(table: HighlightTable, role: string, keys: number[], measures: number[], legacy: boolean) {
   const rows = new Map<string, readonly unknown[]>();
   for (const [index, row] of table.rows.entries()) {
     if (!Array.isArray(row) || row.length !== table.columns.length)
@@ -66,8 +225,11 @@ function indexRows(table: HighlightTable, role: string, keys: number[], measures
     const key = JSON.stringify(tuple);
     if (rows.has(key)) throw new Error(`Duplicate ${role} grouping key at row ${index}. Include all identity columns.`);
     for (const i of measures) {
-      if (row[i] !== null && !Number.isFinite(row[i]))
-        throw new Error(`Expected a finite number or null in ${role} row ${index}, column ${table.columns[i].name}.`);
+      if (!legacy && (typeof row[i] === "boolean" || typeof row[i] === "string")) continue;
+      if (row[i] !== null && !Number.isFinite(row[i])) {
+        const expected = legacy ? "a finite number or null" : "a scalar output";
+        throw new Error(`Expected ${expected} in ${role} row ${index}, column ${table.columns[i].name}.`);
+      }
     }
     rows.set(key, row);
   }
@@ -79,6 +241,11 @@ type Cached = { appliedStrategy: { highlightMode: "highlightOnly" } } & CacheInp
 type Direct = { appliedStrategy: { highlightMode?: "singleQuery" | "dualQuery" } };
 
 /** Align host-executed results without loading WASM, executing queries or managing a cache. */
+export function normalizeHighlightResult<
+  T extends HighlightTable, B extends HighlightTable = T,
+  H extends HighlightTable = HighlightTable, M extends Mode = undefined,
+>(options: SelectedHighlightOptions<T, B, H, M> & ([M] extends ["highlightOnly"] ? CacheInputs<B> : unknown)):
+  SelectedHighlightResult<[M] extends ["highlightOnly"] ? B : "highlightOnly" extends M ? T | B : T>;
 // Distribute a union of complete calls before selecting each strategy's baseline.
 export function normalizeHighlightResult<O extends HighlightOptions & (Cached | Direct)>(
   options: O & ([O] extends [Cached] | [Direct] ? never : unknown),
@@ -91,8 +258,9 @@ export function normalizeHighlightResult<
   H extends HighlightTable = HighlightTable, M extends Mode = undefined,
 >(options: HighlightOptions<T, B, H, M> & ([M] extends ["highlightOnly"] ? CacheInputs<B> : unknown)):
   HighlightResult<"highlightOnly" extends M ? T | B : T>;
-export function normalizeHighlightResult(options: HighlightOptions): HighlightResult {
-  const { appliedStrategy, table, highlightTable, cachedBaseline, expectedBaselineId, groupingKeys, measures, pairedPresence } = options;
+export function normalizeHighlightResult(options: HighlightOptions | SelectedHighlightOptions):
+  Omit<SelectedHighlightResult, "extraSubsetRows"> & { extraSubsetRows?: number[] } {
+  const { appliedStrategy, table, highlightTable, cachedBaseline, expectedBaselineId, pairedPresence } = options;
   const mode = appliedStrategy?.highlightMode;
   if (!appliedStrategy || (mode != null && mode !== "singleQuery" && mode !== "dualQuery" && mode !== "highlightOnly"))
     throw new Error("Supply the applied highlight strategy from a successful rewrite, not the requested mode.");
@@ -111,23 +279,12 @@ export function normalizeHighlightResult(options: HighlightOptions): HighlightRe
     subset = highlightTable;
   }
   if (mode !== "dualQuery" && highlightTable !== undefined) throw new Error("Only dualQuery accepts highlightTable.");
-  if (!Array.isArray(groupingKeys) || !Array.isArray(measures) || !measures.length)
-    throw new Error("Supply groupingKeys and at least one measure mapping.");
-
-  const column = columnsOf(baseline, "baseline");
-  const source = subset ? columnsOf(subset, "highlight") : column;
-  const keys = groupingKeys.map(column);
-  const sourceKeys = subset ? groupingKeys.map(source) : keys;
-  const targets = measures.map(m => column(m?.name));
-  const sources = measures.map(m => {
-    if (m.missing !== undefined && m.missing !== null && m.missing !== 0)
-      throw new Error(`Missing replacement for ${m.name} must be null or 0.`);
-    if (paired) {
-      const bracketed = m.name.startsWith("[") && m.name.endsWith("]");
-      return source(m.paired ?? (bracketed ? `[__hl_${m.name.slice(1)}` : `__hl_${m.name}`));
-    }
-    return source(subset ? m.highlight ?? m.name : m.name);
-  });
+  const legacy = !("analysis" in options);
+  const column = columnsOf(baseline, "baseline", legacy);
+  const source = subset ? columnsOf(subset, "highlight", legacy) : column;
+  const { keys, sourceKeys, targets, sources, measures } = legacy
+    ? legacyMapping(options, column, source, mode)
+    : selectedMapping(options, baseline, subset, column, source, mode);
   const baselineFields = [...keys, ...targets];
   const highlightFields = [...(paired ? baselineFields : sourceKeys), ...sources];
   const declared = new Set(baselineFields);
@@ -136,17 +293,17 @@ export function normalizeHighlightResult(options: HighlightOptions): HighlightRe
   if (pairedPresence !== undefined && (!paired || !Array.isArray(pairedPresence) || pairedPresence.length !== baseline.rows.length))
     throw new Error("pairedPresence requires one boolean per singleQuery row.");
 
-  const rows = indexRows(baseline, "baseline", keys, paired ? [...targets, ...sources] : targets);
-  const highlights = subset ? indexRows(subset, "highlight", sourceKeys, sources) : rows;
+  const rows = indexRows(baseline, "baseline", keys, paired ? [...targets, ...sources] : targets, legacy);
+  const highlights = subset ? indexRows(subset, "highlight", sourceKeys, sources, legacy) : rows;
   const aliases = new Set(paired ? sources : []);
   const keep = baseline.columns.map((_, i) => i).filter(i => !aliases.has(i));
-  if (paired) {
+  if (paired && legacy) {
     const unmapped = keep.find(i => !declared.has(i) && /^\[?__hl_/i.test(baseline.columns[i].name));
     if (unmapped !== undefined) throw new Error(`Unmapped paired column: ${baseline.columns[unmapped].name}.`);
   }
   const all: VisualTable<HighlightTable> = { ...baseline, columns: keep.map(i => baseline.columns[i]), rows: [] };
   const highlighted: VisualTable<HighlightTable> = { ...all, rows: [] };
-  const matched: boolean[] = [];
+  const matched: (boolean | null)[] = [];
   const output = targets.map(i => keep.indexOf(i));
   for (const [key, row] of rows) {
     const index = all.rows.length;
@@ -156,12 +313,23 @@ export function normalizeHighlightResult(options: HighlightOptions): HighlightRe
     if (pairedPresence && typeof pairedPresence[index] !== "boolean")
       throw new Error(`Expected a boolean in pairedPresence at row ${index}.`);
     const match = pairedPresence?.[index] === false ? undefined : highlights.get(key);
-    matched.push(match !== undefined);
+    const unknown = !legacy && paired && !pairedPresence && sources.every(i => row[i] === null);
+    matched.push(unknown ? null : match !== undefined);
     const overlay = values.slice();
     measures.forEach((m, i) => {
       overlay[output[i]] = match ? match[sources[i]] : m.missing ?? null;
     });
     highlighted.rows.push(overlay);
   }
-  return mode == null ? { all, highlighted: all, matched: null } : { all, highlighted, matched };
+  const result = mode == null ? { all, highlighted: all, matched: null } : { all, highlighted, matched };
+  if (legacy) return result;
+  const extraSubsetRows: number[] = [];
+  if (subset) {
+    let index = 0;
+    for (const key of highlights.keys()) {
+      if (!rows.has(key)) extraSubsetRows.push(index);
+      index++;
+    }
+  }
+  return { ...result, extraSubsetRows };
 }
