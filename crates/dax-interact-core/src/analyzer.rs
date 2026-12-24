@@ -1670,7 +1670,7 @@ impl Plan {
         }
     }
 
-    fn reset_scopes_input(&self, input: Id, materialized: bool) -> bool {
+    fn reset_scopes_input(&mut self, input: Id, materialized: bool) -> bool {
         let span = self.ast.span(input);
         if materialized
             || self
@@ -1692,7 +1692,16 @@ impl Plan {
                     continue;
                 }
                 match self.ast.function(call) {
-                    "ROW" | "ADDCOLUMNS" | "SELECTCOLUMNS" | "SUMMARIZE" => return true,
+                    "ROW" | "ADDCOLUMNS" | "SELECTCOLUMNS" | "SUMMARIZE" => {
+                        if self
+                            .ast
+                            .projections(call)
+                            .iter()
+                            .any(|p| self.evaluates(p.expression) || self.reads(p.expression))
+                        {
+                            return true;
+                        }
+                    }
                     "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" | "GENERATE" | "GENERATEALL" => {
                         pending.extend(self.ast.args(call));
                     }

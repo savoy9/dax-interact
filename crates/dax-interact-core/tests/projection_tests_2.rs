@@ -692,6 +692,49 @@ fn inline_reset_stops_at_earlier_operands_and_direct_groups() {
 }
 
 #[test]
+fn inline_reset_keeps_dynamic_topn_filters_scoped_to_the_rank() {
+    let query = r#"EVALUATE CALCULATETABLE(ADDCOLUMNS(TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC), "Sales", [Net sales EUR]), REMOVEFILTERS('Account'))"#;
+    let mut request = account_request();
+    request["orderBy"] = json!([{ "alias": "Sales", "direction": "desc" }]);
+    let result = success(query, &request, None);
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains("TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC)"),
+        "{dax}"
+    );
+    assert_eq!(1, dax.matches("KEEPFILTERS(").count(), "{dax}");
+
+    request["filters"] = json!([account_filters()[0], date_filter()]);
+    let result = success(query, &request, None);
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains("VAR __ix_f1 = TREATAS({ \"2026-01\" }, 'Trend Date'[Year Month])"),
+        "{dax}"
+    );
+    assert!(
+        dax.contains("CALCULATE([Net sales EUR], KEEPFILTERS(__ix_f1)), DESC"),
+        "{dax}"
+    );
+}
+
+#[test]
+fn inline_reset_preserves_grouping_through_a_rename() {
+    let query = format!(
+        r#"EVALUATE CALCULATETABLE(SELECTCOLUMNS({RESET_GROUPS}, "K", 'Account'[Key], "S", [S]), REMOVEFILTERS('Account'))"#
+    );
+    let result = success(&query, &account_request(), None);
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains(r#"KEEPFILTERS(__ix_f1), "S", [Net sales EUR]"#),
+        "{dax}"
+    );
+    assert!(
+        dax.ends_with("REMOVEFILTERS('Account'), KEEPFILTERS(__ix_f1))"),
+        "{dax}"
+    );
+}
+
+#[test]
 fn inline_reset_excludes_only_matching_selections_from_local_scalar_sites() {
     let schema = schema_value();
     for modifier in ["", ", REMOVEFILTERS('Trend Date')", ", ALL('Account'[Key])"] {

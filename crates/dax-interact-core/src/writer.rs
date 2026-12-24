@@ -18,7 +18,7 @@ pub(crate) struct Writer<'a, 'b> {
     pub intersected: HashSet<usize>,
     hoisted: IndexMap<String, String>,
     pub injected: usize,
-    pub ranking_filters: Vec<String>,
+    pub ranking_filters: Vec<(String, Vec<Span>)>,
     pub pending: HashSet<String>,
     pub deferred: HashMap<usize, Vec<(Site, Value, String)>>,
     pub key_types: Vec<Option<String>>,
@@ -273,7 +273,8 @@ impl<'a, 'b> Writer<'a, 'b> {
             let can_rank = dynamic && mode == "keepFilters";
             let applied = filter.apply(&expr);
             if can_rank {
-                self.ranking_filters.push(applied.clone());
+                self.ranking_filters
+                    .push((applied.clone(), resets.values().copied().collect()));
             }
             let mut used = false;
             for t in targets {
