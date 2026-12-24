@@ -110,6 +110,203 @@ test("explanation is opt-in per call, including prepared rewrites and cold bypas
   } finally { client.dispose(); }
 });
 
+test("inspection captures direct and prepared rewrites without changing caller explanations", async () => {
+  const events = [], timings = [];
+  const client = new DaxClient({ schema, onInspect: event => events.push(event), onMetrics: m => timings.push(m) });
+  try {
+    const dual = { highlights: request.filters, highlightMode: "dualQuery", explain: false };
+    const result = await client.rewrite(kpi, dual);
+    assert.equal("explanation" in result, false);
+    assert.match(result.highlightDax, /Key Account/);
+    const [event] = events;
+    assert.deepEqual(event.query, { dax: kpi });
+    assert.deepEqual(event.request, dual);
+    assert.ok(event.result.explanation.decisions.some(d => d.output === "highlightDax"));
+    assert.deepEqual(event.result, { ...result, explanation: event.result.explanation });
+    assert.deepEqual(timings, [result.metrics]);
+
+    const template = structuredClone(parameterized);
+    const prepared = await client.prepare(template);
+    template.dax = "changed";
+    template.parameters.Types.default[0] = "changed";
+    const plain = await prepared.rewrite(request);
+    assert.equal("explanation" in plain, false);
+    assert.deepEqual(events[1].query, parameterized);
+    assert.deepEqual(events[1].request, request);
+    assert.equal(events[1].result.explanation.decisions[0].role, "filterValues");
+    const explained = await prepared.rewrite({ ...request, explain: true });
+    assert.deepEqual(events[2].result, explained);
+    assert.deepEqual(explained.explanation, events[1].result.explanation);
+    assert.equal(events.length, 3);
+    assert.equal(timings.length, 4);
+  } finally { client.dispose(); }
+});
+
+test("inspection projects host objects and preserves direct request bindings", async () => {
+  const events = [];
+  const client = new DaxClient({ schema, onInspect: event => events.push(event) });
+  try {
+    const query = { dax: parameterized.dax, render() {} };
+    const input = { ...request, config: { parameters: parameterized.parameters } };
+    const result = await client.rewrite(query, new Proxy(input, {}));
+    assert.equal(result.status, "ok");
+    assert.deepEqual(events[0].query, { dax: query.dax });
+    assert.deepEqual(events[0].request, input);
+    assert.deepEqual(events[0].result.appliedStrategy.boundParameters, ["Types"]);
+  } finally { client.dispose(); }
+});
+
+test("inspection reports cold bypass and defaultDax without loading WASM", async () => {
+  const events = [];
+  const client = new DaxClient({ onInspect: event => events.push(event) });
+  client.preload = () => assert.fail("unexpected preload");
+  try {
+    const plain = await client.rewrite(kpi);
+    const query = { ...parameterized, defaultDax: kpi };
+    const expanded = await client.rewrite(query, new Proxy({ explain: true }, {}));
+    assert.equal("explanation" in plain, false);
+    assert.deepEqual(events[0].result.explanation.decisions, []);
+    assert.deepEqual(events[1], { query, request: { explain: true }, result: expanded });
+    assert.equal(expanded.dax, kpi);
+    assert.equal(events.length, 2);
+  } finally { client.dispose(); }
+});
+
+test("inspection distinguishes degraded rewrites, planner and SDK refusals, and thrown errors", async () => {
+  const events = [];
+  const client = new DaxClient({ onInspect: event => events.push(event) });
+  try {
+    const prepared = await client.prepare(kpi);
+    const degraded = await prepared.rewrite(request);
+    assert.equal(events[0].result.status, "degraded");
+    assert.deepEqual(events[0].result.diagnostics, degraded.diagnostics);
+    assert.ok(events[0].result.explanation.decisions.length);
+    const refused = await client.rewrite(kpi, { parameters: { Unknown: 1 } });
+    assert.equal(events[1].result.status, "refused");
+    assert.equal("dax" in events[1].result, false);
+    assert.ok(events[1].result.diagnostics.some(d => d.severity === "error" && d.fixHint));
+    assert.ok(events[1].result.explanation);
+    assert.equal("explanation" in refused, false);
+    const invalid = await prepared.rewrite({ parameters: { Types: [NaN] } });
+    assert.equal(invalid.status, "refused");
+    assert.deepEqual(events[2].result, invalid);
+    assert.ok(Number.isNaN(events[2].request.parameters.Types[0]));
+    const badConfig = { config: { parameters: { Types: { kind: "scalar", default: NaN } } } };
+    const rejected = await client.rewrite(parameterized.dax, badConfig);
+    assert.equal(rejected.status, "refused");
+    assert.deepEqual(events[3].request, badConfig);
+    assert.deepEqual(events[3].result, rejected);
+    await assert.rejects(client.rewrite(parameterized, { config: {} }), /before preparation/);
+    prepared.release();
+    await assert.rejects(prepared.rewrite(), /released/);
+    assert.equal(events.length, 4);
+  } finally { client.dispose(); }
+});
+
+test("inspection preserves non-finite values when a proxied request is refused", async () => {
+  const events = [];
+  const client = new DaxClient({ onInspect: event => events.push(event) });
+  try {
+    const prepared = await client.prepare(kpi);
+    const input = { parameters: { Types: [NaN] } };
+    const result = await prepared.rewrite(new Proxy(input, {}));
+    assert.equal(result.status, "refused");
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0], { query: { dax: kpi }, request: input, result });
+    input.parameters.Types[0] = 1;
+    assert.ok(Number.isNaN(events[0].request.parameters.Types[0]));
+
+    const binding = { kind: "scalar", default: Infinity };
+    const config = { parameters: { Types: new Proxy({ ...binding, render() {} }, {}) } };
+    const invalid = await client.rewrite(parameterized.dax, { config, explain: false, render() {} });
+    assert.equal(invalid.status, "refused");
+    assert.deepEqual(events[1].request, { config: { parameters: { Types: binding } }, explain: false });
+
+    const rank = { kind: "topN", rankingFields: [fields.key], count: -Infinity, orderBy: "[Sales]" };
+    const ranked = await prepared.rewrite({ filters: [new Proxy(rank, {})] });
+    assert.equal(ranked.status, "refused");
+    assert.deepEqual(events[2].request, { filters: [rank] });
+  } finally { client.dispose(); }
+});
+
+test("inspection retains malformed requests that fail predicate projection", async () => {
+  const events = [];
+  const client = new DaxClient({ onInspect: event => events.push(event) });
+  try {
+    const input = { filters: [{ kind: "unknown" }] };
+    const result = await client.rewrite(kpi, input);
+    assert.equal(result.status, "refused");
+    assert.deepEqual(events[0], { query: { dax: kpi }, request: input, result });
+    const proxied = { filters: new Proxy([new Proxy({ kind: "unknown", render() {} }, {})], {}), render() {} };
+    const refused = await client.rewrite(kpi, proxied);
+    assert.equal(refused.status, "refused");
+    assert.deepEqual(events[1], { query: { dax: kpi }, request: input, result: refused });
+
+    const values = [NaN, undefined];
+    await client.rewrite(kpi, { parameters: { Types: values } });
+    assert.deepEqual(events[2].request.parameters.Types, values);
+  } finally { client.dispose(); }
+});
+
+test("inspection captures the requested explanation before metrics observers run", async () => {
+  const events = [];
+  const input = { explain: true };
+  const client = new DaxClient({ onInspect: event => events.push(event), onMetrics() { input.explain = !input.explain; } });
+  try {
+    const prepared = await client.prepare(kpi);
+    input.explain = true;
+    const traced = await prepared.rewrite(input);
+    assert.ok(traced.explanation);
+    assert.deepEqual(events[0].request, { explain: true });
+    assert.equal(input.explain, false);
+    const bypass = await client.rewrite(kpi, input);
+    assert.equal("explanation" in bypass, false);
+    assert.deepEqual(events[1].request, { explain: false });
+  } finally { client.dispose(); }
+});
+
+test("inspection isolates nested mutations and observer failures without logging", async t => {
+  const log = t.mock.method(console, "error", () => {});
+  const query = structuredClone(parameterized), input = structuredClone(request);
+  let calls = 0;
+  const client = new DaxClient({ onInspect({ query, request, result }) {
+    if (++calls === 2) return Promise.reject(new Error("private async failure"));
+    query.parameters.Types.default[0] = "changed";
+    request.filters[0].values[0] = "changed";
+    result.appliedStrategy.boundParameters.length = 0;
+    result.metrics.totalMs = -1;
+    result.diagnostics[0].fixHint = "changed";
+    result.explanation.decisions.length = 0;
+    throw new Error("private observer failure");
+  } });
+  try {
+    const result = await client.rewrite(query, { ...input, explain: true });
+    assert.deepEqual(query, parameterized);
+    assert.deepEqual(input, request);
+    assert.deepEqual(result.appliedStrategy.boundParameters, ["Types"]);
+    assert.ok(result.metrics.totalMs >= 0);
+    assert.notEqual(result.diagnostics[0].fixHint, "changed");
+    assert.ok(result.explanation.decisions.length);
+    assert.equal((await client.rewrite(kpi)).dax, kpi);
+    assert.equal(calls, 2);
+    assert.equal(log.mock.callCount(), 0);
+  } finally { client.dispose(); }
+});
+
+test("without inspection the client neither snapshots inputs nor requests planner decisions", async t => {
+  const client = new DaxClient({ schema, onMetrics: () => {} });
+  try {
+    const prepared = await client.prepare(kpi);
+    const clone = t.mock.method(globalThis, "structuredClone");
+    const rewrite = t.mock.method(client.bridge, "rewritePrepared");
+    await client.rewrite(kpi);
+    await client.rewrite(kpi, request);
+    await prepared.rewrite(request);
+    assert.equal(clone.mock.callCount(), 0);
+    assert.deepEqual(rewrite.mock.calls.map(call => JSON.parse(call.arguments[1])), [request, request]);
+  } finally { client.dispose(); }
+});
+
 test("cold bypass cannot touch WASM, even for build-expanded defaults", async () => {
   const seen = [];
   const client = new DaxClient({ onMetrics: m => seen.push(m) });
