@@ -23,6 +23,16 @@ fn trend_rewrites(query: &str) -> [String; 2] {
     )
 }
 
+const ACCOUNT: &str = r#"TREATAS({ "Key Account" }, 'Account'[Account Type])"#;
+const MONTH: &str = r#"TREATAS({ "2026-01" }, 'Trend Date'[Year Month])"#;
+
+fn assert_filtered_iterator(iterator: &str, filter: &str, dax: &str) {
+    assert_eq!(
+        format!("EVALUATE CALCULATETABLE({iterator}, KEEPFILTERS({filter}))"),
+        dax
+    );
+}
+
 #[test]
 fn spaceparts_trend_generate_row_filters_bounds_grain_and_measures() {
     let query = concat!(
@@ -40,53 +50,78 @@ fn spaceparts_trend_generate_row_filters_bounds_grain_and_measures() {
         cross_filter.contains("VAR Grain = CALCULATETABLE(SUMMARIZE("),
         "{cross_filter}"
     );
-    for dax in [slicer, cross_filter] {
+    let (_, tail) = query.split_once("RETURN ").unwrap();
+    let (iterator, order) = tail.split_once("\nORDER BY").unwrap();
+    for (dax, filter, sites) in [(slicer, ACCOUNT, 3), (cross_filter, MONTH, 4)] {
+        assert!(dax.contains(&format!("VAR __ix_f1 = {filter}")), "{dax}");
+        assert_eq!(sites, dax.matches("KEEPFILTERS(__ix_f1)").count(), "{dax}");
         assert!(
             dax.contains("VAR WindowStart = CALCULATE([Trend start month], KEEPFILTERS(__ix_f1))")
         );
         assert!(dax.contains("VAR WindowEnd = CALCULATE([Trend end month], KEEPFILTERS(__ix_f1))"));
         assert!(dax.contains("SUMMARIZE(FILTER(ALL('Trend Date'),"), "{dax}");
         assert!(
-            dax.contains("RETURN GENERATE(Grain, CALCULATETABLE(ROW("),
+            dax.ends_with(&format!(
+                "RETURN CALCULATETABLE({iterator}, KEEPFILTERS(__ix_f1))\nORDER BY{order}"
+            )),
             "{dax}"
         );
-        assert!(dax.ends_with("), KEEPFILTERS(__ix_f1)))\nORDER BY 'Trend Date'[Month Start] ASC"));
     }
 }
 
 #[test]
 fn generate_keeps_row_and_local_evaluations_inside_the_iterator() {
     for op in ["GENERATE", "GENERATEALL"] {
-        for (inner, expected) in [
-            (
-                r#"ROW("N", [Net sales EUR])"#,
-                r#"CALCULATETABLE(ROW("N", [Net sales EUR]), KEEPFILTERS("#,
-            ),
-            (
-                r#"VAR n = [Net sales EUR] RETURN ROW("N", n, "Twice", n * 2)"#,
-                "VAR n = CALCULATE([Net sales EUR], KEEPFILTERS(",
-            ),
+        for inner in [
+            r#"ROW("N", [Net sales EUR])"#,
+            r#"VAR n = [Net sales EUR] RETURN ROW("N", n, "Twice", n * 2)"#,
         ] {
-            let query = format!("EVALUATE {op}(VALUES('Trend Date'[Year Month]), {inner})");
-            let [slicer, cross_filter] = trend_rewrites(&query);
-            for (dax, grain, sites) in [
-                (slicer, "VALUES('Trend Date'[Year Month])", 1),
-                (
-                    cross_filter,
-                    "CALCULATETABLE(VALUES('Trend Date'[Year Month]), KEEPFILTERS(__ix_f1))",
-                    2,
-                ),
-            ] {
-                assert!(
-                    dax.contains(&format!("EVALUATE {op}({grain}, {expected}")),
-                    "{dax}"
-                );
-                assert_eq!(sites, dax.matches("KEEPFILTERS(").count(), "{dax}");
-                if inner.starts_with("VAR") {
-                    assert!(dax.ends_with(r#"RETURN ROW("N", n, "Twice", n * 2))"#));
-                }
-            }
+            let iterator = format!("{op}(VALUES('Trend Date'[Year Month]), {inner})");
+            let [slicer, cross_filter] = trend_rewrites(&format!("EVALUATE {iterator}"));
+            assert_filtered_iterator(&iterator, ACCOUNT, &slicer);
+            assert_filtered_iterator(&iterator, MONTH, &cross_filter);
         }
+    }
+}
+
+#[test]
+fn generate_preserves_untransitioned_inner_expressions() {
+    for op in ["GENERATE", "GENERATEALL"] {
+        for inner in [
+            r#"ROW("N", COUNTROWS('Account'))"#,
+            r#"VAR n = COUNTROWS('Account') RETURN ROW("N", n)"#,
+            r#"ROW("N", COUNTROWS('Account'), "PerKey", CALCULATE(COUNTROWS('Account')))"#,
+            "VALUES('Account'[Account Type])",
+            "VAR types = VALUES('Account'[Account Type]) RETURN types",
+        ] {
+            let iterator = format!("{op}(VALUES('Account'[Key]), {inner})");
+            let selection = json!({"filters":[{"kind":"set", "column":account_type_field(), "values":["A","B"]}]});
+            let [dax] = check_and_rewrite(&format!("EVALUATE {iterator}"), [selection]);
+            assert_eq!(
+                format!(
+                    "DEFINE\nVAR __ix_f1 = TREATAS({{ \"A\", \"B\" }}, 'Account'[Account Type])\nEVALUATE CALCULATETABLE({iterator}, KEEPFILTERS(__ix_f1))"
+                ),
+                dax
+            );
+        }
+    }
+}
+
+#[test]
+fn generate_filters_an_earlier_table_used_only_by_an_inner_local() {
+    for op in ["GENERATE", "GENERATEALL"] {
+        let iterator = format!(
+            r#"{op}(VALUES('Account'[Key]), VAR n = COUNTROWS(typesG) RETURN ROW("N", n))"#
+        );
+        let types = "VALUES('Account'[Account Type])";
+        let query = format!("EVALUATE VAR typesG = {types} RETURN {iterator}");
+        let [dax] = check_and_rewrite(&query, [account_request()]);
+        assert_eq!(
+            format!(
+                "DEFINE\nVAR __ix_f1 = {ACCOUNT}\nEVALUATE VAR typesG = CALCULATETABLE({types}, KEEPFILTERS(__ix_f1)) RETURN CALCULATETABLE({iterator}, KEEPFILTERS(__ix_f1))"
+            ),
+            dax
+        );
     }
 }
 
@@ -94,20 +129,12 @@ fn generate_keeps_row_and_local_evaluations_inside_the_iterator() {
 fn generate_preserves_empty_and_many_row_inner_tables() {
     for op in ["GENERATE", "GENERATEALL"] {
         for predicate in ["FALSE()", "TRUE()"] {
-            let query = format!(
-                "EVALUATE {op}(VALUES('Trend Date'[Year Month]), FILTER(VALUES('Account'[Key]), {predicate}))"
+            let iterator = format!(
+                "{op}(VALUES('Trend Date'[Year Month]), FILTER(VALUES('Account'[Key]), {predicate}))"
             );
-            let [slicer, cross_filter] = trend_rewrites(&query);
-            assert!(slicer.contains(&format!(
-                "EVALUATE {op}(VALUES('Trend Date'[Year Month]), FILTER(CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS("
-            )), "{slicer}");
-            assert!(slicer.ends_with(&format!(", {predicate}))")));
-            assert!(cross_filter.contains(&format!(
-                "EVALUATE {op}(CALCULATETABLE(VALUES('Trend Date'[Year Month]), KEEPFILTERS("
-            )));
-            assert!(
-                cross_filter.ends_with(&format!(", FILTER(VALUES('Account'[Key]), {predicate}))"))
-            );
+            let [slicer, cross_filter] = trend_rewrites(&format!("EVALUATE {iterator}"));
+            assert_filtered_iterator(&iterator, ACCOUNT, &slicer);
+            assert_filtered_iterator(&iterator, MONTH, &cross_filter);
         }
     }
 }
@@ -122,39 +149,104 @@ fn generate_filters_both_topn_rankings_before_selection() {
         "\"A1\", IF(eastOnly, 0, 60), \"A2\", 40, \"B1\", IF(eastOnly, 0, 90), \"B2\", 20))\n"
     );
     let ranks = concat!(
-        "EVALUATE GENERATE(",
+        "GENERATE(",
         "TOPN(1, VALUES('Product Type'[Type]), [Score], DESC), ",
         "TOPN(1, VALUES('Products'[Product Name]), [Score], DESC))"
     );
     let request = json!({"filters": [{"kind":"set", "column":{"table":"Regions","column":"System"}, "values":["east"]}]});
-    let [dax] = check_and_rewrite(&format!("{scores}{ranks}"), [request]);
-    assert!(
-        dax.contains(r#"VAR __ix_f1 = TREATAS({ "east" }, 'Regions'[System])"#),
-        "{dax}"
-    );
-    assert!(
-        dax.ends_with(&ranks.replace("[Score]", "CALCULATE([Score], KEEPFILTERS(__ix_f1))")),
-        "{dax}"
+    let [dax] = check_and_rewrite(&format!("{scores}EVALUATE {ranks}"), [request]);
+    assert_filtered_iterator(
+        ranks,
+        r#"TREATAS({ "east" }, 'Regions'[System])"#,
+        dax.strip_prefix(scores).unwrap(),
     );
 }
 
 #[test]
-fn generate_reuses_a_shared_table_and_preserves_local_resets() {
-    let query = concat!(
-        "EVALUATE VAR keysG = VALUES('Account'[Key]) ",
-        "VAR pairs = GENERATE(SELECTCOLUMNS(keysG, \"K\", 'Account'[Key]), ",
-        "VAR n = CALCULATE([Net sales EUR], REMOVEFILTERS('Account')) RETURN ROW(\"N\", n, \"Count\", COUNTROWS(keysG))) ",
-        "RETURN ADDCOLUMNS(pairs, \"Total\", [Net sales EUR])"
+fn generate_preserves_untransitioned_ranks_in_earlier_topn() {
+    let top = "TOPN(1, VALUES('Account'[Key]), COUNTROWS('Invoices'), DESC)";
+    for op in ["GENERATE", "GENERATEALL"] {
+        let iterator = format!(r#"{op}(winners, ROW("N", 1))"#);
+        let query = format!("EVALUATE VAR winners = {top} RETURN {iterator}");
+        let [dax] = check_and_rewrite(&query, [account_request()]);
+        assert_eq!(
+            format!(
+                "EVALUATE VAR winners = CALCULATETABLE({top}, KEEPFILTERS({ACCOUNT})) RETURN {iterator}"
+            ),
+            dax
+        );
+    }
+}
+
+#[test]
+fn generate_keeps_nonvisual_targets_in_both_summaries() {
+    let mut request = account_request();
+    request["filters"][0]["mode"] = json!("nonVisual");
+    let query = "EVALUATE VAR keysG = SUMMARIZECOLUMNS('Account'[Key]) RETURN GENERATE(keysG, SUMMARIZECOLUMNS('Account'[Account Type]))";
+    let [dax] = check_and_rewrite(query, [request]);
+    assert_eq!(2, dax.matches("NONVISUAL(").count(), "{dax}");
+    assert!(
+        dax.contains("SUMMARIZECOLUMNS('Account'[Key], NONVISUAL("),
+        "{dax}"
     );
-    let [dax] = check_and_rewrite(query, [account_request()]);
+    assert!(
+        dax.contains("SUMMARIZECOLUMNS('Account'[Account Type], NONVISUAL("),
+        "{dax}"
+    );
+    assert!(!dax.contains("CALCULATETABLE("), "{dax}");
+}
+
+#[test]
+fn scalar_generate_does_not_change_reset_placement_for_a_shared_input() {
+    let schema = schema_value();
+    for source in ["keysG", "GENERATE(keysG, VALUES('Trend Date'[Year Month]))"] {
+        let query = format!(
+            r#"EVALUATE VAR keysG = CALCULATETABLE(VALUES('Account'[Key]), REMOVEFILTERS('Account')) RETURN ADDCOLUMNS(keysG, "S", [Net sales EUR], "Pairs", COUNTROWS({source}))"#
+        );
+        let result = success(&query, &account_request(), Some(&schema));
+        let dax = result["dax"].as_str().unwrap();
+        assert!(dax.contains("VAR keysG = CALCULATETABLE(VALUES('Account'[Key]), REMOVEFILTERS('Account'), KEEPFILTERS(__ix_f1))"), "{dax}");
+    }
+}
+
+#[test]
+fn generate_filters_shared_projections_regardless_of_operand_order() {
+    let projection = r#"SELECTCOLUMNS(VALUES('Products'[Key]), "K", 'Products'[Key], "Flag", ISFILTERED('Account'[Account Type]))"#;
+    let count = r#"ROW("N", COUNTROWS(keysG))"#;
+    for op in ["GENERATE", "GENERATEALL"] {
+        for rows in ["keysG", r#"ADDCOLUMNS(keysG, "Extra", 1)"#] {
+            for (outer, inner) in [(count, rows), (rows, count)] {
+                let iterator = format!("{op}({outer}, {inner})");
+                let query = format!("EVALUATE VAR keysG = {projection} RETURN {iterator}");
+                let [dax] = check_and_rewrite(&query, [account_request()]);
+                assert_eq!(
+                    format!(
+                        "DEFINE\nVAR __ix_f1 = {ACCOUNT}\nEVALUATE VAR keysG = CALCULATETABLE({projection}, KEEPFILTERS(__ix_f1)) RETURN CALCULATETABLE({iterator}, KEEPFILTERS(__ix_f1))"
+                    ),
+                    dax
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn generate_reuses_a_shared_table_and_preserves_local_resets() {
+    let pairs = concat!(
+        "GENERATE(SELECTCOLUMNS(keysG, \"K\", 'Account'[Key]), ",
+        "VAR n = CALCULATE([Net sales EUR], REMOVEFILTERS('Account')) RETURN ROW(\"N\", n, \"Count\", COUNTROWS(keysG)))"
+    );
+    let total = r#"ADDCOLUMNS(pairs, "Total", [Net sales EUR])"#;
+    let query =
+        format!("EVALUATE VAR keysG = VALUES('Account'[Key]) VAR pairs = {pairs} RETURN {total}");
+    let [dax] = check_and_rewrite(&query, [account_request()]);
     assert_eq!(
         1,
         dax.matches("CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(")
             .count(),
         "{dax}"
     );
-    assert!(dax.contains("VAR pairs = GENERATE(SELECTCOLUMNS(keysG, \"K\", 'Account'[Key]), VAR n = CALCULATE(CALCULATE([Net sales EUR], REMOVEFILTERS('Account')), KEEPFILTERS(__ix_f1)) RETURN CALCULATETABLE(ROW("), "{dax}");
-    assert!(dax.contains("COUNTROWS(keysG)"));
+    assert!(dax.ends_with(&format!("VAR pairs = CALCULATETABLE({pairs}, KEEPFILTERS(__ix_f1)) RETURN CALCULATETABLE({total}, KEEPFILTERS(__ix_f1))")), "{dax}");
 }
 
 #[test]
@@ -165,8 +257,7 @@ fn nested_generate_preserves_the_reset_and_the_outer_row_reference() {
         "ROW(\"Month\", 'Trend Date'[Year Month], \"Sales\", [Net sales EUR])))"
     );
     let [dax] = check_and_rewrite(query, [account_request()]);
-    assert!(dax.contains("GENERATEALL(CALCULATETABLE(CALCULATETABLE(VALUES('Account'[Key]), REMOVEFILTERS('Account')), KEEPFILTERS(__ix_f1)), "), "{dax}");
-    assert!(dax.ends_with("CALCULATETABLE(ROW(\"Month\", 'Trend Date'[Year Month], \"Sales\", [Net sales EUR]), KEEPFILTERS(__ix_f1))))"), "{dax}");
+    assert_filtered_iterator(query.strip_prefix("EVALUATE ").unwrap(), ACCOUNT, &dax);
 }
 
 #[test]
@@ -175,6 +266,7 @@ fn generate_refuses_unsupported_arguments_and_paired_highlights() {
     for args in [
         r#"UNION(Invoices, Invoices), ROW("N", [Net sales EUR])"#,
         r#"ROW("N", [Net sales EUR]), UNION(Invoices, Invoices)"#,
+        "VALUES('Account'[Key]),\n-- @dax-interact: ignore-filters\nVALUES('Account'[Account Type])",
     ] {
         let query = format!("EVALUATE GENERATE({args})");
         let analysis = run_analyze(&query, None, Some(&schema));

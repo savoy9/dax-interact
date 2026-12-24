@@ -86,6 +86,7 @@ struct AnalysisState {
     ambiguous: bool,
     visited: HashSet<(usize, bool, bool)>,
     materialized_inputs: HashSet<Id>,
+    iterator_scopes: HashSet<Id>,
     count_only_expressions: HashSet<Span>,
     top_count_variables: HashMap<usize, bool>,
     required_scalars: HashSet<usize>,
@@ -533,11 +534,6 @@ impl Plan {
                 }
                 CallExpression => match self.ast.function(n) {
                     "FILTER" if self.bound_row_source(n) => self.mark_materialized_input(n),
-                    "GENERATE" | "GENERATEALL" => {
-                        for arg in self.ast.args(n) {
-                            self.mark_materialized_input(self.resolve_input(arg));
-                        }
-                    }
                     "REMOVEFILTERS" | "ALL" => resets.push(n),
                     "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
                     | "GROUPBY" | "DATATABLE" => self
@@ -557,7 +553,7 @@ impl Plan {
         resets
     }
 
-    // Find independent evaluation sites before a shared source is visited via another consumer.
+    // Follow the table input through wrappers, not their scalar expressions.
     fn mark_materialized_input(&mut self, mut input: Id) {
         let mut filter_source = false;
         loop {
@@ -1595,7 +1591,43 @@ impl Plan {
 }
 
 impl Plan {
+    fn register_iterator_scope(&mut self, node: Id) {
+        if !self.state.iterator_scopes.insert(node) {
+            return;
+        }
+        if self.has_hints
+            && self
+                .ast
+                .descendants(node)
+                .iter()
+                .any(|&n| !self.hint(n).is_empty())
+        {
+            self.ambiguous(node);
+        }
+        self.sites.push(Site::new(
+            node,
+            "table",
+            self.evaluates(node),
+            self.tables(node),
+            false,
+        ));
+    }
+
     fn finish_sites(&mut self) {
+        // CALCULATE inside an iterator would transition the current row.
+        // Inline sites (including late-registered locals) inherit the iterator's
+        // context; VARs materialized outside it still need their own sites.
+        if !self.state.iterator_scopes.is_empty() {
+            self.sites.retain(|site| {
+                // Grouping filters (including NONVISUAL) go in the summary itself.
+                site.kind == "SUMMARIZECOLUMNS"
+                    || !self
+                        .ast
+                        .ancestors(site.node)
+                        .iter()
+                        .any(|a| self.state.iterator_scopes.contains(a))
+            });
+        }
         for i in 0..self.sites.len() {
             let node = self.sites[i].node;
             match self.sites[i].kind.as_str() {
@@ -2167,10 +2199,36 @@ impl Plan {
                 return;
             }
             "GENERATE" | "GENERATEALL" if args.len() == 2 && !forced => {
+                // Either operand can reach a shared definition first.
+                for &input in &args {
+                    self.mark_materialized_input(self.resolve_input(input));
+                }
+                let dependencies = self.active_dependencies(e);
+                for dep in &dependencies {
+                    let source = self.resolve_input(dep.expression);
+                    if self.ast.function(source) == "SELECTCOLUMNS" {
+                        self.state.materialized_inputs.insert(source);
+                    }
+                }
                 // Neither operand is the output projection or a cap on the combined rows.
                 for input in args {
                     self.mark_grain(input, Some(e));
                     self.visit(input, false, "", false);
+                }
+                self.register_iterator_scope(e);
+                // Earlier TOPN definitions run outside this iterator. Filter
+                // before ranking there too, not inside the ranking row context.
+                for dep in dependencies {
+                    for n in self.nodes(dep.expression) {
+                        if self.ast.function(n) == "TOPN"
+                            && self
+                                .state
+                                .visited
+                                .contains(&(self.ast.span(n).start, false, false))
+                        {
+                            self.register_iterator_scope(n);
+                        }
+                    }
                 }
                 return;
             }
