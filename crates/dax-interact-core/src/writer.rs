@@ -18,7 +18,7 @@ pub(crate) struct Writer<'a, 'b> {
     pub intersected: HashSet<usize>,
     hoisted: IndexMap<String, String>,
     pub injected: usize,
-    pub ranking_filters: Vec<String>,
+    pub ranking_filters: Vec<(String, Vec<Span>)>,
     pub pending: HashSet<String>,
     pub deferred: HashMap<usize, Vec<(Site, Value, String)>>,
     pub key_types: Vec<Option<String>>,
@@ -146,7 +146,9 @@ impl<'a, 'b> Writer<'a, 'b> {
     pub fn inject(&mut self, filters: &[Filter], highlights: &[Filter]) -> Result<(), Refusal> {
         let plan = self.plan;
         let ast = &plan.ast;
-        let dynamic = !list(&self.request["orderBy"]).is_empty();
+        let order = list(&self.request["orderBy"]);
+        let dynamic = !order.is_empty();
+        let ranks = plan.reset_ranks(order);
         let forced = plan.sites.iter().any(|s| s.forced);
         let sites = if dynamic {
             &plan.dynamic_sort_sites
@@ -180,12 +182,12 @@ impl<'a, 'b> Writer<'a, 'b> {
                 })
             };
             let unknown = plan.model.schema.is_null();
-            // A materialized FILTER sees context before its own modifiers. A later
-            // reset cannot change VARs declared outside the calculation's input.
+            // Match each selection after all local sites are known. A reset cannot
+            // change VARs declared outside the calculation's input.
             let resets = if forced || highlight || mode == "nonVisual" {
                 HashMap::new()
             } else {
-                plan.bound_resets_for(&fields)
+                plan.placement_resets_for(&fields, &ranks)
             };
             let mut targets: Vec<_> = sites
                 .iter()
@@ -276,7 +278,8 @@ impl<'a, 'b> Writer<'a, 'b> {
             let can_rank = dynamic && mode == "keepFilters";
             let applied = filter.apply(&expr);
             if can_rank {
-                self.ranking_filters.push(applied.clone());
+                self.ranking_filters
+                    .push((applied.clone(), resets.values().copied().collect()));
             }
             let mut used = false;
             for t in targets {
