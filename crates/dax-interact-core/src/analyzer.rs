@@ -86,6 +86,7 @@ struct AnalysisState {
     ambiguous: bool,
     visited: HashSet<(usize, bool, bool)>,
     materialized_inputs: HashSet<Id>,
+    iterator_scopes: HashSet<Id>,
     count_only_expressions: HashSet<Span>,
     top_count_variables: HashMap<usize, bool>,
     required_scalars: HashSet<usize>,
@@ -532,21 +533,7 @@ impl Plan {
                     }
                 }
                 CallExpression => match self.ast.function(n) {
-                    "FILTER" if self.bound_row_source(n) => {
-                        // A shared source may be visited through another consumer first.
-                        let mut input = n;
-                        while self.state.materialized_inputs.insert(input) {
-                            let args = self.ast.args(input);
-                            let table = match self.ast.function(input) {
-                                "TOPN" => args.get(1),
-                                "FILTER" | "CALCULATETABLE" | "SELECTCOLUMNS" | "ADDCOLUMNS"
-                                | "DISTINCT" | "SUMMARIZE" => args.first(),
-                                _ => None,
-                            };
-                            let Some(&table) = table else { break };
-                            input = self.resolve_input(table);
-                        }
-                    }
+                    "FILTER" if self.bound_row_source(n) => self.mark_materialized_input(n),
                     "REMOVEFILTERS" | "ALL" => resets.push(n),
                     "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
                     | "GROUPBY" | "DATATABLE" => self
@@ -564,6 +551,31 @@ impl Plan {
             }
         }
         resets
+    }
+
+    // Follow the table input through wrappers, not their scalar expressions.
+    fn mark_materialized_input(&mut self, mut input: Id) {
+        let mut filter_source = false;
+        loop {
+            let kind = self.ast.function(input);
+            // These operators already supply context to their inline input.
+            if !filter_source && matches!(kind, "ADDCOLUMNS" | "DISTINCT" | "SUMMARIZE") {
+                break;
+            }
+            if !self.state.materialized_inputs.insert(input) && !filter_source {
+                break;
+            }
+            filter_source |= kind == "FILTER";
+            let args = self.ast.args(input);
+            let table = match kind {
+                "TOPN" => args.get(1),
+                "FILTER" | "CALCULATETABLE" | "SELECTCOLUMNS" | "ADDCOLUMNS" | "DISTINCT"
+                | "SUMMARIZE" => args.first(),
+                _ => None,
+            };
+            let Some(&table) = table else { break };
+            input = self.resolve_input(table);
+        }
     }
 
     fn diagnose_resets(&mut self, resets: Vec<Id>) {
@@ -902,8 +914,10 @@ impl Plan {
                 .ancestors(n)
                 .into_iter()
                 .find(|&a| self.ast.kind(a) == CallExpression)
-                .is_some_and(|a| {
-                    self.ast.function(a) == "CALCULATETABLE" && self.ast.args(a).first() == Some(&n)
+                .is_some_and(|a| match self.ast.function(a) {
+                    "CALCULATETABLE" => self.ast.args(a).first() == Some(&n),
+                    "GENERATE" | "GENERATEALL" => self.ast.args(a).contains(&n),
+                    _ => false,
                 })
     }
 
@@ -1577,7 +1591,43 @@ impl Plan {
 }
 
 impl Plan {
+    fn register_iterator_scope(&mut self, node: Id) {
+        if !self.state.iterator_scopes.insert(node) {
+            return;
+        }
+        if self.has_hints
+            && self
+                .ast
+                .descendants(node)
+                .iter()
+                .any(|&n| !self.hint(n).is_empty())
+        {
+            self.ambiguous(node);
+        }
+        self.sites.push(Site::new(
+            node,
+            "table",
+            self.evaluates(node),
+            self.tables(node),
+            false,
+        ));
+    }
+
     fn finish_sites(&mut self) {
+        // CALCULATE inside an iterator would transition the current row.
+        // Inline sites (including late-registered locals) inherit the iterator's
+        // context; VARs materialized outside it still need their own sites.
+        if !self.state.iterator_scopes.is_empty() {
+            self.sites.retain(|site| {
+                // Grouping filters (including NONVISUAL) go in the summary itself.
+                site.kind == "SUMMARIZECOLUMNS"
+                    || !self
+                        .ast
+                        .ancestors(site.node)
+                        .iter()
+                        .any(|a| self.state.iterator_scopes.contains(a))
+            });
+        }
         for i in 0..self.sites.len() {
             let node = self.sites[i].node;
             match self.sites[i].kind.as_str() {
@@ -1870,6 +1920,8 @@ impl Plan {
                 | "SUMMARIZECOLUMNS"
                 | "SUMMARIZE"
                 | "ROW"
+                | "GENERATE"
+                | "GENERATEALL"
                 | "NATURALLEFTOUTERJOIN"
                 | "NATURALINNERJOIN"
                 | "ADDMISSINGITEMS"
@@ -2142,6 +2194,40 @@ impl Plan {
                     if self.rank_evaluates(rank, e) {
                         self.sites
                             .push(Site::new(rank, "ranking", true, vec![], forced));
+                    }
+                }
+                return;
+            }
+            "GENERATE" | "GENERATEALL" if args.len() == 2 && !forced => {
+                // Either operand can reach a shared definition first.
+                for &input in &args {
+                    self.mark_materialized_input(self.resolve_input(input));
+                }
+                let dependencies = self.active_dependencies(e);
+                for dep in &dependencies {
+                    let source = self.resolve_input(dep.expression);
+                    if self.ast.function(source) == "SELECTCOLUMNS" {
+                        self.state.materialized_inputs.insert(source);
+                    }
+                }
+                // Neither operand is the output projection or a cap on the combined rows.
+                for input in args {
+                    self.mark_grain(input, Some(e));
+                    self.visit(input, false, "", false);
+                }
+                self.register_iterator_scope(e);
+                // Earlier TOPN definitions run outside this iterator. Filter
+                // before ranking there too, not inside the ranking row context.
+                for dep in dependencies {
+                    for n in self.nodes(dep.expression) {
+                        if self.ast.function(n) == "TOPN"
+                            && self
+                                .state
+                                .visited
+                                .contains(&(self.ast.span(n).start, false, false))
+                        {
+                            self.register_iterator_scope(n);
+                        }
                     }
                 }
                 return;
@@ -2428,6 +2514,8 @@ impl Plan {
             || matches!(
                 self.ast.function(value),
                 "TOPN"
+                    | "GENERATE"
+                    | "GENERATEALL"
                     | "NATURALLEFTOUTERJOIN"
                     | "NATURALINNERJOIN"
                     | "ADDMISSINGITEMS"
@@ -2980,6 +3068,8 @@ fn table_function(name: &str) -> bool {
                 | "TOPN"
                 | "FILTER"
                 | "TREATAS"
+                | "GENERATE"
+                | "GENERATEALL"
                 | "ADDMISSINGITEMS"
                 | "NATURALLEFTOUTERJOIN"
                 | "NATURALINNERJOIN"
