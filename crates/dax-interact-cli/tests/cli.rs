@@ -26,6 +26,88 @@ fn json_output(args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn init_discovers_local_inputs_without_assigning_models_or_overwriting_settings() {
+    let dir = env::temp_dir().join(format!("dax-init-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let config = dir.join("dax-interact.config.json");
+    let app = dir.join("app.ts");
+    fs::write(&app, "const query = 'EVALUATE @Missing';").unwrap();
+    let (empty, _) = run(&dir, &["init"], 0);
+    assert!(empty.contains("No .dax") && empty.contains("No model snapshot"));
+    assert!(run(&dir, &["check"], 2).1.contains("No .dax"));
+
+    let settings = r#"{"strict":true}"#;
+    fs::write(&config, settings).unwrap();
+    for args in [
+        &["init"][..],
+        &["init", "--force", "--force"],
+        &["init", "--unknown"],
+    ] {
+        assert!(run(&dir, args, 2).0.is_empty());
+        assert_eq!(fs::read_to_string(&config).unwrap(), settings);
+    }
+    let dax = r#"EVALUATE ROW("Value", 1)"#;
+    fs::write(dir.join("q.dax"), dax).unwrap();
+    fs::copy(
+        Path::new(FIXTURES).join("schema.json"),
+        dir.join("schema.json"),
+    )
+    .unwrap();
+    let force = ["init", "--force"];
+    let (simple, _) = run(&dir, &force, 0);
+    assert!(simple.contains("Named model: schema.json"));
+    let raw = fs::read_to_string(&config).unwrap();
+    let resolved =
+        dax_interact_core::resolve_project(&raw, &["q.dax".into()], false, cfg!(windows)).unwrap();
+    assert!(resolved[0].schema.is_none() && resolved[0].config.is_none());
+    assert_eq!(run(&dir, &force, 0).0, simple);
+    assert_eq!(fs::read_to_string(&config).unwrap(), raw);
+    run(&dir, &["check"], 0);
+
+    for folder in [
+        "models",
+        "queries",
+        "queries/node_modules",
+        ".schema/models/id",
+    ] {
+        fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    fs::copy(dir.join("schema.json"), dir.join("models/other.json")).unwrap();
+    fs::write(dir.join("models/incomplete.json"), "{}").unwrap();
+    fs::write(dir.join(".schema/models/id/model.sqlite"), "not opened").unwrap();
+    fs::write(dir.join("queries/b.dax"), dax).unwrap();
+    fs::write(
+        dir.join("queries/node_modules/ignored.dax"),
+        "EVALUATE @Missing",
+    )
+    .unwrap();
+    let (multi, _) = run(&dir, &force, 0);
+    assert!(multi.contains("Query: q.dax\nQuery: queries/b.dax") && !multi.contains("ignored"));
+    assert!(
+        multi.contains("Skipped models/incomplete.json")
+            && multi.contains("schema import --catalog")
+    );
+    let raw = fs::read_to_string(&config).unwrap();
+    let project: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        project["models"],
+        json!({
+            "schema.json": {"schema": "schema.json"},
+            "models/other.json": {"schema": "models/other.json"}
+        })
+    );
+    assert!(project.get("schema").is_none() && project.get("queries").is_none());
+    let result: Value = serde_json::from_str(&run(&dir, &["check", "--json"], 0).0).unwrap();
+    assert_eq!(result.as_array().unwrap().len(), 2);
+    assert_eq!(
+        fs::read_to_string(&app).unwrap(),
+        "const query = 'EVALUATE @Missing';"
+    );
+    assert_eq!(fs::read_to_string(dir.join("q.dax")).unwrap(), dax);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn schema_import_validates_before_replacing_a_snapshot() {
     let dir = env::temp_dir().join(format!("dax-import-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();

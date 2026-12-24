@@ -1,10 +1,92 @@
 use dax_interact_core::{ProjectQuery, resolve_project};
 use std::{
+    collections::BTreeMap,
     env, fs,
+    io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
 };
 
 const CONFIG: &str = "dax-interact.config.json";
+
+#[derive(Default)]
+struct Inventory {
+    queries: Vec<String>,
+    snapshots: BTreeMap<String, String>,
+    catalogs: Vec<String>,
+}
+
+impl Inventory {
+    // Unlike check, initialization must not follow links out of the project.
+    fn scan(&mut self, root: &Path, dir: &Path) -> std::io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            let name = if cfg!(windows) {
+                entry.file_name().to_string_lossy().to_ascii_lowercase()
+            } else {
+                entry.file_name().to_string_lossy().into_owned()
+            };
+            if kind.is_dir() {
+                if !matches!(name.as_str(), ".git" | "node_modules" | "dist" | "target") {
+                    self.scan(root, &path)?;
+                }
+            } else if kind.is_file() {
+                let file = relative(root, &path);
+                if name.ends_with(".dax") && name != ".dax" {
+                    self.queries.push(file);
+                } else if name == "model.sqlite" {
+                    self.catalogs.push(file);
+                } else if name == "schema.json"
+                    || name.ends_with("-schema.json")
+                    || name.ends_with(".schema.json")
+                    || name.ends_with(".json") && file.split('/').any(|s| s == "models")
+                {
+                    self.snapshots.insert(file, fs::read_to_string(path)?);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn init(mut args: impl Iterator<Item = String>) -> Result<u8, String> {
+    let force = match args.next().as_deref() {
+        None => false,
+        Some("--force") if args.next().is_none() => true,
+        _ => return Err("Usage: dax-interact init [--force]".into()),
+    };
+    let config = Path::new(CONFIG);
+    match fs::symlink_metadata(config) {
+        Ok(meta) if !meta.is_file() => return Err(format!("{CONFIG} is not a regular file.")),
+        Ok(_) if !force => {
+            return Err(format!(
+                "{CONFIG} already exists. Use --force to replace it."
+            ));
+        }
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(format!("{CONFIG}: {e}")),
+        _ => {}
+    }
+    let root = env::current_dir().map_err(|e| e.to_string())?;
+    let mut files = Inventory::default();
+    files
+        .scan(&root, &root)
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let (contents, report) = dax_interact_core::init_project(
+        files.queries,
+        files.snapshots,
+        files.catalogs,
+        cfg!(windows),
+    )?;
+    if force {
+        super::schema::publish(config, &contents)
+    } else {
+        fs::File::create_new(config).and_then(|mut file| file.write_all(contents.as_bytes()))
+    }
+    .map_err(|e| format!("{CONFIG}: {e}"))?;
+    println!("{report}");
+    Ok(0)
+}
 
 fn discover(cwd: &Path) -> Result<Option<PathBuf>, String> {
     for dir in cwd.ancestors() {
