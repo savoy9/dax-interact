@@ -166,6 +166,8 @@ impl Plan {
                     let arg = ast.unwrap(*arg);
                     if let Some(c) = self.group_column(arg) {
                         shape.columns.push(c);
+                    } else if ast.kind(arg) == VariationExpression {
+                        shape.complete = false;
                     } else if ast.function(arg) == "ROLLUPADDISSUBTOTAL" {
                         for pair in ast.args(arg).windows(2).filter(|p| ast.is_label(p[1])) {
                             let group = pair[0];
@@ -326,7 +328,7 @@ impl Plan {
         for id in self.nodes(expr) {
             match ast.kind(id) {
                 QualifiedName => {}
-                BracketedName if self.parent_kind(id) != Some(QualifiedName) => {}
+                BracketedName if ast.is_unqualified_member(id) => {}
                 IdentifierName if self.is_reference(id) => return c,
                 QuotedName if self.parent_kind(id) != Some(QualifiedName) => return c,
                 CallExpression if table_function(ast.function(id)) => return c,
