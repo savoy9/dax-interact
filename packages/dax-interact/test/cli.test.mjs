@@ -373,6 +373,7 @@ test("strict Node, native and Vite checks agree on filter resets", async t => {
     [`EVALUATE ROW("Share", DIVIDE([Net sales EUR], CALCULATE([Net sales EUR], REMOVEFILTERS('Customers'))))`, 0],
     [`EVALUATE ROW("Rank", RANKX(ALL('Customers'[Key]), [Net sales EUR]))`, 0],
     [`EVALUATE ROW("Selected", CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key])))`, 0],
+    [`EVALUATE ROW("N", COUNTROWS(ALLSELECTED('Account'[Key])))`, 1],
     [`EVALUATE ROW("Rank", RANKX(ALLNOBLANKROW('Account'[Key]), [Net sales EUR]))`, 0],
     [`EVALUATE ROW("Total", CALCULATE([Net sales EUR], ALLEXCEPT('Account', 'Account'[Key])))`, 1],
     [`EVALUATE ROW("Total", CALCULATE([Net sales EUR], ALLCROSSFILTERED('Invoices')))`, 1],

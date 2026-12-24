@@ -146,7 +146,7 @@
   {
     "code": "DAXR3010_FILTER_RESET",
     "severity": "warning",
-    "cause": "ALL, REMOVEFILTERS, ALLEXCEPT, ALLNOBLANKROW or ALLCROSSFILTERED can clear interaction filters. ALLSELECTED can also restore a wider set of rows inside an iterator.",
+    "cause": "ALL, REMOVEFILTERS, ALLEXCEPT, ALLNOBLANKROW or ALLCROSSFILTERED can clear interaction filters. ALLSELECTED can ignore cross-filters when returning column values or restore a wider selection inside an iterator.",
     "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", COUNTROWS(ALL('Item')))"},
     "fix": "Count rows of 'Item' directly if the displayed count should respond to the selection.",
     "escapeHatch": "For an intentional comparison, isolate the reset in the denominator and verify the filtered numerator. Placement hints do not suppress this warning."

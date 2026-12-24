@@ -49,6 +49,16 @@ pub(crate) struct Variable {
     pub expression: Id,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ResetRole {
+    Modifier,
+    Table,
+    // Unshadowed ALLSELECTED(column) ignores cross-filters when materialized,
+    // but applying its values back to the column leaves those filters in place.
+    SelectedColumn,
+    Scalar,
+}
+
 pub(crate) struct Plan {
     pub ast: Ast,
     pub model: Model,
@@ -583,12 +593,18 @@ impl Plan {
         for reset in resets {
             let function = self.ast.function(reset);
             let args = self.ast.args(reset);
-            let can_clear = match function {
-                "ALLSELECTED" => self.wider_selection(reset, &args),
-                "ALLEXCEPT" => !self.preserves_all_fields(reset, &args),
-                _ => true,
+            let role = match function {
+                "ALLSELECTED" => {
+                    let Some(role) = self.selection_role(reset, &args) else {
+                        continue;
+                    };
+                    role
+                }
+                "ALLEXCEPT" if self.preserves_all_fields(reset, &args) => continue,
+                "ALL" | "ALLEXCEPT" | "ALLNOBLANKROW" if !args.is_empty() => ResetRole::Table,
+                _ => ResetRole::Modifier,
             };
-            if !can_clear || self.scoped_reset(reset) {
+            if self.scoped_reset(reset, role) {
                 continue;
             }
             let names = |args: &[Id]| {
@@ -647,32 +663,44 @@ impl Plan {
             })
     }
 
-    // ALLSELECTED normally restores the external selection. An iterator over
-    // unfiltered rows can instead supply a wider shadow context for its columns.
-    fn wider_selection(&self, reset: Id, selected: &[Id]) -> bool {
+    fn iterator_input(&self, call: Id, reset: Id) -> Option<Id> {
         let ast = &self.ast;
+        let function = ast.function(call);
+        if function.is_empty() {
+            return None;
+        }
+        let mut slots = ast.tree.argument_slots(ast::node(call));
+        let input = slots.nth(usize::from(function == "TOPN"))??;
+        // Count omitted slots too: CONCATENATEX can omit the delimiter before
+        // a per-row order expression. RANKX value and PERCENTILEX K are scalars.
+        let offset = slots
+            .position(|arg| arg.is_some_and(|a| ast.span(a.index()).contains(ast.span(reset))))?;
+        let per_row = match function {
+            "ADDCOLUMNS" | "SELECTCOLUMNS" => offset % 2 == 1,
+            "CONCATENATEX" | "TOPN" => offset % 2 == 0,
+            "FILTER" | "GENERATE" | "GENERATEALL" | "RANKX" | "SUMX" | "COUNTX" | "COUNTAX"
+            | "AVERAGEX" | "MINX" | "MAXX" | "PRODUCTX" | "MEDIANX" | "STDEVX.S" | "STDEVX.P"
+            | "VARX.S" | "VARX.P" | "PERCENTILEX.INC" | "PERCENTILEX.EXC" => offset == 0,
+            _ => false,
+        };
+        per_row.then_some(input.index())
+    }
+
+    // Walk from the innermost iterator out. Only the first shadow for each
+    // column applies, even when it preserves the current selection.
+    fn selection_role(&self, reset: Id, selected: &[Id]) -> Option<ResetRole> {
+        let ast = &self.ast;
+        let covers = |scope: Id, target: Id| {
+            eq(ast.name(scope), ast.name(target))
+                && self
+                    .qualified(scope)
+                    .is_none_or(|(_, a)| self.qualified(target).is_some_and(|(_, b)| eq(a, b)))
+        };
+        let mut preserved = Vec::new();
         for call in ast.ancestors(reset) {
-            let function = ast.function(call);
-            let input_index = match function {
-                "TOPN" => 1,
-                "ADDCOLUMNS" | "SELECTCOLUMNS" | "FILTER" | "GENERATE" | "GENERATEALL"
-                | "RANKX" => 0,
-                _ if aggregate(function) => 0,
-                _ => continue,
-            };
-            let args = ast.args(call);
-            let Some(&input) = args.get(input_index) else {
+            let Some(input) = self.iterator_input(call, reset) else {
                 continue;
             };
-            // RANKX evaluates its optional current value outside the iteration.
-            if ast.span(reset).start < ast.span(input).end
-                || function == "RANKX"
-                    && !args
-                        .get(1)
-                        .is_some_and(|&a| ast.span(a).contains(ast.span(reset)))
-            {
-                continue;
-            }
             let mut source = self.resolve_input(input);
             let mut seen = HashSet::new();
             while seen.insert(source) {
@@ -688,6 +716,18 @@ impl Plan {
             }
             let args = ast.args(source);
             let columns = match ast.function(source) {
+                "VALUES" => {
+                    preserved.extend_from_slice(&args);
+                    continue;
+                }
+                "" if matches!(
+                    ast.kind(source),
+                    QuotedName | IdentifierName | QualifiedName
+                ) =>
+                {
+                    preserved.push(source);
+                    continue;
+                }
                 "ALL" | "ALLNOBLANKROW" => args.as_slice(),
                 "TREATAS"
                     if args.first().is_some_and(|&a| {
@@ -698,44 +738,39 @@ impl Plan {
                 }
                 _ => continue,
             };
-            if selected.is_empty()
-                || selected.iter().any(|&target| {
-                    columns.iter().any(|&column| {
-                        eq(ast.name(column), ast.name(target))
-                            && match (self.qualified(column), self.qualified(target)) {
-                                (Some((_, a)), Some((_, b))) => eq(a, b),
-                                _ => true,
-                            }
-                    })
-                })
-            {
-                return true;
+            for &column in columns {
+                if preserved.iter().any(|&p| covers(p, column)) {
+                    continue;
+                }
+                if selected.is_empty() {
+                    return Some(ResetRole::Modifier);
+                }
+                if selected.iter().any(|&target| {
+                    covers(target, column)
+                        || covers(column, target) && !preserved.iter().any(|&p| covers(p, target))
+                }) {
+                    return Some(ResetRole::Table);
+                }
             }
         }
-        false
+        // Multiple columns are a projection of ALLSELECTED(table).
+        match selected {
+            &[target]
+                if self.qualified(target).is_some()
+                    && !preserved.iter().any(|&p| covers(p, target)) =>
+            {
+                Some(ResetRole::SelectedColumn)
+            }
+            _ => None,
+        }
     }
 
     // Follow the reset's result, not arbitrary descendants of a filter or denominator.
     // A shared VAR is safe only when every consumer has a recognized role.
-    fn scoped_reset(&self, reset: Id) -> bool {
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        enum Role {
-            Modifier,
-            Table,
-            Scalar,
-        }
-        use Role::*;
+    fn scoped_reset(&self, reset: Id, role: ResetRole) -> bool {
+        use ResetRole::*;
 
         let ast = &self.ast;
-        let role = if matches!(
-            ast.function(reset),
-            "ALL" | "ALLEXCEPT" | "ALLNOBLANKROW" | "ALLSELECTED"
-        ) && !ast.args(reset).is_empty()
-        {
-            Table
-        } else {
-            Modifier
-        };
         let mut pending = vec![(reset, role)];
         let mut seen = HashSet::new();
         while let Some((node, role)) = pending.pop() {
@@ -771,17 +806,37 @@ impl Plan {
             };
             let args = ast.args(call);
             match (role, ast.function(call)) {
-                (Table, "SUMMARIZECOLUMNS" | "ADDMISSINGITEMS")
+                (Table | SelectedColumn, "SUMMARIZECOLUMNS" | "ADDMISSINGITEMS")
                     if parameters::is_filter_argument(ast, expr)
                         && self.intersects_reset(call, expr, reset) => {}
-                (Table, "FILTER" | "TREATAS" | "KEEPFILTERS" | "NONVISUAL")
+                (Table | SelectedColumn, "FILTER" | "KEEPFILTERS" | "NONVISUAL")
                     if args.first() == Some(&expr) =>
                 {
+                    pending.push((call, role))
+                }
+                (Table | SelectedColumn, "TREATAS") if args.first() == Some(&expr) => {
                     pending.push((call, Table))
                 }
+                (SelectedColumn, "TOPN") if args.get(1) == Some(&expr) => {
+                    pending.push((call, role))
+                }
+                (SelectedColumn, "WINDOW")
+                    if ast.tree.argument_slots(ast::node(call)).nth(4).flatten()
+                        == Some(ast::node(expr)) =>
+                {
+                    pending.push((call, role))
+                }
+                (SelectedColumn, "CALCULATETABLE") if args.first() == Some(&expr) => {
+                    pending.push((call, role))
+                }
+                (SelectedColumn, "CALCULATE" | "CALCULATETABLE")
+                    if parameters::is_filter_argument(ast, expr) => {}
                 (Modifier | Table, "CALCULATE" | "CALCULATETABLE")
                     if parameters::is_filter_argument(ast, expr) =>
                 {
+                    if role == Table && ast.function(ast.unwrap(expr)) == "KEEPFILTERS" {
+                        continue;
+                    }
                     pending.push((
                         call,
                         if ast.function(call) == "CALCULATE" {
@@ -791,7 +846,7 @@ impl Plan {
                         },
                     ));
                 }
-                (Table, "COUNTROWS" | "SUMX" | "AVERAGEX" | "MINX" | "MAXX")
+                (Table | SelectedColumn, "COUNTROWS" | "SUMX" | "AVERAGEX" | "MINX" | "MAXX")
                     if args.first() == Some(&expr) =>
                 {
                     pending.push((call, Scalar))
@@ -800,7 +855,7 @@ impl Plan {
                     if args.get(1) == Some(&expr)
                         && !ast.has_omitted_argument(call)
                         && self.comparison_value(args[0], reset) => {}
-                (Table, "RANKX") if args.first() == Some(&expr) => {
+                (Table | SelectedColumn, "RANKX") if args.first() == Some(&expr) => {
                     // RANKX(table, expression, [value], ...) defaults value to expression.
                     let mut slots = ast.tree.argument_slots(ast::node(call));
                     let Some(Some(expression)) = slots.nth(1) else {

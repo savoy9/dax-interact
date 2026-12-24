@@ -507,6 +507,150 @@ fn filter_reset_related_functions_follow_the_displayed_value() {
 }
 
 #[test]
+fn filter_reset_allselected_column_table_ignores_external_cross_filters() {
+    let request = account_request();
+    for (value, warn) in [
+        ("COUNTROWS(ALLSELECTED('Account'[Key]))", true),
+        ("COUNTROWS(ALLSELECTED('Account'))", false),
+        (
+            "COUNTROWS(ALLSELECTED('Account'[Key], 'Account'[Account Type]))",
+            false,
+        ),
+        (
+            "CALCULATE(COUNTROWS('Account'), ALLSELECTED('Account'[Key]))",
+            false,
+        ),
+        (
+            "DIVIDE(COUNTROWS('Account'), COUNTROWS(ALLSELECTED('Account'[Key])))",
+            false,
+        ),
+    ] {
+        let query = format!(r#"EVALUATE ROW("N", {value})"#);
+        let result = success(&query, &request, None);
+        assert!(
+            result["dax"]
+                .as_str()
+                .unwrap()
+                .contains("'Account'[Account Type]"),
+            "{result}"
+        );
+        assert_eq!(
+            has_diag(&result, "DAXR3010_FILTER_RESET"),
+            warn,
+            "{query}: {result}"
+        );
+    }
+}
+
+#[test]
+fn filter_reset_selected_columns_used_only_as_calculate_filters_stay_responsive() {
+    let schema = schema_value();
+    let keys = "ALLSELECTED('Account'[Key])";
+    for filter in [
+        format!("FILTER({keys}, 'Account'[Key] <= MAX('Account'[Key]))"),
+        format!("TOPN(3, {keys}, [Net sales EUR])"),
+        format!("WINDOW(1, ABS, 0, REL, {keys})"),
+        format!("CALCULATETABLE({keys})"),
+        format!("KEEPFILTERS({keys})"),
+        "KEEPFILTERS(ALLNOBLANKROW('Account'[Key]))".into(),
+    ] {
+        let query = format!(r#"EVALUATE ROW("N", CALCULATE([Net sales EUR], {filter}))"#);
+        let result = run_analyze(&query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+        assert!(
+            !has_diag(&result, "DAXR3010_FILTER_RESET"),
+            "{query}: {result}"
+        );
+    }
+    for (extra, warn) in [("", false), (r#", "N", COUNTROWS(k)"#, true)] {
+        let query = format!(
+            r#"EVALUATE VAR k = {keys} RETURN ROW("Selected", CALCULATE([Net sales EUR], k){extra})"#
+        );
+        let result = run_analyze(&query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+        assert_eq!(
+            has_diag(&result, "DAXR3010_FILTER_RESET"),
+            warn,
+            "{query}: {result}"
+        );
+    }
+}
+
+#[test]
+fn filter_reset_allselected_only_inherits_row_expressions() {
+    let schema = schema_value();
+    let keys = "TREATAS({1, 2}, 'Account'[Key])";
+    let selected = "CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key]))";
+    for (value, warn) in [
+        (
+            format!(r#"CONCATENATEX({keys}, 'Account'[Key], FORMAT({selected}, "0"))"#),
+            false,
+        ),
+        (
+            format!("CONCATENATEX({keys}, 'Account'[Key], , {selected}, ASC)"),
+            true,
+        ),
+        (
+            format!("PERCENTILEX.EXC({keys}, 'Account'[Key], {selected})"),
+            false,
+        ),
+        (
+            format!("PERCENTILEX.INC({keys}, 'Account'[Key], {selected})"),
+            false,
+        ),
+        (format!("PERCENTILEX.INC({keys}, {selected}, 0.5)"), true),
+    ] {
+        let query = format!(r#"EVALUATE ROW("N", {value})"#);
+        let result = run_analyze(&query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+        assert_eq!(
+            has_diag(&result, "DAXR3010_FILTER_RESET"),
+            warn,
+            "{query}: {result}"
+        );
+    }
+}
+
+#[test]
+fn filter_reset_allselected_uses_the_nearest_shadow_for_each_column() {
+    let schema = schema_value();
+    for (inner, value, warn) in [
+        (
+            "VALUES('Account'[Key])",
+            "COUNTROWS(ALLSELECTED('Account'[Key]))",
+            false,
+        ),
+        (
+            "DISTINCT('Account'[Key])",
+            "CALCULATE([Net sales EUR], ALLSELECTED())",
+            false,
+        ),
+        ("'Account'", "COUNTROWS(ALLSELECTED('Account'))", false),
+        (
+            "VALUES('Account'[Account Type])",
+            "CALCULATE([Net sales EUR], ALLSELECTED('Account'))",
+            true,
+        ),
+        (
+            "VALUES('Account'[Account Type])",
+            "CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key]))",
+            true,
+        ),
+    ] {
+        let query = format!(
+            r#"EVALUATE ADDCOLUMNS(TREATAS({{1, 2}}, 'Account'[Key]), "N", SUMX({inner}, {value}))"#
+        );
+        let result = run_analyze(&query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+        assert_eq!(
+            has_diag(&result, "DAXR3010_FILTER_RESET"),
+            warn,
+            "{query}: {result}"
+        );
+    }
+}
+
+#[test]
 fn filter_reset_allselected_can_restore_a_wider_iterator_but_keeps_external_selections() {
     let schema = schema_value();
     for (query, warn) in [
