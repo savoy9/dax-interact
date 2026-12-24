@@ -2692,17 +2692,14 @@ impl Plan {
             let mut pairable = !self.references(expr, &computed)
                 && (!iterator
                     || self.nodes(expr).all(|n| match self.ast.kind(n) {
-                        CallExpression => matches!(
-                            self.ast.function(n),
-                            "CALCULATE"
-                                | "DIVIDE"
-                                | "IF"
-                                | "SWITCH"
-                                | "COALESCE"
-                                | "ROUND"
-                                | "ABS"
-                                | "BLANK"
-                        ),
+                        CallExpression => match self.ast.function(n) {
+                            // Authored filters must run before the row transition.
+                            "CALCULATE" => self.ast.args(n).len() == 1,
+                            "DIVIDE" | "IF" | "SWITCH" | "COALESCE" | "ROUND" | "ABS" | "BLANK" => {
+                                true
+                            }
+                            _ => false,
+                        },
                         IdentifierName | QuotedName
                             if self.parent_kind(n) != Some(QualifiedName) =>
                         {

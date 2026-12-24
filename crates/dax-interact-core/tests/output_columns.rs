@@ -164,6 +164,33 @@ fn column_only_iterators_remain_computed_through_implicit_projection() {
 }
 
 #[test]
+fn iterator_pairs_do_not_transition_the_row_before_calculate_filters() {
+    for function in ["ADDCOLUMNS", "SELECTCOLUMNS"] {
+        let filtered =
+            r#"CALCULATE([Net sales EUR], 'Account'[Key] = 2, 'Account'[Account Type] = "B")"#;
+        let dax = format!(
+            r#"EVALUATE {function}('Account', "Sales", {filtered}, "Plain", CALCULATE([Net sales EUR]))"#
+        );
+        let mut request =
+            json!({"highlights":account_filters(),"highlightOutputs":[{"name":"Sales"}]});
+        let result = success(&dax, &request, None);
+        assert_eq!(result["appliedStrategy"]["highlightMode"], "dualQuery");
+        assert_eq!(result["dax"], dax);
+        assert!(result["highlightDax"].as_str().unwrap().contains(filtered));
+        request["highlightMode"] = "singleQuery".into();
+        assert!(has_diag(
+            &run_rewrite(&dax, &request, Some(&schema_value())),
+            "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT"
+        ));
+        request["highlightOutputs"] = json!([{"name":"Plain"}]);
+        assert_eq!(
+            success(&dax, &request, None)["appliedStrategy"]["highlightMode"],
+            "singleQuery"
+        );
+    }
+}
+
+#[test]
 fn iterator_aggregates_do_not_gain_context_transition_from_pairing() {
     for function in ["ADDCOLUMNS", "SELECTCOLUMNS"] {
         let dax = format!(
