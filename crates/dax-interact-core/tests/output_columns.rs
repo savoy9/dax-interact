@@ -393,6 +393,20 @@ fn rollup_keys_and_subtotals_are_structural_outputs() {
 }
 
 #[test]
+fn rollup_variation_keeps_known_extensions_without_guessing_ordinals() {
+    let dax = r#"EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL('Trend Date'[Month Start].[Date], "Total"), "Sales", [Net sales EUR])"#;
+    let schema = schema_value();
+    let analysis = run_analyze(dax, None, Some(&schema));
+    assert_eq!(analysis["outputColumnsComplete"], false);
+    let columns = &analysis["outputColumns"];
+    assert_eq!(columns[0]["role"], "rollupFlag");
+    assert_eq!(columns[1]["name"], "Sales");
+    assert!(columns[1]["ordinal"].is_null());
+    let request = json!({"highlights":account_filters(),"highlightMode":"dualQuery","highlightOutputs":[{"name":"Sales"}]});
+    assert_eq!(success(dax, &request, Some(&schema))["dax"], dax);
+}
+
+#[test]
 fn rollup_of_computed_grouping_key_still_requires_separate_queries() {
     let dax = r#"EVALUATE SUMMARIZE(ADDCOLUMNS(VALUES('Account'[Key]), "A", [Net sales EUR]), ROLLUP([A]), "B", [Invoiced EUR])"#;
     let result = success(

@@ -370,9 +370,8 @@ impl Plan {
                                 ..Column::unknown(ast.name(pair[1]))
                             });
                         }
-                    } else if let Some(column) = self.group_column(arg) {
-                        shape.columns.push(column);
-                    } else if ast.function(arg).starts_with("ROLLUP")
+                    } else if ast.is_grouping_column(arg)
+                        || ast.function(arg).starts_with("ROLLUP")
                         || kind != "SUMMARIZECOLUMNS" && ast.kind(arg) == BracketedName
                     {
                         self.add_grouping_keys(&mut shape, arg);
@@ -416,9 +415,7 @@ impl Plan {
             let mut c = self.projection(ast.unwrap(ast.without_ignore(ast.unwrap(expr))), scope);
             c.evaluations.insert(expr);
             if let Some(scope) = scope {
-                for id in self.nodes(expr).filter(|&id| {
-                    ast.kind(id) == BracketedName && self.parent_kind(id) != Some(QualifiedName)
-                }) {
+                for id in self.nodes(expr).filter(|&id| ast.is_unqualified_member(id)) {
                     let mut matches = scope
                         .columns
                         .iter()
@@ -565,7 +562,7 @@ impl Plan {
         for id in self.nodes(expr) {
             match ast.kind(id) {
                 QualifiedName => {}
-                BracketedName if self.parent_kind(id) != Some(QualifiedName) => {}
+                BracketedName if ast.is_unqualified_member(id) => {}
                 IdentifierName if self.is_reference(id) => return c,
                 QuotedName if self.parent_kind(id) != Some(QualifiedName) => return c,
                 CallExpression if table_function(ast.function(id)) => return c,

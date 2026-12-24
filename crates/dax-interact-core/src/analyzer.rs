@@ -868,14 +868,14 @@ impl Plan {
             let name = self.ast.name(n);
             let unknown = match self.ast.kind(n) {
                 QualifiedName => self.qualified(n).is_some_and(|(t, c)| {
-                    !self.local_measures.contains(&key(c))
-                        && self.model.column(t, c).is_none()
-                        && !self.model.is_measure(c, Some(t))
+                    self.model.column(t, c).is_none()
+                        && (self.parent_kind(n) == Some(VariationExpression)
+                            || !self.is_measure_in_table(t, c))
                 }),
                 QuotedName if self.parent_kind(n) != Some(QualifiedName) => {
                     !self.table_exists(name)
                 }
-                BracketedName if self.parent_kind(n) != Some(QualifiedName) => {
+                BracketedName if self.ast.is_unqualified_member(n) => {
                     !self.locals.contains(&key(name))
                         && !self.is_measure(name)
                         && !list(&self.model.schema["columns"])
@@ -1131,6 +1131,10 @@ impl Plan {
         self.local_measures.contains(&key(name)) || self.model.is_measure(name, None)
     }
 
+    fn is_measure_in_table(&self, table: &str, name: &str) -> bool {
+        self.local_measures.contains(&key(name)) || self.model.is_measure(name, Some(table))
+    }
+
     pub(crate) fn evaluates(&self, e: Id) -> bool {
         self.evaluates_except(e, false, |_| false)
     }
@@ -1152,15 +1156,15 @@ impl Plan {
                 return false;
             }
             match self.ast.kind(n) {
-                BracketedName if self.parent_kind(n) != Some(QualifiedName) => {
+                BracketedName if self.ast.is_unqualified_member(n) => {
                     let name = self.ast.name(n);
                     (self.is_measure(name)
                         || self.model.schema.is_null() && !self.locals.contains(&key(name)))
                         && !is_alias(name)
                 }
-                QualifiedName => self.qualified(n).is_some_and(|(t, c)| {
-                    self.local_measures.contains(&key(c)) || self.model.is_measure(c, Some(t))
-                }),
+                QualifiedName if self.parent_kind(n) != Some(VariationExpression) => self
+                    .qualified(n)
+                    .is_some_and(|(t, c)| self.is_measure_in_table(t, c)),
                 CallExpression => {
                     self.ast.function(n) == "CALCULATE" || aggregate(self.ast.function(n))
                 }
@@ -1320,9 +1324,7 @@ impl Plan {
     fn references(&self, expr: Id, names: &HashSet<String>) -> bool {
         !names.is_empty()
             && self.nodes(expr).any(|n| {
-                self.ast.kind(n) == BracketedName
-                    && self.parent_kind(n) != Some(QualifiedName)
-                    && names.contains(&key(self.ast.name(n)))
+                self.ast.is_unqualified_member(n) && names.contains(&key(self.ast.name(n)))
             })
     }
 
@@ -1756,6 +1758,7 @@ impl Plan {
                         | QuotedName
                         | BracketedName
                         | QualifiedName
+                        | VariationExpression
                         | DottedName
                         | VariableExpression
                         | TableConstructorExpression
@@ -1908,8 +1911,7 @@ impl Plan {
                             || !self.depends_on_evaluation(p.expression)
                             || consumer.is_some_and(|c| {
                                 self.ast.descendants(c).into_iter().any(|b| {
-                                    self.ast.kind(b) == BracketedName
-                                        && self.parent_kind(b) != Some(QualifiedName)
+                                    self.ast.is_unqualified_member(b)
                                         && eq(self.ast.name(b), &p.alias)
                                         && !contains(self.ast.span(e), self.ast.span(b))
                                 })
@@ -2441,8 +2443,7 @@ impl Plan {
                 args.into_iter()
                     .take_while(|&a| !self.ast.is_label(a))
                     .filter(|&a| {
-                        self.ast.kind(a) == QualifiedName
-                            || self.ast.function(a).starts_with("ROLLUP")
+                        self.ast.is_grouping_column(a) || self.ast.function(a).starts_with("ROLLUP")
                     })
                     .flat_map(|a| self.tables(a)),
             )
@@ -2829,9 +2830,10 @@ impl Plan {
                     {
                         return false;
                     }
+                    VariationExpression => return false,
                     QualifiedName if !has_key(self, n) => return false,
                     BracketedName
-                        if self.parent_kind(n) != Some(QualifiedName)
+                        if self.ast.is_unqualified_member(n)
                             && !aliases.contains(&key(self.ast.name(n))) =>
                     {
                         return false;
