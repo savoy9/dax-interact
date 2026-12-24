@@ -85,13 +85,13 @@ fn below<'a>(root: &Path, path: &'a Path) -> Option<&'a Path> {
     if !cfg!(windows) {
         return path.strip_prefix(root).ok();
     }
-    // Path::strip_prefix is case-sensitive even on Windows.
+    // Match Node's Windows path.relative without resolving visible aliases.
     let mut parts = path.components();
     for part in root.components() {
-        if !parts
-            .next()?
-            .as_os_str()
-            .eq_ignore_ascii_case(part.as_os_str())
+        let actual = parts.next()?.as_os_str();
+        let expected = part.as_os_str();
+        if !actual.eq_ignore_ascii_case(expected)
+            && actual.to_str()?.to_lowercase() != expected.to_str()?.to_lowercase()
         {
             return None;
         }
