@@ -146,7 +146,9 @@ impl<'a, 'b> Writer<'a, 'b> {
     pub fn inject(&mut self, filters: &[Filter], highlights: &[Filter]) -> Result<(), Refusal> {
         let plan = self.plan;
         let ast = &plan.ast;
-        let dynamic = !list(&self.request["orderBy"]).is_empty();
+        let order = list(&self.request["orderBy"]);
+        let dynamic = !order.is_empty();
+        let ranks = plan.reset_ranks(order);
         let forced = plan.sites.iter().any(|s| s.forced);
         let sites = if dynamic {
             &plan.dynamic_sort_sites
@@ -182,7 +184,7 @@ impl<'a, 'b> Writer<'a, 'b> {
             let resets = if forced || highlight || mode == "nonVisual" {
                 HashMap::new()
             } else {
-                plan.placement_resets_for(&fields)
+                plan.placement_resets_for(&fields, &ranks)
             };
             let mut targets: Vec<_> = sites
                 .iter()
