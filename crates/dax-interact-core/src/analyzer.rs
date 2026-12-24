@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 mod output;
 mod packet;
+pub(crate) use output::{HighlightOutput, HighlightPair};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Projection {
@@ -69,7 +70,7 @@ pub(crate) struct Plan {
     context_sort_aliases: HashSet<String>,
     pub tops: Vec<Id>,
     pub aliases: IndexMap<String, Id>,
-    pub highlights: Vec<Projection>,
+    pub highlight_outputs: Vec<HighlightOutput>,
     pub analysis: Value,
     pub evaluate: Option<Id>,
     pub output: Option<Id>,
@@ -86,6 +87,7 @@ pub(crate) struct Plan {
     pub top_after_output: bool,
     pub ranked_packet: bool,
     locals: HashSet<String>,
+    syntax_measures: HashSet<Id>,
     local_measures: HashSet<String>,
     has_hints: bool,
     state: AnalysisState,
@@ -95,6 +97,7 @@ pub(crate) struct Plan {
 struct AnalysisState {
     diagnostics: Vec<Value>,
     ambiguous: bool,
+    pairable: HashSet<Id>,
     visited: HashSet<(usize, bool, bool)>,
     materialized_inputs: HashSet<Id>,
     iterator_scopes: HashSet<Id>,
@@ -148,7 +151,7 @@ impl Plan {
             context_sort_aliases: HashSet::new(),
             tops: vec![],
             aliases: IndexMap::new(),
-            highlights: vec![],
+            highlight_outputs: vec![],
             analysis: Value::Null,
             output: None,
             output_join_lefts: vec![],
@@ -164,6 +167,7 @@ impl Plan {
             top_after_output: false,
             ranked_packet: false,
             locals: HashSet::new(),
+            syntax_measures: HashSet::new(),
             local_measures: HashSet::new(),
             state: AnalysisState::default(),
         };
@@ -348,8 +352,9 @@ impl Plan {
                 }
             }
         }
-        if parsed {
-            let resets = self.collect_declarations();
+        let resets = parsed.then(|| self.collect_declarations());
+        let (columns, complete, projections) = self.output_columns(parsed && !unsupported_query);
+        if let Some(resets) = resets {
             for (name, binding) in names {
                 self.validate_binding(name, binding);
             }
@@ -437,16 +442,13 @@ impl Plan {
             .bindings
             .values()
             .any(|b| !b.is_null() && b["kind"] != "scalar");
-        let single = valid
-            && !self.model.schema.is_null()
-            && !self.state.ambiguous
-            && !self.highlights.is_empty()
-            && self.highlight_site.is_some();
+        self.register_highlights(projections);
+        let single = valid && self.highlight_outputs.iter().any(|o| o.pair.is_some());
         if !single && let Some(expr) = self.evaluate.and_then(|e| self.ast.expr(e)) {
             self.diagnostic(
                 "DAXR3011_NO_HIGHLIGHT",
-                "No safe paired measure projection.",
-                "Use dualQuery or expose direct measures.",
+                "No safe paired output projection.",
+                "Use dualQuery or expose a recalculable measure or expression.",
                 expr,
                 "info",
             );
@@ -472,7 +474,6 @@ impl Plan {
         } else {
             "Hybrid"
         };
-        let (columns, complete) = self.output_columns(parsed && !unsupported_query);
         self.analysis = json!({
             "tier": tier,
             "capabilities": {
@@ -552,9 +553,20 @@ impl Plan {
                     "FILTER" if self.bound_row_source(n) => self.mark_materialized_input(n),
                     "REMOVEFILTERS" | "ALL" => resets.push(n),
                     "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
-                    | "GROUPBY" | "DATATABLE" => self
-                        .locals
-                        .extend(self.ast.projections(n).iter().map(|p| key(&p.alias))),
+                    | "GROUPBY" | "DATATABLE" => {
+                        let mut aliases = HashSet::new();
+                        for flag in self.ast.rollup_flags(n) {
+                            if !aliases.insert(key(self.ast.name(flag))) {
+                                self.ambiguous(n);
+                            }
+                        }
+                        for p in self.ast.projections(n) {
+                            if !aliases.insert(key(&p.alias)) {
+                                self.ambiguous(n);
+                            }
+                        }
+                        self.locals.extend(aliases);
+                    }
                     "GENERATESERIES" => {
                         self.locals.insert("VALUE".into());
                     }
@@ -1148,15 +1160,19 @@ impl Plan {
     }
 
     pub(crate) fn evaluates(&self, e: Id) -> bool {
-        self.evaluates_except(e, false, |name| self.unscoped_measure(name))
+        self.evaluates_except(e, false, |member| self.unscoped_measure(member))
     }
 
-    fn unscoped_measure(&self, name: &str) -> bool {
-        self.is_measure(name) || self.model.schema.is_null() && !self.locals.contains(&key(name))
+    fn unscoped_measure(&self, member: Id) -> bool {
+        let name = self.ast.name(member);
+        self.is_measure(name)
+            || self.syntax_measures.contains(&member)
+            || self.model.schema.is_null() && !self.locals.contains(&key(name))
     }
 
     fn evaluates_in(&self, expr: Id, source: Option<Id>) -> bool {
-        self.evaluates_except(expr, false, |name| {
+        self.evaluates_except(expr, false, |member| {
+            let name = self.ast.name(member);
             (self.is_measure(name) || self.model.schema.is_null())
                 && !source.is_some_and(|table| self.has_alias(table, name, &mut HashSet::new()))
                 && !self.ast.ancestors(expr).into_iter().any(|call| {
@@ -1178,14 +1194,14 @@ impl Plan {
         &self,
         e: Id,
         exclude_ranks: bool,
-        is_measure: impl Fn(&str) -> bool,
+        is_measure: impl Fn(Id) -> bool,
     ) -> bool {
         self.nodes(e).any(|n| {
             if exclude_ranks && self.in_output_rank(n) {
                 return false;
             }
             match self.ast.kind(n) {
-                BracketedName if self.ast.is_unqualified_member(n) => is_measure(self.ast.name(n)),
+                BracketedName if self.ast.is_unqualified_member(n) => is_measure(n),
                 QualifiedName if self.parent_kind(n) != Some(VariationExpression) => self
                     .qualified(n)
                     .is_some_and(|(t, c)| self.is_measure_in_table(t, c)),
@@ -1248,7 +1264,7 @@ impl Plan {
                 site.node
             };
             site.evaluates &=
-                self.evaluates_except(input, true, |name| self.unscoped_measure(name));
+                self.evaluates_except(input, true, |member| self.unscoped_measure(member));
             let tables = self.tables_except(input, true);
             site.tables.retain(|t| tables.iter().any(|n| eq(n, t)));
         }
@@ -1350,6 +1366,7 @@ impl Plan {
             .into_iter()
             .skip(1)
             .take_while(|&a| !self.ast.is_label(a))
+            .flat_map(|a| self.ast.grouping_keys(a))
             .filter(|&a| self.ast.kind(a) == BracketedName)
             .map(|n| key(self.ast.name(n)))
             .collect()
@@ -1458,6 +1475,11 @@ impl Plan {
                 .projections(call)
                 .iter()
                 .any(|p| eq(&p.alias, name))
+                || self
+                    .ast
+                    .rollup_flags(call)
+                    .iter()
+                    .any(|&flag| eq(self.ast.name(flag), name))
             {
                 return true;
             }
@@ -1483,8 +1505,9 @@ impl Plan {
     }
 
     pub(crate) fn order_evaluates(&self, item: Id) -> bool {
-        self.evaluates_except(item, false, |name| {
-            self.unscoped_measure(name)
+        self.evaluates_except(item, false, |member| {
+            let name = self.ast.name(member);
+            self.unscoped_measure(member)
                 && !self.aliases.contains_key(&key(name))
                 && !self
                     .evaluate
@@ -2429,8 +2452,7 @@ impl Plan {
                     && (!self.has_known_lineage(args[0], &mut HashMap::new())
                         || !self
                             .computed_columns(args[0], &mut HashMap::new())
-                            .is_empty()
-                        || self.highlight_collision(args[0]))
+                            .is_empty())
                 {
                     self.highlight_site = None;
                 }
@@ -2810,12 +2832,6 @@ impl Plan {
         }
     }
 
-    fn highlight_collision(&self, c: Id) -> bool {
-        self.highlights
-            .iter()
-            .any(|p| self.has_alias(c, &format!("__hl_{}", p.alias), &mut HashSet::new()))
-    }
-
     fn register_output(&mut self, c: Id, output: bool) {
         if output {
             self.output = Some(c);
@@ -2837,6 +2853,7 @@ impl Plan {
                 complete = false;
             }
         }
+        let iterator = matches!(self.ast.function(c), "ADDCOLUMNS" | "SELECTCOLUMNS");
         for p in self.ast.projections(c) {
             let expr = self.ast.without_ignore(p.expression);
             match self.ast.function(c) {
@@ -2848,9 +2865,26 @@ impl Plan {
                 }
                 _ => {}
             }
-            if self.references(expr, &computed) {
-                complete = false;
-            }
+            // In an iterator, CALCULATE transitions the current row. Only
+            // replay measures and scalar combinations known to preserve it.
+            let mut pairable = !self.references(expr, &computed)
+                && (!iterator
+                    || self.nodes(expr).all(|n| match self.ast.kind(n) {
+                        CallExpression => match self.ast.function(n) {
+                            // Authored filters must run before the row transition.
+                            "CALCULATE" => self.ast.argument_slot_count(n) == 1,
+                            "DIVIDE" | "IF" | "SWITCH" | "COALESCE" | "ROUND" | "ABS" | "BLANK" => {
+                                true
+                            }
+                            _ => false,
+                        },
+                        IdentifierName | QuotedName
+                            if self.parent_kind(n) != Some(QualifiedName) =>
+                        {
+                            !self.is_table(n)
+                        }
+                        _ => true,
+                    }));
             for dep in self.active_dependencies(expr) {
                 let outer_local = !self.in_query_chain(dep.declaration);
                 if outer_local && !self.encloses(dep.declaration, c) {
@@ -2868,7 +2902,7 @@ impl Plan {
                         continue;
                     }
                     self.visit(dep.expression, false, hint, false);
-                    complete = false;
+                    pairable = false;
                 } else {
                     let reads = self.reads_filter_context(value);
                     let start = self.ast.span(dep.expression).start;
@@ -2878,23 +2912,19 @@ impl Plan {
                         self.state.required_scalars.insert(start);
                     }
                     if self.evaluates(value) || reads {
-                        complete = false;
+                        pairable = false;
                     }
                 }
             }
             if !output {
                 continue;
             }
-            if self.aliases.contains_key(&key(&p.alias)) {
-                self.ambiguous(c);
-            } else {
-                self.aliases.insert(key(&p.alias), p.expression);
-            }
-            if self.evaluates(expr) {
-                self.highlights.push(p);
+            self.aliases.entry(key(&p.alias)).or_insert(p.expression);
+            if pairable && self.evaluates(expr) {
+                self.state.pairable.insert(p.expression);
             }
         }
-        if output && complete && !self.highlights.is_empty() && !self.highlight_collision(c) {
+        if output && complete && !self.state.pairable.is_empty() {
             self.highlight_site = Some(c);
         }
     }
@@ -3206,6 +3236,9 @@ fn aggregate(name: &str) -> bool {
         name,
         "SUM"
             | "SUMX"
+            | "RANKX"
+            | "GEOMEAN"
+            | "GEOMEANX"
             | "COUNTROWS"
             | "AVERAGE"
             | "MIN"

@@ -166,6 +166,11 @@ function projectRequest(r: InteractionRequest, explain: boolean | undefined, val
   return {
     explain,
     filters: optional(r.filters, filter), highlights: optional(r.highlights, filter),
+    highlightOutputs: optional(r.highlightOutputs, ({ name, ordinal }) => {
+      if (name !== undefined) return { name, ordinal };
+      if (ordinal !== undefined) return { ordinal };
+      throw new TypeError("Expected a highlight output name or ordinal.");
+    }),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
     orderBy: optional(r.orderBy, key => ({ direction: key.direction,
       ...(key.alias !== undefined ? { alias: key.alias } : { column: field(key.column) }) })),
@@ -208,8 +213,8 @@ export function refusedInput(request: InteractionRequest, query: QueryConfig): {
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
     // Malformed JavaScript inputs (e.g. an unknown predicate) can fail projection itself.
-    const { explain, filters, highlights, highlightMode, baselineCached, orderBy, startAt, parameters: values, config } = request;
-    input = { explain, filters, highlights, highlightMode, baselineCached, orderBy, startAt, parameters: values, config };
+    const { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters: values, config } = request;
+    input = { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters: values, config };
     parameters = query.parameters;
   }
   return structuredClone(plainData({ input, parameters })) as { input: InteractionRequest } & QueryConfig;

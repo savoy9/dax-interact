@@ -194,6 +194,25 @@ impl Ast {
         self.tree.arguments(node(i)).map(NodeId::index).collect()
     }
 
+    pub fn grouping_keys(&self, arg: Id) -> Vec<Id> {
+        let arg = self.unwrap(arg);
+        let groups = match self.function(arg) {
+            "ROLLUP" => self.args(arg),
+            "ROLLUPGROUP" => return self.args(arg).into_iter().map(|k| self.unwrap(k)).collect(),
+            _ => return vec![arg],
+        };
+        let mut keys = Vec::new();
+        for group in groups {
+            let group = self.unwrap(group);
+            if self.function(group) == "ROLLUPGROUP" {
+                keys.extend(self.args(group).into_iter().map(|k| self.unwrap(k)));
+            } else {
+                keys.push(group);
+            }
+        }
+        keys
+    }
+
     pub fn argument_slot_count(&self, i: Id) -> usize {
         self.tree.argument_slots(node(i)).count()
     }
@@ -294,6 +313,20 @@ impl Ast {
         self.kind(i) == LiteralExpression && self.text(i).starts_with('"')
     }
 
+    pub fn rollup_flags(&self, summary: Id) -> Vec<Id> {
+        if self.function(summary) != "SUMMARIZECOLUMNS" {
+            return vec![];
+        }
+        self.args(summary)
+            .into_iter()
+            .take_while(|&arg| !self.is_label(arg))
+            .map(|arg| self.unwrap(arg))
+            .filter(|&arg| self.function(arg) == "ROLLUPADDISSUBTOTAL")
+            .flat_map(|arg| self.args(arg))
+            .filter(|&arg| self.is_label(arg))
+            .collect()
+    }
+
     pub fn without_ignore(&self, i: Id) -> Id {
         if self.function(i) == "IGNORE"
             && let [v] = self.args(i)[..]
@@ -305,6 +338,27 @@ impl Ast {
 
     pub fn projections(&self, i: Id) -> Vec<Projection> {
         let args = self.args(i);
+        if self.function(i) == "SELECTCOLUMNS" {
+            let mut result = vec![];
+            let mut columns = args.into_iter().skip(1);
+            while let Some(name) = columns.next() {
+                let expression = if self.is_label(name) {
+                    let Some(value) = columns.next() else { break };
+                    value
+                } else if self.kind(name) == BracketedName {
+                    // An implicit extension keeps its input alias. Qualified
+                    // columns, in contrast, are not extension aliases.
+                    name
+                } else {
+                    continue;
+                };
+                result.push(Projection {
+                    alias: self.name(name).to_owned(),
+                    expression,
+                });
+            }
+            return result;
+        }
         let start = args
             .iter()
             .position(|&a| self.is_label(a))

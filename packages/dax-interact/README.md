@@ -101,7 +101,7 @@ Share **only `explanation`**, not the result, diagnostics or applied strategy. D
 
 Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDax` always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
 
-`fromFabric(fields, selection)` also accepts a single `SemanticSelection`. Multiple selections in a contribution are ORed, predicates within a selection are ANDed, and separate sources intersect. Positive exact selections use identity keys and preserve tuple correlations. Other same-table alternatives use `anyOf`; an active empty Fabric set matches no rows, unlike a cleared source. Top N retains the incoming ranking scope and an ascending entity tie-breaker. Pass normalized model dates or timezone-free timestamps with up to millisecond precision. `singleQuery` emits paired `__hl_` measures; for `dualQuery` execute `highlightDax` separately.
+`fromFabric(fields, selection)` also accepts a single `SemanticSelection`. Multiple selections in a contribution are ORed, predicates within a selection are ANDed, and separate sources intersect. Positive exact selections use identity keys and preserve tuple correlations. Other same-table alternatives use `anyOf`; an active empty Fabric set matches no rows, unlike a cleared source. Top N retains the incoming ranking scope and an ascending entity tie-breaker. Pass normalized model dates or timezone-free timestamps with up to millisecond precision. For active highlights, [supply the target's output selection](#cross-highlight-results) alongside the predicates returned by `fromFabric`.
 
 The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Four parallel `INFO.VIEW` requests share one promise; the default timeout is 10 seconds. An unavailable schema yields `DAXR3001_SCHEMA_UNAVAILABLE` on engine calls. Retry hydration or use `DaxClient.fromCachedSchema(json, options)` with a prior `client.exportSchemaJson()` result (null before success). Scope caches by model, permissions and schema version. Supply model `caseSensitive` and `collation` in client options when known.
 
@@ -261,7 +261,20 @@ Storage is caller-owned. Save `JSON.stringify(plan)` at any path and pass the pa
 
 ## Cross-highlight results
 
-Use `normalizeHighlightResult` in a highlight-capable Interaction Manager target loader after a successful rewrite. Pass the **applied** strategy, not the requested `auto`. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column. Use exact connector column names, including brackets when present.
+**Breaking change:** choose the outputs to recalculate on each active highlight, including an active empty Fabric set. `fromFabric` supplies predicates, not this choice. Clearing the highlight needs no selection.
+
+```ts
+const result = await prepared.rewrite({
+  ...fromFabric(fields, state),
+  highlightOutputs: [{ name: "Sales" }, { name: "Units" }],
+});
+```
+
+Use `prepared.analysis.outputColumns` names, not connector headers. Use `{ ordinal: 2 }` or `{ name: "Sales", ordinal: 2 }` to disambiguate duplicates by zero-based prepared position. Missing, empty, ambiguous, repeated, wildcard and unsupported selections are refused. `singleQuery` appends only the selected measures or recalculable expressions (including ratios). Read each `role: "highlight"` entry in `result.addedOutputColumns` for its generated `name`, final `ordinal` and original `baseline` identity. `dualQuery` and `highlightOnly` retain every original output. `auto` chooses the strategy; forcing unsafe pairing refuses rather than returning partial pairs.
+
+Key-only and whole-table queries without a selectable calculation cannot highlight. Duplicate extension aliases are invalid DAX; ordinals do not make them valid. For incomplete shapes, use a unique published name, not a guessed position.
+
+Use `normalizeHighlightResult` in a highlight-capable Interaction Manager target loader after a successful rewrite. Pass the **applied** strategy, not the requested `auto`. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column. Use exact connector column names, including brackets when present. This helper currently requires unique connector headers and rejects undeclared `__hl_` columns in paired results. If headers repeat or an unrelated authored column uses that prefix, align results in the host using explicit connector mappings and `addedOutputColumns` instead.
 
 ```ts
 import { normalizeHighlightResult } from "dax-interact";

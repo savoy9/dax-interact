@@ -1,5 +1,26 @@
 use super::*;
 
+pub(crate) struct HighlightOutput {
+    pub name: String,
+    pub ordinal: Option<usize>,
+    supported: bool,
+    pub pair: Option<Id>,
+}
+
+pub(crate) struct HighlightPair<'a> {
+    pub baseline: &'a HighlightOutput,
+    pub expression: Id,
+    pub name: String,
+}
+
+pub(super) struct ProjectionFact {
+    name: String,
+    ordinal: Option<usize>,
+    expression: Option<Id>,
+    evaluations: HashSet<Id>,
+    role: &'static str,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Member<'a> {
     kind: &'static str,
@@ -25,6 +46,12 @@ struct Column<'a> {
     table: Option<&'a str>,
     role: &'static str,
     lineage: Lineage<'a>,
+    expression: Option<Id>,
+    // Recomputing the full query can reevaluate upstream expressions even
+    // when this column has no expression that is safe to replay locally.
+    evaluations: HashSet<Id>,
+    // A free member can still bind to the outer row of a GENERATE.
+    unresolved: HashSet<Id>,
 }
 
 impl<'a> Column<'a> {
@@ -34,7 +61,15 @@ impl<'a> Column<'a> {
             table: None,
             role: "unknown",
             lineage: Lineage::Unknown,
+            expression: None,
+            evaluations: HashSet::new(),
+            unresolved: HashSet::new(),
         }
+    }
+
+    fn merge_dependencies(&mut self, source: Self) {
+        self.evaluations.extend(source.evaluations);
+        self.unresolved.extend(source.unresolved);
     }
 
     fn json(&self, ordinal: Option<usize>) -> Value {
@@ -60,23 +95,27 @@ impl<'a> Column<'a> {
 
 // A schema lists members, not their physical result order. A bare table can
 // resolve references without supplying ordinals for an inherited prefix.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Shape<'a> {
     base: Option<&'a str>,
+    inherited_tables: HashSet<&'a str>,
     columns: Vec<Column<'a>>,
     complete: bool,
 }
 
 impl Plan {
-    pub(super) fn output_columns(&self, ordinary_query: bool) -> (Vec<Value>, bool) {
+    pub(super) fn output_columns(
+        &mut self,
+        ordinary_query: bool,
+    ) -> (Vec<Value>, bool, Vec<ProjectionFact>) {
         let Some(expr) = self
             .evaluate
             .and_then(|e| self.ast.expr(e))
             .filter(|_| ordinary_query)
         else {
-            return (vec![], false);
+            return (vec![], false, vec![]);
         };
-        let shape = self.shape(expr, 0);
+        let shape = self.shape(expr, 0, &mut HashMap::new());
         let mut backing = HashSet::new();
         for c in &shape.columns {
             if let Lineage::Direct(m) = c.lineage
@@ -86,7 +125,20 @@ impl Plan {
                 backing.insert((key(table), key(sort)));
             }
         }
+        let complete = shape.complete;
+        let mut names: HashSet<_> = shape.columns.iter().map(|c| key(c.name)).collect();
+        for table in shape.inherited_tables {
+            for column in list(&self.model.schema["columns"]) {
+                if same(&column["table"], table)
+                    && let Some(name) = column["name"].as_str()
+                {
+                    names.insert(key(name));
+                }
+            }
+        }
         let mut columns = Vec::with_capacity(shape.columns.len());
+        let mut projections = Vec::with_capacity(shape.columns.len());
+        let mut syntax_measures = HashSet::new();
         for (ordinal, mut c) in shape.columns.into_iter().enumerate() {
             if !backing.is_empty()
                 && let Lineage::Direct(m) = c.lineage
@@ -98,20 +150,131 @@ impl Plan {
             {
                 c.role = "sortHelper";
             }
-            columns.push(c.json(shape.complete.then_some(ordinal)));
+            let ordinal = complete.then_some(ordinal);
+            columns.push(c.json(ordinal));
+            // Output labels do not bind references in their own expressions.
+            // Resolve this before filter placement, not just during selection.
+            if self.model.schema.is_null() {
+                syntax_measures.extend(c.unresolved);
+            }
+            projections.push(ProjectionFact {
+                name: c.name.to_owned(),
+                ordinal,
+                expression: c
+                    .expression
+                    .filter(|_| !names.contains(&key(&format!("__hl_{}", c.name)))),
+                evaluations: c.evaluations,
+                role: c.role,
+            });
         }
-        (columns, shape.complete)
+        self.syntax_measures = syntax_measures;
+        (columns, complete, projections)
     }
 
-    fn shape(&self, expr: Id, depth: usize) -> Shape<'_> {
+    pub(super) fn register_highlights(&mut self, projections: Vec<ProjectionFact>) {
+        let can_pair =
+            self.highlight_site.is_some() && !self.model.schema.is_null() && !self.state.ambiguous;
+        for ProjectionFact {
+            name,
+            ordinal,
+            expression,
+            evaluations,
+            role,
+        } in projections
+        {
+            let supported = role == "measure"
+                || matches!(role, "unknown" | "expression")
+                    && evaluations
+                        .into_iter()
+                        .any(|e| self.depends_on_evaluation(e) || self.reads_filter_context(e));
+            let pair =
+                expression.filter(|e| supported && can_pair && self.state.pairable.contains(e));
+            self.highlight_outputs.push(HighlightOutput {
+                name,
+                ordinal,
+                supported,
+                pair,
+            });
+        }
+    }
+
+    pub(crate) fn select_highlights(
+        &self,
+        refs: &Value,
+    ) -> Result<Option<Vec<HighlightPair<'_>>>, Refusal> {
+        let invalid = |message| {
+            Refusal::new(message)
+            .hint("Set highlightOutputs to distinct measures or calculated outputs from outputColumns; supply a zero-based ordinal for duplicate names.")
+        };
+        if list(refs).is_empty() {
+            return Err(invalid(
+                "Active highlights require nonempty highlightOutputs.",
+            ));
+        }
+        let mut selected = HashSet::new();
+        let mut pairs = Vec::new();
+        let mut aliases = HashSet::new();
+        for reference in list(refs) {
+            let name = reference["name"].as_str();
+            let ordinal = reference.get("ordinal");
+            if name.is_none() && ordinal.is_none()
+                || name.is_some_and(|s| s.trim().is_empty() || s == "*")
+            {
+                return Err(invalid(
+                    "Expected an explicit highlight output name or ordinal.",
+                ));
+            }
+            let mut matches = self.highlight_outputs.iter().enumerate().filter(|(_, o)| {
+                name.is_none_or(|s| eq(s, &o.name))
+                    && ordinal.is_none_or(|n| o.ordinal.is_some_and(|i| n == i))
+            });
+            let Some((index, output)) = matches.next() else {
+                return Err(invalid("Highlight output not found."));
+            };
+            if matches.next().is_some() {
+                return Err(invalid("Ambiguous highlight output name."));
+            }
+            if !selected.insert(index) {
+                return Err(invalid("Repeated highlight output."));
+            }
+            if !output.supported {
+                return Err(invalid(
+                    "Highlight output is not a recalculable measure or expression.",
+                ));
+            }
+            if let Some(expression) = output.pair {
+                let name = format!("__hl_{}", output.name);
+                if !aliases.insert(key(&name)) {
+                    continue;
+                }
+                pairs.push(HighlightPair {
+                    baseline: output,
+                    expression,
+                    name,
+                });
+            }
+        }
+        Ok((pairs.len() == selected.len()).then_some(pairs))
+    }
+
+    fn shape<'a>(
+        &'a self,
+        expr: Id,
+        depth: usize,
+        cache: &mut HashMap<Id, Shape<'a>>,
+    ) -> Shape<'a> {
         if depth >= 64 {
             return Shape::default();
         }
         let ast = &self.ast;
         let e = self.resolve_input(expr);
+        if let Some(shape) = cache.get(&e) {
+            return shape.clone();
+        }
         if matches!(ast.kind(e), IdentifierName | QuotedName) && self.table_exists(ast.name(e)) {
             return Shape {
                 base: Some(ast.name(e)),
+                inherited_tables: HashSet::from([ast.name(e)]),
                 ..Shape::default()
             };
         }
@@ -120,7 +283,7 @@ impl Plan {
         }
         let args = ast.args(e);
         let kind = ast.function(e);
-        let input = |id| self.shape(id, depth + 1);
+        let mut input = |id| self.shape(id, depth + 1, cache);
         let mut shape = Shape {
             complete: true,
             ..Shape::default()
@@ -144,7 +307,7 @@ impl Plan {
                 }
                 return input(*arg);
             }
-            ("UNION", [first, _, ..]) => {
+            ("UNION", [first, others @ ..]) if !others.is_empty() => {
                 // UNION takes names by position from its first operand, not
                 // necessarily that operand's lineage or data types.
                 shape = input(*first);
@@ -152,11 +315,75 @@ impl Plan {
                 for c in &mut shape.columns {
                     c.role = "unknown";
                     c.lineage = Lineage::Unknown;
+                    c.expression = None;
                 }
-                return shape;
+                if shape.complete {
+                    for &other in others {
+                        let side = input(other);
+                        if side.complete && side.columns.len() == shape.columns.len() {
+                            for (c, source) in shape.columns.iter_mut().zip(side.columns) {
+                                c.merge_dependencies(source);
+                            }
+                        }
+                    }
+                }
+                projections = &[];
+            }
+            (
+                "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" | "GENERATE" | "GENERATEALL",
+                [left, right],
+            ) => {
+                // Keep visible names, not ordinals or lineage across the join.
+                shape.complete = false;
+                let left = input(*left);
+                let mut right_shape = input(*right);
+                if matches!(kind, "GENERATE" | "GENERATEALL") {
+                    for column in &mut right_shape.columns {
+                        let members = std::mem::take(&mut column.unresolved);
+                        for member in members {
+                            if ast.span(*right).contains(ast.span(member)) {
+                                self.bind_member(column, member, Some(&left));
+                            } else {
+                                column.unresolved.insert(member);
+                            }
+                        }
+                    }
+                }
+                for side in [left, right_shape] {
+                    shape.inherited_tables.extend(side.inherited_tables);
+                    for mut c in side.columns {
+                        if kind.starts_with("NATURAL")
+                            && let Some(shared) = shape
+                                .columns
+                                .iter_mut()
+                                .find(|other| eq(c.name, other.name) && c.table == other.table)
+                        {
+                            shared.merge_dependencies(c);
+                            continue;
+                        }
+                        c.role = "unknown";
+                        c.lineage = Lineage::Unknown;
+                        shape.columns.push(c);
+                    }
+                }
+                projections = &[];
+            }
+            ("DATATABLE", [definitions @ .., _]) => {
+                let (pairs, rest) = definitions.as_chunks::<2>();
+                if !rest.is_empty() || pairs.iter().any(|p| !ast.is_label(p[0])) {
+                    return Shape::default();
+                }
+                shape
+                    .columns
+                    .extend(pairs.iter().map(|p| Column::unknown(ast.name(p[0]))));
+                projections = &[];
             }
             ("ROW", _) => {}
-            ("SUMMARIZECOLUMNS", _) => {
+            ("SUMMARIZECOLUMNS", _) | ("SUMMARIZE" | "GROUPBY", [_, ..]) => {
+                if kind != "SUMMARIZECOLUMNS" {
+                    projections = &projections[1..];
+                    shape.complete = kind == "SUMMARIZE";
+                }
                 let mut flags = vec![];
                 while let [arg, rest @ ..] = projections {
                     if ast.is_label(*arg) {
@@ -164,30 +391,25 @@ impl Plan {
                     }
                     projections = rest;
                     let arg = ast.unwrap(*arg);
-                    if let Some(c) = self.group_column(arg) {
-                        shape.columns.push(c);
-                    } else if ast.kind(arg) == VariationExpression {
-                        shape.complete = false;
-                    } else if ast.function(arg) == "ROLLUPADDISSUBTOTAL" {
+                    if matches!(
+                        ast.function(arg),
+                        "ROLLUPADDISSUBTOTAL" | "ROLLUPISSUBTOTAL"
+                    ) {
+                        // Level filters are not outputs. Only a group followed
+                        // by its flag name contributes columns.
                         for pair in ast.args(arg).windows(2).filter(|p| ast.is_label(p[1])) {
-                            let group = pair[0];
-                            let keys = if ast.function(group) == "ROLLUPGROUP" {
-                                ast.args(group)
-                            } else {
-                                vec![group]
-                            };
-                            for k in keys {
-                                let Some(c) = self.group_column(k) else {
-                                    return Shape::default();
-                                };
-                                shape.columns.push(c);
-                            }
+                            self.add_grouping_keys(&mut shape, pair[0]);
                             flags.push(Column {
                                 role: "rollupFlag",
                                 ..Column::unknown(ast.name(pair[1]))
                             });
                         }
-                    } else if ast.function(arg).starts_with("ROLLUP") {
+                    } else if ast.is_grouping_column(arg)
+                        || ast.function(arg).starts_with("ROLLUP")
+                        || kind != "SUMMARIZECOLUMNS" && ast.kind(arg) == BracketedName
+                    {
+                        self.add_grouping_keys(&mut shape, arg);
+                    } else if kind != "SUMMARIZECOLUMNS" {
                         return Shape::default();
                     }
                 }
@@ -200,6 +422,7 @@ impl Plan {
             _ => return Shape::default(),
         }
 
+        let grouped_input = matches!(kind, "SUMMARIZE" | "GROUPBY").then(|| input(args[0]));
         let mut added = Vec::new();
         while let [first, rest @ ..] = projections {
             let (name, table, expr) = if ast.is_label(*first) && !rest.is_empty() {
@@ -216,22 +439,83 @@ impl Plan {
             } else {
                 return Shape::default();
             };
+            if kind == "SUMMARIZE" && ast.function(ast.unwrap(expr)) == "ISSUBTOTAL" {
+                added.push(Column {
+                    role: "rollupFlag",
+                    ..Column::unknown(name)
+                });
+                continue;
+            }
             let scope = matches!(kind, "SELECTCOLUMNS" | "ADDCOLUMNS").then_some(&shape);
-            let expr = ast.unwrap(ast.without_ignore(ast.unwrap(expr)));
-            let mut c = self.projection(expr, scope);
+            let mut c = self.projection(ast.unwrap(ast.without_ignore(ast.unwrap(expr))), scope);
+            c.evaluations.insert(expr);
+            for id in self.nodes(expr).filter(|&id| ast.is_unqualified_member(id)) {
+                self.bind_member(&mut c, id, scope.or(grouped_input.as_ref()));
+            }
+            // Earlier scalar VARs see the row at their declaration, not the
+            // projection's input. Keep their spans for enclosing GENERATEs.
+            for dep in self.active_dependencies(expr) {
+                if !ast.span(expr).contains(ast.span(dep.declaration))
+                    && !self.is_table(dep.expression)
+                {
+                    c.unresolved.extend(
+                        self.nodes(dep.expression)
+                            .filter(|&id| ast.is_unqualified_member(id)),
+                    );
+                }
+            }
+            if kind == "GROUPBY" {
+                c.role = "unknown";
+                c.lineage = Lineage::Unknown;
+            }
+            // A rename retains the original calculation. Replaying its
+            // materialized alias at a later projection would not reevaluate it.
+            c.expression.get_or_insert(expr);
             c.name = name;
             c.table = table;
             added.push(c);
         }
         if kind == "SELECTCOLUMNS" {
-            return Shape {
+            shape = Shape {
                 columns: added,
                 complete: true,
-                base: None,
+                ..Shape::default()
             };
+        } else {
+            shape.columns.extend(added);
         }
-        shape.columns.extend(added);
+        cache.insert(e, shape.clone());
         shape
+    }
+
+    fn bind_member(&self, column: &mut Column<'_>, member: Id, scope: Option<&Shape<'_>>) {
+        let mut matches = scope
+            .into_iter()
+            .flat_map(|s| &s.columns)
+            .filter(|input| eq(input.name, self.ast.name(member)));
+        if let Some(source) = matches.next() {
+            if matches.next().is_none() {
+                column.evaluations.extend(&source.evaluations);
+                column.unresolved.extend(&source.unresolved);
+            }
+        } else if scope.is_none_or(|s| s.complete) || !self.model.schema.is_null() {
+            column.unresolved.insert(member);
+        }
+    }
+
+    fn add_grouping_keys<'a>(&'a self, shape: &mut Shape<'a>, arg: Id) {
+        for key in self.ast.grouping_keys(arg) {
+            if let Some(c) = self.group_column(key) {
+                shape.columns.push(c);
+            } else if self.ast.kind(key) == BracketedName {
+                shape.columns.push(Column {
+                    role: "groupingKey",
+                    ..Column::unknown(self.ast.name(key))
+                });
+            } else {
+                shape.complete = false;
+            }
+        }
     }
 
     fn group_column(&self, id: Id) -> Option<Column<'_>> {
@@ -312,6 +596,9 @@ impl Plan {
             table,
             role: kind,
             lineage: Lineage::Direct(Member { kind, meta }),
+            expression: None,
+            evaluations: HashSet::new(),
+            unresolved: HashSet::new(),
         }
     }
 

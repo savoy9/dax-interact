@@ -114,7 +114,7 @@ test("inspection captures direct and prepared rewrites without changing caller e
   const events = [], timings = [];
   const client = new DaxClient({ schema, onInspect: event => events.push(event), onMetrics: m => timings.push(m) });
   try {
-    const dual = { highlights: request.filters, highlightMode: "dualQuery", explain: false };
+    const dual = { highlights: request.filters, highlightOutputs: [{ name: "Sales" }], highlightMode: "dualQuery", explain: false };
     const result = await client.rewrite(kpi, dual);
     assert.equal("explanation" in result, false);
     assert.match(result.highlightDax, /Key Account/);
@@ -344,7 +344,7 @@ test("SpaceParts: Fabric filter, paired highlights, handle reuse, disposal and t
     assert.match(filtered.dax, /KEEPFILTERS\(/);
     assert.match(filtered.dax, /TREATAS\(\{ "Key Account" \}, 'Account'\[Account Type\]/);
     assert.equal(filtered.metrics.prepareMs, 0);
-    const paired = await prepared.rewrite({ ...highlight, highlightMode: "singleQuery" });
+    const paired = await prepared.rewrite({ ...highlight, highlightOutputs: [{ name: "Sales" }], highlightMode: "singleQuery" });
     assert.match(paired.dax, /"__hl_Sales"/);
     assert.equal(paired.highlightDax, undefined);
     assert.equal(prepared.release(), true);
@@ -428,7 +428,7 @@ test("prepared result FILTER keeps scoped calculations separate from the interac
         const prepared = await client.prepare(dax);
         const filtered = await prepared.rewrite({ filters: [sinceJanuary] });
         assert.equal(filtered.status, schema ? "ok" : "degraded", JSON.stringify(filtered.diagnostics));
-        const dual = await prepared.rewrite({ highlights: [sinceJanuary], highlightMode: "dualQuery" });
+        const dual = await prepared.rewrite({ highlights: [sinceJanuary], highlightOutputs: [{ name: "V" }], highlightMode: "dualQuery" });
         assert.equal(dual.dax, dax);
         for (const output of [filtered.dax, dual.highlightDax]) {
           assert.ok(output.includes(`'T'[D] >= dt"2024-01-01T00:00:00"`));
@@ -474,11 +474,12 @@ test("prepared single-slot UNION filters the title and pre-rank summary, never t
       const filtered = await prepared.rewrite({ filters: [selection] });
       assert.equal(filtered.status, schema ? "ok" : "degraded");
       assert.equal(filtered.dax, expected("__ix_f1"));
-      const dual = await prepared.rewrite({ highlights: [selection] });
+      const highlight = { highlights: [selection], highlightOutputs: [{ name: "Count" }] };
+      const dual = await prepared.rewrite(highlight);
       assert.equal(dual.dax, dax);
       assert.equal(dual.highlightDax, expected("__ix_hl1"));
       for (const request of [
-        { highlights: [selection], highlightMode: "singleQuery" },
+        { ...highlight, highlightMode: "singleQuery" },
         { filters: [{ ...selection, mode: "nonVisual" }] },
         { filters: [{ ...selection, mode: "replace" }] },
       ]) {
@@ -626,7 +627,10 @@ test("unauthorized and stalled views degrade to syntax-only rewrites", async () 
 const capabilities = { crossFilter: true, singleQueryHighlight: true, dynamicSort: true, topNPaging: false };
 const roundTwoAnalysis = {
   tier: "Canonical", capabilities, diagnostics: [],
-  outputColumnsComplete: false, outputColumns: [],
+  outputColumnsComplete: false,
+  outputColumns: ["Year Month", "Month Start", "Sales", "Budget", "ReturnsPct", "OTD"].map((name, i) => ({
+    name, ...(i < 2 ? { table: "Trend Date" } : {}), ordinal: null, role: "unknown", lineage: { kind: "unknown" },
+  })),
   variables: [
     { name: "WindowStart", classification: "evaluation", tables: [] },
     { name: "WindowEnd", classification: "evaluation", tables: [] },
@@ -681,6 +685,65 @@ test("build checks support strict warnings and match the reference CLI with and 
     unlinkSync(config);
     unlinkSync(file);
     rmdirSync(directory);
+  }
+});
+
+test("SDK and WASM select prepared outputs and report the actual strategy and pair mapping", async () => {
+  const dax = `EVALUATE ROW("Sales", [Net sales EUR], "Amount", [Invoiced EUR], "Rate", DIVIDE([Net sales EUR], [Invoiced EUR]))`;
+  const bridge = await createEngine();
+  const client = new DaxClient({ schema });
+  const metadata = JSON.stringify(schema);
+  const { handle } = JSON.parse(bridge.prepareQuery(dax, null, metadata));
+  try {
+    const plan = await client.prepare(dax);
+    const active = { highlights: request.filters };
+    for (const [input, mode] of [
+      [{ ...active, highlightOutputs: [{ name: "Rate" }] }, "singleQuery"],
+      [{ ...active, highlightOutputs: [{ name: "Amount", ordinal: 1 }], highlightMode: "singleQuery" }, "singleQuery"],
+      [{ ...active, highlightOutputs: [{ ordinal: 0 }], highlightMode: "dualQuery" }, "dualQuery"],
+      [{ ...active, highlightOutputs: [{ ordinal: 1 }], baselineCached: true }, "highlightOnly"],
+      [{ highlights: [], highlightOutputs: [{ name: "Rate" }] }, undefined],
+    ]) {
+      const json = JSON.stringify(input);
+      for (const result of [await plan.rewrite(input), await client.rewrite(dax, input),
+        JSON.parse(bridge.rewritePrepared(handle, json)), JSON.parse(bridge.rewrite(dax, json, metadata))]) {
+        assert.equal(result.status, "ok", JSON.stringify(result.diagnostics));
+        assert.equal(result.appliedStrategy.highlightMode, mode);
+        if (mode === "singleQuery") {
+          const [ref] = input.highlightOutputs;
+          assert.deepEqual(result.addedOutputColumns, [{ role: "highlight", name: `__hl_${ref.name}`, ordinal: 3,
+            baseline: { name: ref.name, ordinal: ref.ordinal ?? 2 } }]);
+          assert.equal(result.dax.match(/__hl_/g).length, 1);
+          assert.ok(result.dax.includes(ref.ordinal === 1 ? "CALCULATE([Invoiced EUR]," : "CALCULATE(DIVIDE("));
+        } else {
+          assert.equal(result.addedOutputColumns, undefined);
+          assert.ok((result.highlightDax ?? result.dax).includes(dax.slice("EVALUATE ".length)));
+          assert.equal(result.highlightDax !== undefined, mode === "dualQuery");
+        }
+      }
+    }
+    for (const highlightOutputs of [undefined, [], "all", [{ name: "Missing" }], [{ ordinal: 9 }]]) {
+      const input = { ...active, highlightOutputs };
+      assert.equal((await plan.rewrite(input)).status, "refused");
+      assert.equal(JSON.parse(bridge.rewritePrepared(handle, JSON.stringify(input))).status, "refused");
+    }
+    const keys = `EVALUATE SUMMARIZECOLUMNS('Account'[Key], 'Customers'[Key], "Amount", [Invoiced EUR])`;
+    const ambiguous = await client.rewrite(keys, { ...active, highlightOutputs: [{ name: "Key" }] });
+    assert.equal(ambiguous.status, "refused");
+    assert.ok(ambiguous.diagnostics.some(d => d.message.includes("Ambiguous highlight output")));
+    const byPosition = await client.rewrite(keys, { ...active, highlightOutputs: [{ ordinal: 2 }] });
+    assert.deepEqual(byPosition.addedOutputColumns[0].baseline, { name: "Amount", ordinal: 2 });
+    const duplicate = dax.replace('"Sales"', '"AMOUNT"');
+    const refused = JSON.parse(bridge.rewrite(duplicate, JSON.stringify({ ...active, highlightOutputs: [{ ordinal: 1 }] }), metadata));
+    assert.equal(refused.status, "refused");
+    assert.ok(refused.diagnostics.some(d => d.code === "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+    const empty = fromFabric(fields, { revision: 2, filters: [], highlight: source(set("type")) });
+    assert.equal((await plan.rewrite(empty)).status, "refused");
+    assert.match((await plan.rewrite({ ...empty, highlightOutputs: [{ name: "Rate" }] })).dax, /FALSE\(\)/);
+  } finally {
+    client.dispose();
+    bridge.releaseQuery(handle);
+    bridge.free();
   }
 });
 
