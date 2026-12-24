@@ -43,7 +43,7 @@ impl Writer<'_, '_> {
             i = match ast.function(i) {
                 "TOPN" => *args.get(1)?,
                 "ADDCOLUMNS" | "CALCULATETABLE" | "FILTER" => *args.first()?,
-                "DISTINCT" | "VALUES" if args.len() == 1 && ast.kind(args[0]) != QualifiedName => {
+                "DISTINCT" | "VALUES" if args.len() == 1 && !ast.is_grouping_column(args[0]) => {
                     args[0]
                 }
                 "SUMMARIZECOLUMNS" | "SUMMARIZE" | "VALUES" | "DISTINCT" => {
@@ -93,7 +93,10 @@ impl Writer<'_, '_> {
                     ));
                 }
             }
-            if ast.kind(n) == BracketedName && parent != Some(QualifiedName) {
+            if ast.kind(n) == VariationExpression {
+                return Err(error("Cannot resolve a variation at TOPN.", n));
+            }
+            if ast.is_unqualified_member(n) {
                 let input = ast.args(top)[1];
                 if plan.computed_after_top(name, top)
                     || !(plan.is_measure(name)

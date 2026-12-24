@@ -6,6 +6,20 @@ Interaction requests and rewrite behavior. See the [README](../README.md) for an
 
 `check` accepts a file, a recursive directory or, in a configured project, no path. `--strict` fails on warnings as well as incompatibility. `check`, `rewrite` and `bench` accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
 
+### Initialize a project
+
+Run `dax-interact init` (or `npx dax-interact init` with the installed npm package) **from the intended project root**. Both CLIs create `dax-interact.config.json` in the current directory, not an ancestor. An existing file is an error unless you use `init --force`, which replaces it entirely, without merging. Neither command edits DAX or application code, installs skills, contacts a model or runs queries.
+
+Initialization lists `.dax` files and `model.sqlite` catalogs recursively in stable, project-relative order. It skips links and directories named `.git`, `node_modules`, `dist` or `target`. The starter selects `**/*.dax` and excludes those directories. The scan looks for local Model Schema snapshots named `schema.json`, `*-schema.json`, `*.schema.json` or any JSON file under a `models` directory. On Windows, matching ignores case but preserves the original paths.
+
+Both CLIs require UTF-8 snapshots for `init`, with at most one leading byte-order mark. Convert UTF-16 or UTF-32 files to UTF-8 first. Invalid candidates are reported and skipped. File access errors stop initialization. Valid snapshots become named models keyed by their relative paths, so two snapshots with the same filename stay distinct.
+
+The shared project resolver validates the starter before writing. Exit 0 means the file was written, **not** that the queries passed analysis. Missing inputs are listed, not invented. With no queries, add a `.dax` file before `check` can match the include. Usage and file errors exit 2.
+
+1. If you only have a Rayfin catalog, confirm case sensitivity and [import a snapshot](#import-a-model-schema) separately. `init` reports the catalog path without opening it.
+2. Checks are syntax-only until you set `"schema": "schema.json"` for a shared model or explicitly assign named models, for example `"queries": { "sales/**/*.dax": { "model": "models/sales.json" } }`. Even a single snapshot is not assigned automatically. Add other snapshot paths manually.
+3. Run `dax-interact check`, add any required [parameter bindings](#project-configuration) and rerun. Choose highlight outputs explicitly when wiring the visual; `init` does not infer intent from the query.
+
 ### Project configuration
 
 Both CLIs search upward from the working directory for the nearest `dax-interact.config.json`. They never merge parent files. Project paths are relative to that file, not to the shell. For example:
@@ -118,6 +132,8 @@ For `EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month], "Sales", [Net sales EUR
 Check actual headers and positions against your connector. Do not strip brackets or assume all connectors qualify names alike. For example, `SELECTCOLUMNS('Account', "Customer", 'Account'[Key])` produces an unqualified `Customer` with `role: "column"` and `lineage: {kind: "direct", source: {kind: "column", table: "Account", name: "Key"}}`. Only a direct **column** source identifies a candidate model field. `derived.dependencies` lists explicit model references in first-use order, not filter targets or the internals of measures. Constants have no dependencies. `dataType` is optional and comes from known schema types (including optional measure `dataType` or INFO.VIEW `DataType`).
 
 `SUMMARIZECOLUMNS` reports grouping keys, `ROLLUPADDISSUBTOTAL` flags (`rollupFlag`) and named expressions. A projected backing column for another projected field's `sortByColumn` is a `sortHelper`. `ROW`, `SELECTCOLUMNS`, `ADDCOLUMNS`, table variables and shape-preserving wrappers such as `TOPN` retain proven references. `outputColumnsComplete` means the full **shape** is known, not that every lineage is known. Ambiguous names, missing schema or unsupported expressions can yield `lineage: {kind: "unknown"}`; a role can also be `unknown`. `UNION` can keep first-input names without promising lineage. Joins and unknown inherited table widths can give incomplete lists and `null` ordinals. Require an explicit mapping when facts are missing; this metadata never gates rewriting.
+
+A variation such as `'Invoices'[Billing Date].[Date]` groups by the variation, not the base column. Filters on `'Invoices'[Billing Date]` preserve the suffix. The Model Schema does not describe the variation's output name, so the grouping makes `outputColumnsComplete` false and does not establish that the base column is available for sorting.
 
 Preparation caches the analysis. Successful rewrites report only additions as `addedOutputColumns` (omitted when unchanged). Insert these identities at their **final** ordinals in ascending order: a backing grouping column can come first, whereas a generated sort alias or an existing `singleQuery` highlight pair is appended. For example, sorting the summary above by Year Month adds `{"name":"Month Start","table":"Trend Date","role":"sortHelper","ordinal":0}`. In `dualQuery` the same additions apply to both outputs. No lineage pass runs on the rewritten DAX.
 
