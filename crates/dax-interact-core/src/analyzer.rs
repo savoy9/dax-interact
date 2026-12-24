@@ -678,10 +678,16 @@ impl Plan {
             .position(|arg| arg.is_some_and(|a| ast.span(a.index()).contains(ast.span(reset))))?;
         let per_row = match function {
             "ADDCOLUMNS" | "SELECTCOLUMNS" => offset % 2 == 1,
+            "SUMMARIZE" | "GROUPBY" => ast
+                .projections(call)
+                .iter()
+                .any(|p| ast.span(p.expression).contains(ast.span(reset))),
             "CONCATENATEX" | "TOPN" => offset % 2 == 0,
+            "LINESTX" => true,
             "FILTER" | "GENERATE" | "GENERATEALL" | "RANKX" | "SUMX" | "COUNTX" | "COUNTAX"
-            | "AVERAGEX" | "MINX" | "MAXX" | "PRODUCTX" | "MEDIANX" | "STDEVX.S" | "STDEVX.P"
-            | "VARX.S" | "VARX.P" | "PERCENTILEX.INC" | "PERCENTILEX.EXC" => offset == 0,
+            | "AVERAGEX" | "GEOMEANX" | "MINX" | "MAXX" | "PRODUCTX" | "MEDIANX" | "STDEVX.S"
+            | "STDEVX.P" | "FIRSTNONBLANK" | "LASTNONBLANK" | "VARX.S" | "VARX.P"
+            | "PERCENTILEX.INC" | "PERCENTILEX.EXC" => offset == 0,
             _ => false,
         };
         per_row.then_some(input.index())
@@ -698,12 +704,21 @@ impl Plan {
                     .is_none_or(|(_, a)| self.qualified(target).is_some_and(|(_, b)| eq(a, b)))
         };
         let mut preserved = Vec::new();
-        let wider = if selected.is_empty() {
+        let wider_role = if selected.is_empty() {
             ResetRole::Modifier
         } else {
             ResetRole::Table
         };
         for call in ast.ancestors(reset) {
+            // A materialized selection excluded from injection can replace
+            // the consumer's filters even when used only as a CALCULATE filter.
+            if !selected.is_empty()
+                && let Some(&variable) = self.variables.get(&call)
+                && (self.ignored(variable) || self.sites.iter().any(|s| s.forced))
+                && !self.filtered_at(reset, &self.tables(reset))
+            {
+                return Some(ResetRole::Table);
+            }
             let Some(input) = self.iterator_input(call, reset) else {
                 continue;
             };
@@ -734,7 +749,7 @@ impl Plan {
                 "TREATAS" if args.len() > 1 => (&args[1..], false),
                 "" if ast.kind(source) == TableConstructorExpression => continue,
                 // Unclassified inputs may project a wider shadow with lineage.
-                _ => return Some(wider),
+                _ => return Some(wider_role),
             };
             if inherits_filters && self.filtered_at(source, &self.tables(source)) {
                 preserved.extend_from_slice(columns);
@@ -758,7 +773,7 @@ impl Plan {
                                 && !preserved.iter().any(|&p| covers(p, target))
                     })
                 {
-                    return Some(wider);
+                    return Some(wider_role);
                 }
             }
         }
@@ -955,7 +970,15 @@ impl Plan {
 
     fn comparison_value(&self, expr: Id, reset: Id) -> bool {
         let value = self.resolve_input(expr);
-        let tables = self.tables(reset);
+        let mut tables = self.tables(reset);
+        // Global ALLSELECTED names no tables; the iterator supplies its scope.
+        if self.ast.function(reset) == "ALLSELECTED" && self.ast.args(reset).is_empty() {
+            for call in self.ast.ancestors(reset) {
+                if let Some(input) = self.iterator_input(call, reset) {
+                    tables.extend(self.tables(self.resolve_input(input)));
+                }
+            }
+        }
         if !self.filtered_at(value, &tables) {
             return false;
         }

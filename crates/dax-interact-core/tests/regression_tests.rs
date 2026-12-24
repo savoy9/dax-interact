@@ -604,6 +604,30 @@ fn filter_reset_selected_columns_used_only_as_calculate_filters_stay_responsive(
 }
 
 #[test]
+fn filter_reset_allselected_in_an_ignored_filter_var_can_replace_selected_keys() {
+    for (hint, warn) in [("ignore-filters", true), ("filter-target", false)] {
+        let query = format!(
+            "DEFINE\n-- @dax-interact: {hint}\nVAR ks = ALLSELECTED('Account'[Key])\nEVALUATE ROW(\"N\", CALCULATE(COUNTROWS('Account'), ks))"
+        );
+        let result = run_analyze(&query, None, Some(&schema_value()));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{result}");
+        assert_eq!(has_diag(&result, "DAXR3010_FILTER_RESET"), warn, "{result}");
+    }
+}
+
+#[test]
+fn filter_reset_global_allselected_comparisons_require_a_responsive_numerator() {
+    for (table, warn) in [("Account", false), ("Regions", true)] {
+        let query = format!(
+            r#"EVALUATE ROW("N", AVERAGEX(TREATAS({{1,2}}, 'Account'[Key]), DIVIDE(COUNTROWS('{table}'), CALCULATE(COUNTROWS('Account'), ALLSELECTED()))))"#
+        );
+        let result = run_analyze(&query, None, Some(&schema_value()));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{result}");
+        assert_eq!(has_diag(&result, "DAXR3010_FILTER_RESET"), warn, "{result}");
+    }
+}
+
+#[test]
 fn filter_reset_allselected_only_inherits_row_expressions() {
     let schema = schema_value();
     let keys = "TREATAS({1, 2}, 'Account'[Key])";
@@ -626,6 +650,7 @@ fn filter_reset_allselected_only_inherits_row_expressions() {
             false,
         ),
         (format!("PERCENTILEX.INC({keys}, {selected}, 0.5)"), true),
+        (format!("GEOMEANX({keys}, {selected})"), true),
     ] {
         let query = format!(r#"EVALUATE ROW("N", {value})"#);
         let result = run_analyze(&query, None, Some(&schema));
