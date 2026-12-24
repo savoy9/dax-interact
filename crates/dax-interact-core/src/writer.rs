@@ -405,7 +405,7 @@ impl<'a, 'b> Writer<'a, 'b> {
         let args = ast.args(call);
         let skip = if ast.function(call) == "ADDMISSINGITEMS" {
             args.iter()
-                .take_while(|&&a| ast.kind(a) == QualifiedName)
+                .take_while(|&&a| ast.is_grouping_column(a))
                 .count()
                 + 1
         } else {
@@ -418,7 +418,7 @@ impl<'a, 'b> Writer<'a, 'b> {
             .skip(skip)
         {
             let u = ast.unwrap(arg);
-            if ast.kind(u) == QualifiedName
+            if ast.is_grouping_column(u)
                 || self.removed.get(&call).is_some_and(|x| x.contains(&idx))
             {
                 continue;
