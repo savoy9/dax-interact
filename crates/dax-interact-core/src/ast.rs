@@ -220,6 +220,15 @@ impl Ast {
         Some((self.name(table.index()), self.name(member.index())))
     }
 
+    // A variation is a grouping key, not a projection of its base column.
+    pub fn is_grouping_column(&self, i: Id) -> bool {
+        matches!(self.kind(i), QualifiedName | VariationExpression)
+    }
+
+    pub fn is_unqualified_member(&self, i: Id) -> bool {
+        self.kind(i) == BracketedName && !self.parent(i).is_some_and(|p| self.is_grouping_column(p))
+    }
+
     pub fn order_by_items(&self, i: Id) -> Vec<Id> {
         self.tree
             .order_by_items(node(i))

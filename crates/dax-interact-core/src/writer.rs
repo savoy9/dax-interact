@@ -162,6 +162,9 @@ impl<'a, 'b> Writer<'a, 'b> {
         {
             let p = &filter.predicate;
             let mode = p["mode"].as_str().unwrap_or("keepFilters");
+            if plan.ranked_packet && mode == "nonVisual" {
+                return Err(self.missing());
+            }
             if mode == "replace" || !p["parameter"].is_null() {
                 return Err(Refusal::new(
                     "Replacement or named predicate requires a matching parameter with a default.",
@@ -405,7 +408,7 @@ impl<'a, 'b> Writer<'a, 'b> {
         let args = ast.args(call);
         let skip = if ast.function(call) == "ADDMISSINGITEMS" {
             args.iter()
-                .take_while(|&&a| ast.kind(a) == QualifiedName)
+                .take_while(|&&a| ast.is_grouping_column(a))
                 .count()
                 + 1
         } else {
@@ -418,7 +421,7 @@ impl<'a, 'b> Writer<'a, 'b> {
             .skip(skip)
         {
             let u = ast.unwrap(arg);
-            if ast.kind(u) == QualifiedName
+            if ast.is_grouping_column(u)
                 || self.removed.get(&call).is_some_and(|x| x.contains(&idx))
             {
                 continue;
