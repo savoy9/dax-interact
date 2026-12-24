@@ -605,6 +605,92 @@ fn inline_reset_applies_before_local_and_direct_scalar_evaluation() {
     }
 }
 
+fn assert_external_account_filter(calculation: &str) {
+    let result = success(
+        &format!("EVALUATE {calculation}"),
+        &account_request(),
+        Some(&schema_value()),
+    );
+    assert_eq!(
+        format!(
+            r#"EVALUATE CALCULATETABLE({calculation}, KEEPFILTERS(TREATAS({{ "Key Account" }}, 'Account'[Account Type])))"#
+        ),
+        result["dax"]
+    );
+}
+
+#[test]
+fn inline_reset_covers_local_topn_counts() {
+    let count = "COUNTROWS(VALUES('Account'[Account Type]))";
+    let top = "TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)";
+    assert_external_account_filter(&format!(
+        "CALCULATETABLE(VAR n = {count} RETURN {top}, REMOVEFILTERS('Account'))"
+    ));
+
+    let query = format!(
+        "EVALUATE VAR result = VAR n = {count} RETURN CALCULATETABLE({top}, REMOVEFILTERS('Account')) RETURN result"
+    );
+    let result = success(&query, &account_request(), Some(&schema_value()));
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains(&format!("VAR n = CALCULATE({count}, KEEPFILTERS(__ix_f1))")),
+        "{dax}"
+    );
+    assert!(
+        dax.contains("REMOVEFILTERS('Account'), KEEPFILTERS(__ix_f1))"),
+        "{dax}"
+    );
+}
+
+#[test]
+fn inline_reset_covers_scalar_projections_in_either_operand() {
+    assert_external_account_filter(
+        r#"CALCULATETABLE(NATURALINNERJOIN(ROW("K", 1), ROW("K", 1, "N", [Net sales EUR])), REMOVEFILTERS('Account'))"#,
+    );
+    let keys = "VALUES('Account'[Key])";
+    for (operator, projection) in [
+        (
+            "NATURALINNERJOIN",
+            r#"ADDCOLUMNS(VALUES('Account'[Key]), "N", [Net sales EUR])"#,
+        ),
+        (
+            "NATURALLEFTOUTERJOIN",
+            r#"ADDCOLUMNS(VALUES('Account'[Key]), "N", [Net sales EUR])"#,
+        ),
+        ("GENERATE", r#"ROW("N", [Net sales EUR])"#),
+        ("GENERATEALL", r#"ROW("N", [Net sales EUR])"#),
+    ] {
+        let local = format!(
+            "VAR n = [Net sales EUR] RETURN {}",
+            projection.replace("[Net sales EUR]", "n")
+        );
+        for operand in [projection, &local] {
+            for (left, right) in [(keys, operand), (operand, keys)] {
+                assert_external_account_filter(&format!(
+                    "CALCULATETABLE({operator}({left}, {right}), REMOVEFILTERS('Account'))"
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_reset_stops_at_earlier_operands_and_direct_groups() {
+    let query = r#"EVALUATE VAR earlier = ROW("N", [Net sales EUR]) RETURN CALCULATETABLE(GENERATE(SUMMARIZECOLUMNS('Account'[Key]), earlier), REMOVEFILTERS('Account'))"#;
+    let result = success(query, &account_request(), Some(&schema_value()));
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains(
+            r#"VAR earlier = CALCULATETABLE(ROW("N", [Net sales EUR]), KEEPFILTERS(__ix_f1))"#
+        ),
+        "{dax}"
+    );
+    assert!(
+        dax.ends_with("REMOVEFILTERS('Account'), KEEPFILTERS(__ix_f1))"),
+        "{dax}"
+    );
+}
+
 #[test]
 fn inline_reset_excludes_only_matching_selections_from_local_scalar_sites() {
     let schema = schema_value();

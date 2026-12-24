@@ -1285,13 +1285,13 @@ impl Plan {
                     calls.push(input);
                     input = args[0];
                 }
-                "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" if args.len() != 2 => break,
-                "NATURALLEFTOUTERJOIN"
-                | "NATURALINNERJOIN"
-                | "SUMMARIZECOLUMNS"
-                | "SUMMARIZE"
-                | "GROUPBY"
-                | "ROW" => {
+                "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" | "GENERATE" | "GENERATEALL"
+                    if args.len() == 2 =>
+                {
+                    calls.push(input);
+                    break;
+                }
+                "SUMMARIZECOLUMNS" | "SUMMARIZE" | "GROUPBY" | "ROW" => {
                     calls.push(input);
                     break;
                 }
@@ -1677,20 +1677,28 @@ impl Plan {
                 .state
                 .required_locals
                 .values()
+                .chain(self.state.local_count_variables.values())
                 .any(|v| contains(span, self.ast.span(v.declaration)))
         {
             return true;
         }
-        // Follow wrappers to an inline scalar projection, but not through a
-        // previously evaluated table VAR or a direct SUMMARIZECOLUMNS group.
-        if self.projection_lineage(input).into_iter().any(|call| {
-            contains(span, self.ast.span(call))
-                && matches!(
-                    self.ast.function(call),
-                    "ROW" | "ADDCOLUMNS" | "SELECTCOLUMNS" | "SUMMARIZE"
-                )
-        }) {
-            return true;
+        // Only follow projections evaluated inside this reset, not earlier
+        // table VARs or direct SUMMARIZECOLUMNS groups.
+        let mut pending = vec![input];
+        let mut seen = HashSet::new();
+        while let Some(source) = pending.pop() {
+            for call in self.projection_lineage(source) {
+                if !contains(span, self.ast.span(call)) || !seen.insert(call) {
+                    continue;
+                }
+                match self.ast.function(call) {
+                    "ROW" | "ADDCOLUMNS" | "SELECTCOLUMNS" | "SUMMARIZE" => return true,
+                    "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" | "GENERATE" | "GENERATEALL" => {
+                        pending.extend(self.ast.args(call));
+                    }
+                    _ => {}
+                }
+            }
         }
         !self.state.materialized_inputs.is_empty()
             && self.active_dependencies(input).iter().any(|v| {
