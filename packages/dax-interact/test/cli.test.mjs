@@ -125,6 +125,19 @@ test("project checks apply per-query settings from the nearest root in both CLIs
   assert.ok(explicit.every(q => !q.strict && q.schema === join(nested, "custom.json")));
 });
 
+test("Windows project checks match non-ASCII folder case and keep the requested alias",
+  { skip: process.platform !== "win32" }, t => {
+    const root = mkdtempSync(join(tmpdir(), "dax-project-case-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    writeFileSync(join(root, "dax-interact.config.json"), "{}");
+    const dir = join(root, "queries");
+    mkdirSync(dir);
+    writeFileSync(join(dir, "query.dax"), 'EVALUATE ROW("N", 1)');
+    symlinkSync(dir, join(root, "\u00c5"), "junction");
+    const rows = projectCheck(root, 0, "\u00e5");
+    assert.deepEqual(rows.map(q => q.path), [join("\u00e5", "query.dax")]);
+  });
+
 test("both CLIs reject stale declarations, conflicts and missing inputs without partial output", t => {
   const root = mkdtempSync(join(tmpdir(), "dax-invalid-project-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
