@@ -10,7 +10,7 @@ GitHub Issues on `savoy9/dax-interact` via the `gh` CLI. See `docs/agents/issue-
 
 ### Triage labels
 
-Canonical five-role triage vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`) plus `automerge:approved` for automated PR review gating. See `docs/agents/triage-labels.md`.
+`ready-for-human` blocks autonomous implementation. `ready-for-agent` permits implementation and PR creation, not merge. Copy the independent `human-review-required` label from issues to PRs; never auto-approve or auto-merge those PRs. See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
@@ -24,4 +24,4 @@ Keep Cargo and npm sources public in the repository, including lockfiles. Config
 
 - Rust stable: `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo build --release --locked -p dax-interact-cli`.
 - SDK (Node 22.3+, Chrome): follow `README.md` for the WASM target, matching wasm-bindgen CLI and `DAX_INTERACT_CLI` path. In `packages/dax-interact`, run `npm install`, `npm run build` (generates WASM types), `npm run typecheck`, `npm test`.
-- Check `docs/agents/triage-labels.md` for mandatory human review before changing CI, feeds, contracts, tests, CLI behavior or dependencies.
+- Check `docs/agents/triage-labels.md` when scoping work and again against the actual diff for mandatory human review before merge.
