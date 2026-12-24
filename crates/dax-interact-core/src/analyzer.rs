@@ -52,6 +52,7 @@ pub(crate) struct Variable {
 
 struct PlacementReset {
     call: Id,
+    input: Span,
     modifier: Id,
     scoped: bool,
 }
@@ -1190,6 +1191,10 @@ impl Plan {
                     .is_some_and(|(t, c)| self.is_measure_in_table(t, c)),
                 CallExpression => match self.ast.function(n) {
                     "MIN" | "MAX" => self.ast.argument_slot_count(n) == 1,
+                    // A constructor supplies its own rows. Its expressions are
+                    // visited separately, so measures inside it still count.
+                    "COUNTROWS" => !matches!(self.ast.args(n)[..], [arg]
+                        if self.ast.kind(self.ast.unwrap(arg)) == TableConstructorExpression),
                     name => name == "CALCULATE" || aggregate(name),
                 },
                 _ => false,
@@ -1415,7 +1420,27 @@ impl Plan {
             match self.ast.function(call) {
                 "GENERATESERIES" => return eq(name, "Value"),
                 "CALENDAR" | "CALENDARAUTO" => return eq(name, "Date"),
-                _ if self.ast.kind(call) == TableConstructorExpression => return eq(name, "Value"),
+                _ if self.ast.kind(call) == TableConstructorExpression => {
+                    let width = self
+                        .ast
+                        .child(call, RowConstructorExpression)
+                        .map_or(1, |row| self.ast.children(row).len());
+                    return if width == 1 {
+                        eq(name, "Value")
+                    } else {
+                        (1..=width).any(|i| eq(name, &format!("Value{i}")))
+                    };
+                }
+                "SUMMARIZECOLUMNS" | "SUMMARIZE"
+                    if self
+                        .ast
+                        .args(call)
+                        .into_iter()
+                        .take_while(|&arg| !self.ast.is_label(arg))
+                        .any(|arg| self.qualified(arg).is_some_and(|(_, col)| eq(col, name))) =>
+                {
+                    return true;
+                }
                 _ => {}
             }
             if matches!(
@@ -1727,7 +1752,8 @@ impl Plan {
                 .map(|v| (v.expression, None)),
         );
         for (expr, source) in std::mem::take(&mut self.state.reset_scalars) {
-            if !self.evaluates_in(expr, source) && !self.reads(expr) {
+            let evaluates = self.evaluates_in(expr, source);
+            if !evaluates && !self.reads(expr) {
                 continue;
             }
             let span = self.ast.span(expr);
@@ -1736,7 +1762,15 @@ impl Plan {
                 continue;
             }
             for reset in &mut self.placement_resets {
-                reset.scoped |= contains(self.ast.span(self.ast.args(reset.call)[0]), span);
+                if contains(reset.input, span) {
+                    reset.scoped = true;
+                    if evaluates
+                        && self.model.schema.is_null()
+                        && let Some(site) = self.sites.iter_mut().find(|s| s.node == reset.call)
+                    {
+                        site.evaluates = true;
+                    }
+                }
             }
         }
         if !self.top_after_output
@@ -1796,8 +1830,7 @@ impl Plan {
             .iter()
             .filter(|reset| {
                 let modifier = reset.modifier;
-                let input = ast.span(ast.args(reset.call)[0]);
-                if !reset.scoped && !ranks.iter().any(|&rank| contains(input, rank)) {
+                if !reset.scoped && !ranks.iter().any(|&rank| contains(reset.input, rank)) {
                     return false;
                 }
                 let args = ast.args(modifier);
@@ -1822,7 +1855,7 @@ impl Plan {
                     }
                 })
             })
-            .map(|reset| (reset.call, ast.span(ast.args(reset.call)[0])))
+            .map(|reset| (reset.call, reset.input))
             .collect()
     }
 
@@ -2175,7 +2208,7 @@ impl Plan {
                 pending.push((init, skip));
             }
             let tables = self.tables(expression);
-            let evaluates = self.evaluates(expression);
+            let evaluates = self.evaluates_in(expression, None);
             let scope = self.ast.unwrap(expression);
             if !ignore
                 && self.ast.kind(scope) == VariableExpression
@@ -2508,6 +2541,7 @@ impl Plan {
                     self.placement_resets
                         .extend(resets.into_iter().map(|modifier| PlacementReset {
                             call: e,
+                            input: self.ast.span(input),
                             modifier,
                             scoped,
                         }));

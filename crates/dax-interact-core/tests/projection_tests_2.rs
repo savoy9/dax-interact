@@ -634,6 +634,10 @@ fn inline_reset_keeps_grouping_for_constant_locals() {
             "TOPN(MIN(1, 2), SUMMARIZECOLUMNS('Account'[Key]), 'Account'[Key], ASC)",
             r#"VAR n = MAX(1, 2) RETURN SUMMARIZECOLUMNS('Account'[Key], "N", n)"#,
         ),
+        (
+            r#"SUMMARIZECOLUMNS('Account'[Key], "N", COUNTROWS({1, 2}))"#,
+            r#"VAR n = COUNTROWS({1, 2}) RETURN SUMMARIZECOLUMNS('Account'[Key], "N", n)"#,
+        ),
     ] {
         for input in [inline, local] {
             let query = format!("EVALUATE CALCULATETABLE({input}, REMOVEFILTERS('Account'))");
@@ -700,6 +704,8 @@ fn inline_reset_preserves_earlier_measures_and_iterator_columns_without_schema()
         "{result}"
     );
     for input in [
+        r#"GENERATE(VALUES('Account'[Key]), SELECTCOLUMNS({(1, 2)}, "Y", [Value2]))"#,
+        r#"SELECTCOLUMNS(SUMMARIZECOLUMNS('Account'[Key]), "K", [Key])"#,
         r#"GENERATE(SUMMARIZECOLUMNS('Account'[Key], "S", 1), ROW("Copy", [S]))"#,
         r#"GENERATE(VALUES('Account'[Key]), ADDCOLUMNS(GENERATESERIES(1, 3), "Twice", [Value] * 2))"#,
         r#"GENERATE(VALUES('Account'[Key]), TOPN(2, GENERATESERIES(1, 5), [Value], DESC))"#,
@@ -711,6 +717,28 @@ fn inline_reset_preserves_earlier_measures_and_iterator_columns_without_schema()
                 .as_str()
                 .unwrap()
                 .contains("REMOVEFILTERS('Account'), KEEPFILTERS("),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn inline_reset_uses_lexical_measure_names_in_bound_calculations() {
+    for (query, expected) in [
+        (
+            r#"EVALUATE VAR result = CALCULATETABLE(ROW("Net sales EUR", [Net sales EUR]), REMOVEFILTERS('Account')) RETURN result"#,
+            "REMOVEFILTERS('Account')), KEEPFILTERS(",
+        ),
+        (
+            r#"EVALUATE VAR result = VAR n = [Invoice line count] RETURN CALCULATETABLE(TOPN(n, SUMMARIZECOLUMNS('Account'[Key], "Invoice line count", 1), 'Account'[Key], ASC), REMOVEFILTERS('Account')) RETURN result"#,
+            "VAR n = CALCULATE([Invoice line count], KEEPFILTERS(",
+        ),
+    ] {
+        let result = run_rewrite(query, &account_request(), None);
+        assert!(
+            result["dax"]
+                .as_str()
+                .is_some_and(|dax| dax.contains(expected)),
             "{result}"
         );
     }
