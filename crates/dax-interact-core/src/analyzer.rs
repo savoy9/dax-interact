@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 mod output;
+pub(crate) use output::{HighlightOutput, HighlightPair};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Projection {
@@ -59,7 +60,7 @@ pub(crate) struct Plan {
     bound_resets: Vec<(Id, Id)>,
     pub tops: Vec<Id>,
     pub aliases: IndexMap<String, Id>,
-    pub highlights: Vec<Projection>,
+    pub highlight_outputs: Vec<HighlightOutput>,
     pub analysis: Value,
     pub evaluate: Option<Id>,
     pub output: Option<Id>,
@@ -84,6 +85,8 @@ pub(crate) struct Plan {
 struct AnalysisState {
     diagnostics: Vec<Value>,
     ambiguous: bool,
+    duplicate_alias: bool,
+    pairable: HashSet<Id>,
     visited: HashSet<(usize, bool, bool)>,
     materialized_inputs: HashSet<Id>,
     iterator_scopes: HashSet<Id>,
@@ -134,7 +137,7 @@ impl Plan {
             bound_resets: vec![],
             tops: vec![],
             aliases: IndexMap::new(),
-            highlights: vec![],
+            highlight_outputs: vec![],
             analysis: Value::Null,
             output: None,
             output_join_lefts: vec![],
@@ -421,16 +424,13 @@ impl Plan {
             .bindings
             .values()
             .any(|b| !b.is_null() && b["kind"] != "scalar");
-        let single = valid
-            && !self.model.schema.is_null()
-            && !self.state.ambiguous
-            && !self.highlights.is_empty()
-            && self.highlight_site.is_some();
+        let (columns, complete) = self.output_columns(parsed && !unsupported_query);
+        let single = valid && self.highlight_outputs.iter().any(|o| o.pair.is_some());
         if !single && let Some(expr) = self.evaluate.and_then(|e| self.ast.expr(e)) {
             self.diagnostic(
                 "DAXR3011_NO_HIGHLIGHT",
-                "No safe paired measure projection.",
-                "Use dualQuery or expose direct measures.",
+                "No safe paired output projection.",
+                "Use dualQuery or expose a recalculable measure or expression.",
                 expr,
                 "info",
             );
@@ -446,7 +446,11 @@ impl Plan {
                 ));
             }
         }
-        let sort = valid && !self.state.ambiguous && self.tops.len() <= 1 && self.output.is_some();
+        let sort = valid
+            && !self.state.ambiguous
+            && !self.state.duplicate_alias
+            && self.tops.len() <= 1
+            && self.output.is_some();
         let tier = if !valid || (!automatic && !explicit && self.parameters.is_empty()) {
             "Incompatible"
         } else if self.parameters.is_empty() {
@@ -456,7 +460,6 @@ impl Plan {
         } else {
             "Hybrid"
         };
-        let (columns, complete) = self.output_columns(parsed && !unsupported_query);
         self.analysis = json!({
             "tier": tier,
             "capabilities": {
@@ -2242,8 +2245,7 @@ impl Plan {
                     && (!self.has_known_lineage(args[0], &mut HashMap::new())
                         || !self
                             .computed_columns(args[0], &mut HashMap::new())
-                            .is_empty()
-                        || self.highlight_collision(args[0]))
+                            .is_empty())
                 {
                     self.highlight_site = None;
                 }
@@ -2617,12 +2619,6 @@ impl Plan {
         }
     }
 
-    fn highlight_collision(&self, c: Id) -> bool {
-        self.highlights
-            .iter()
-            .any(|p| self.has_alias(c, &format!("__hl_{}", p.alias), &mut HashSet::new()))
-    }
-
     fn register_output(&mut self, c: Id, output: bool) {
         if output {
             self.output = Some(c);
@@ -2646,9 +2642,7 @@ impl Plan {
         }
         for p in self.ast.projections(c) {
             let expr = self.ast.without_ignore(p.expression);
-            if self.references(expr, &computed) {
-                complete = false;
-            }
+            let mut pairable = !self.references(expr, &computed);
             for dep in self.active_dependencies(expr) {
                 let outer_local = !self.in_query_chain(dep.declaration);
                 if outer_local && !self.encloses(dep.declaration, c) {
@@ -2666,7 +2660,7 @@ impl Plan {
                         continue;
                     }
                     self.visit(dep.expression, false, hint, false);
-                    complete = false;
+                    pairable = false;
                 } else {
                     let reads = self.reads_filter_context(value);
                     let start = self.ast.span(dep.expression).start;
@@ -2676,7 +2670,7 @@ impl Plan {
                         self.state.required_scalars.insert(start);
                     }
                     if self.evaluates(value) || reads {
-                        complete = false;
+                        pairable = false;
                     }
                 }
             }
@@ -2684,15 +2678,17 @@ impl Plan {
                 continue;
             }
             if self.aliases.contains_key(&key(&p.alias)) {
-                self.ambiguous(c);
+                // An ordinal can still identify either projection, but an
+                // alias-based sort cannot safely choose between them.
+                self.state.duplicate_alias = true;
             } else {
                 self.aliases.insert(key(&p.alias), p.expression);
             }
-            if self.evaluates(expr) {
-                self.highlights.push(p);
+            if pairable && self.evaluates(expr) {
+                self.state.pairable.insert(p.expression);
             }
         }
-        if output && complete && !self.highlights.is_empty() && !self.highlight_collision(c) {
+        if output && complete && !self.state.pairable.is_empty() {
             self.highlight_site = Some(c);
         }
     }

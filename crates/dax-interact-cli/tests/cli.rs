@@ -421,7 +421,7 @@ fn text_rewrite_labels_the_second_query_and_reads_bom_encoded_files() {
         .collect();
     fs::write(dir.join("query.dax"), utf16).unwrap();
     let request = "\u{feff}".to_owned()
-        + r#"{"highlightMode":"dualQuery","highlights":[{"kind":"set","column":{"table":"Account","column":"Account Type"},"values":["Key Account"]}]}"#;
+        + r#"{"highlightMode":"dualQuery","highlightOutputs":[{"name":"Sales"}],"highlights":[{"kind":"set","column":{"table":"Account","column":"Account Type"},"values":["Key Account"]}]}"#;
     let utf32: Vec<_> = request
         .chars()
         .flat_map(|c| (c as u32).to_be_bytes())

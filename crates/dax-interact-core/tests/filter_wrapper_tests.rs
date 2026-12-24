@@ -175,7 +175,7 @@ fn grouped_result_intersects_summary_once_before_scoped_aggregation() {
             assert_eq!(expected, grouped_rows(result["dax"].as_str().unwrap()));
             let dual = run_rewrite(
                 query,
-                &json!({"highlightMode":"dualQuery","highlights":[since_january()]}),
+                &json!({"highlightMode":"dualQuery","highlightOutputs": [{"name":"V"}], "highlights":[since_january()]}),
                 schema,
             );
             assert_eq!(query, dual["dax"]);
@@ -213,7 +213,7 @@ fn result_wrapper_hints_control_filter_and_dual_placement() {
         let target = query.replace("ignore-filters", "filter-target");
         for request in [
             json!({"filters":[selection]}),
-            json!({"highlights":[selection],"highlightMode":"dualQuery"}),
+            json!({"highlightOutputs": [{"name":"V"}], "highlights":[selection],"highlightMode":"dualQuery"}),
         ] {
             let ignored = run_rewrite(&query, &request, None);
             assert!(
@@ -258,7 +258,7 @@ fn grouped_result_rejects_uncertain_keys_and_context_overrides() {
     for query in [GROUPED, &targeted] {
         let result = run_rewrite(
             query,
-            &json!({"highlightMode":"dualQuery","highlights":[conflict]}),
+            &json!({"highlightMode":"dualQuery","highlightOutputs": [{"name":"V"}], "highlights":[conflict]}),
             None,
         );
         assert!(

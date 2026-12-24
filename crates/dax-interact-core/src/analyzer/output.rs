@@ -1,5 +1,25 @@
 use super::*;
 
+pub(crate) struct HighlightOutput {
+    pub name: String,
+    pub ordinal: Option<usize>,
+    supported: bool,
+    pub pair: Option<Id>,
+}
+
+pub(crate) struct HighlightPair<'a> {
+    pub baseline: &'a HighlightOutput,
+    pub expression: Id,
+    pub name: String,
+}
+
+struct ProjectionFact {
+    name: String,
+    ordinal: Option<usize>,
+    expression: Option<Id>,
+    role: &'static str,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Member<'a> {
     kind: &'static str,
@@ -25,6 +45,7 @@ struct Column<'a> {
     table: Option<&'a str>,
     role: &'static str,
     lineage: Lineage<'a>,
+    expression: Option<Id>,
 }
 
 impl<'a> Column<'a> {
@@ -34,6 +55,7 @@ impl<'a> Column<'a> {
             table: None,
             role: "unknown",
             lineage: Lineage::Unknown,
+            expression: None,
         }
     }
 
@@ -68,7 +90,7 @@ struct Shape<'a> {
 }
 
 impl Plan {
-    pub(super) fn output_columns(&self, ordinary_query: bool) -> (Vec<Value>, bool) {
+    pub(super) fn output_columns(&mut self, ordinary_query: bool) -> (Vec<Value>, bool) {
         let Some(expr) = self
             .evaluate
             .and_then(|e| self.ast.expr(e))
@@ -86,7 +108,9 @@ impl Plan {
                 backing.insert((key(table), key(sort)));
             }
         }
+        let complete = shape.complete;
         let mut columns = Vec::with_capacity(shape.columns.len());
+        let mut projections = Vec::with_capacity(shape.columns.len());
         for (ordinal, mut c) in shape.columns.into_iter().enumerate() {
             if !backing.is_empty()
                 && let Lineage::Direct(m) = c.lineage
@@ -98,9 +122,153 @@ impl Plan {
             {
                 c.role = "sortHelper";
             }
-            columns.push(c.json(shape.complete.then_some(ordinal)));
+            let ordinal = complete.then_some(ordinal);
+            projections.push(ProjectionFact {
+                name: c.name.to_owned(),
+                ordinal,
+                expression: c.expression,
+                role: c.role,
+            });
+            columns.push(c.json(ordinal));
         }
-        (columns, shape.complete)
+        // A join or iterator can expose named extensions without proving
+        // its result order or lineage. Never assign ordinals in that case.
+        if !complete && columns.is_empty() {
+            let root = self.resolve_input(expr);
+            let sources = match self.ast.function(root) {
+                "GENERATE" | "GENERATEALL" => self.ast.args(root),
+                _ => vec![expr],
+            };
+            for source in sources {
+                self.named_extensions(source, &mut projections, &mut HashSet::new());
+            }
+        }
+        let can_pair =
+            self.highlight_site.is_some() && !self.model.schema.is_null() && !self.state.ambiguous;
+        let names: HashSet<_> = projections.iter().map(|p| key(&p.name)).collect();
+        for ProjectionFact {
+            name,
+            ordinal,
+            expression,
+            role,
+        } in projections
+        {
+            let supported = role == "measure"
+                || expression.is_some_and(|e| {
+                    matches!(role, "unknown" | "expression")
+                        && (self.depends_on_evaluation(e) || self.reads_filter_context(e))
+                });
+            let pair = expression.filter(|e| {
+                supported
+                    && can_pair
+                    && self.state.pairable.contains(e)
+                    && !names.contains(&key(&format!("__hl_{name}")))
+            });
+            self.highlight_outputs.push(HighlightOutput {
+                name,
+                ordinal,
+                supported,
+                pair,
+            });
+        }
+        (columns, complete)
+    }
+
+    fn named_extensions(
+        &self,
+        input: Id,
+        result: &mut Vec<ProjectionFact>,
+        seen: &mut HashSet<Id>,
+    ) {
+        for call in self.projection_lineage(input) {
+            if !seen.insert(call) {
+                return;
+            }
+            if matches!(
+                self.ast.function(call),
+                "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN"
+            ) {
+                for side in self.ast.args(call) {
+                    self.named_extensions(side, result, seen);
+                }
+                return;
+            }
+            for p in self.ast.projections(call) {
+                result.push(ProjectionFact {
+                    name: p.alias,
+                    ordinal: None,
+                    expression: Some(p.expression),
+                    role: "expression",
+                });
+            }
+            if self.ast.function(call) != "ADDCOLUMNS" {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn select_highlights(
+        &self,
+        refs: &Value,
+    ) -> Result<Option<Vec<HighlightPair<'_>>>, Refusal> {
+        let invalid = |message| {
+            Refusal::new(message)
+            .hint("Set highlightOutputs to distinct measures or calculated outputs from outputColumns; supply a zero-based ordinal for duplicate names.")
+        };
+        if list(refs).is_empty() {
+            return Err(invalid(
+                "Active highlights require nonempty highlightOutputs.",
+            ));
+        }
+        let mut selected = HashSet::new();
+        let mut pairs = Vec::new();
+        let mut aliases = HashSet::new();
+        for reference in list(refs) {
+            let name = reference["name"].as_str();
+            let ordinal = reference.get("ordinal");
+            if name.is_none() && ordinal.is_none()
+                || name.is_some_and(|s| s.trim().is_empty() || s == "*")
+            {
+                return Err(invalid(
+                    "Expected an explicit highlight output name or ordinal.",
+                ));
+            }
+            let mut matches = self.highlight_outputs.iter().enumerate().filter(|(_, o)| {
+                name.is_none_or(|s| eq(s, &o.name))
+                    && ordinal.is_none_or(|n| o.ordinal.is_some_and(|i| n == i))
+            });
+            let Some((index, output)) = matches.next() else {
+                return Err(invalid("Highlight output not found."));
+            };
+            if matches.next().is_some() {
+                return Err(invalid("Ambiguous highlight output name."));
+            }
+            if !selected.insert(index) {
+                return Err(invalid("Repeated highlight output."));
+            }
+            if !output.supported {
+                return Err(invalid(
+                    "Highlight output is not a recalculable measure or expression.",
+                ));
+            }
+            if let Some(expression) = output.pair {
+                let mut name = format!("__hl_{}", output.name);
+                if !aliases.insert(key(&name)) {
+                    name = format!("{name}_{index}");
+                    if !aliases.insert(key(&name))
+                        || self.highlight_outputs.iter().any(|o| eq(&name, &o.name))
+                    {
+                        continue;
+                    }
+                }
+                pairs.push(HighlightPair {
+                    baseline: output,
+                    expression,
+                    name,
+                });
+            }
+        }
+        Ok((pairs.len() == selected.len()).then_some(pairs))
     }
 
     fn shape(&self, expr: Id, depth: usize) -> Shape<'_> {
@@ -152,6 +320,7 @@ impl Plan {
                 for c in &mut shape.columns {
                     c.role = "unknown";
                     c.lineage = Lineage::Unknown;
+                    c.expression = None;
                 }
                 return shape;
             }
@@ -215,8 +384,10 @@ impl Plan {
                 return Shape::default();
             };
             let scope = matches!(kind, "SELECTCOLUMNS" | "ADDCOLUMNS").then_some(&shape);
-            let expr = ast.unwrap(ast.without_ignore(ast.unwrap(expr)));
-            let mut c = self.projection(expr, scope);
+            let mut c = self.projection(ast.unwrap(ast.without_ignore(ast.unwrap(expr))), scope);
+            // A rename retains the original calculation. Replaying its
+            // materialized alias at a later projection would not reevaluate it.
+            c.expression.get_or_insert(expr);
             c.name = name;
             c.table = table;
             added.push(c);
@@ -310,6 +481,7 @@ impl Plan {
             table,
             role: kind,
             lineage: Lineage::Direct(Member { kind, meta }),
+            expression: None,
         }
     }
 

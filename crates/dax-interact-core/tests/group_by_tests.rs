@@ -222,7 +222,8 @@ fn explicit_group_by_target_falls_back_from_paired_highlights() {
             run_analyze(&query, None, Some(&dm))["capabilities"]["singleQueryHighlight"]
         );
 
-        let request = json!({ "highlights": [since_january()] });
+        let request =
+            json!({ "highlightOutputs": [{"name":"N"}], "highlights": [since_january()] });
         let automatic = success(&query, &request, Some(&dm));
         assert_eq!("dualQuery", automatic["appliedStrategy"]["highlightMode"]);
         assert!(has_diag(&automatic, "DAXR3012_HIGHLIGHT_FALLBACK"));
@@ -233,7 +234,7 @@ fn explicit_group_by_target_falls_back_from_paired_highlights() {
 
         let cached = success(
             &query,
-            &json!({ "highlights": [since_january()], "baselineCached": true }),
+            &json!({ "highlightOutputs": [{"name":"N"}], "highlights": [since_january()], "baselineCached": true }),
             Some(&dm),
         );
         assert_eq!("highlightOnly", cached["appliedStrategy"]["highlightMode"]);
@@ -246,7 +247,7 @@ fn explicit_group_by_target_falls_back_from_paired_highlights() {
 
         let paired = run_rewrite(
             &query,
-            &json!({ "highlights": [since_january()], "highlightMode": "singleQuery" }),
+            &json!({ "highlightOutputs": [{"name":"N"}], "highlights": [since_january()], "highlightMode": "singleQuery" }),
             Some(&dm),
         );
         assert_eq!("refused", paired["status"]);

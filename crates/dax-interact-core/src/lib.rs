@@ -346,8 +346,10 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
                 "Highlights require intersecting predicates, not bindings.",
             ));
         }
+        let mut pairs = None;
         if !highlights.is_empty() {
-            let single = plan.analysis["capabilities"]["singleQueryHighlight"] == true;
+            pairs = plan.select_highlights(&request["highlightOutputs"])?;
+            let single = pairs.is_some();
             let cached = request["baselineCached"] == true;
             let requested_mode = request
                 .get("highlightMode")
@@ -366,11 +368,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
                 } else if single {
                     m = "singleQuery";
                     if let Some(t) = trace.as_mut() {
-                        t.strategy(
-                            "highlight.paired",
-                            m,
-                            "Direct measure projections can be paired.",
-                        );
+                        t.strategy("highlight.paired", m, "All selected outputs can be paired.");
                     }
                 } else {
                     m = if cached { "highlightOnly" } else { "dualQuery" };
@@ -382,14 +380,14 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
                             if plan.model.schema.is_null() {
                                 "Pairing requires a model schema."
                             } else {
-                                "No safe paired measure projection."
+                                "Not all selected outputs can be paired safely."
                             },
                         );
                     }
                     diagnostics.push(plan.report(
                         "DAXR3012_HIGHLIGHT_FALLBACK",
                         &format!("Using {m}."),
-                        "Expose direct measure projections for singleQuery.",
+                        "Expose recalculable projections for all selected outputs to use singleQuery.",
                         ast.span(ast.expr(eval).unwrap()),
                         "warning",
                     ));
@@ -402,12 +400,12 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
                         "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT",
                         "output",
                         ast.expr(eval).unwrap(),
-                        "Cannot pair measures for singleQuery. Request auto or dualQuery instead.",
+                        "Cannot pair every selected output. Request auto or dualQuery instead.",
                     );
                 }
-                let mut e = Refusal::new("Cannot synthesize paired measures.")
+                let mut e = Refusal::new("Cannot safely pair every selected highlight output.")
                     .code("DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT")
-                    .hint("Use auto or dualQuery.");
+                    .hint("Use auto or dualQuery, or supply schema and select independently recalculable projections with unused __hl_ aliases.");
                 e.node = plan.output;
                 return Err(e);
             }
@@ -440,8 +438,10 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
             let mut w = Writer::new(plan, request, trace.as_mut());
             let remaining = w.bind(filters)?;
             w.inject(&remaining, if subset { &highlights } else { &[] })?;
-            if mode == Some("singleQuery") {
-                w.pair(&highlights)?;
+            if mode == Some("singleQuery")
+                && let Some(pairs) = &pairs
+            {
+                w.pair(&highlights, pairs)?;
             }
             w.sort()?;
             sites += w.injected;
@@ -577,7 +577,9 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
         "boundParameters": bound,
         "injectedSites": sites
     });
-    if let Some(mode) = mode {
+    if let Some(mode) = mode
+        && result["status"] != "refused"
+    {
         strategy["highlightMode"] = mode.into();
     }
     result["appliedStrategy"] = strategy;

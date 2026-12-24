@@ -455,7 +455,11 @@ impl<'a, 'b> Writer<'a, 'b> {
         Ok(())
     }
 
-    pub fn pair(&mut self, highlights: &[Filter]) -> Result<(), Refusal> {
+    pub fn pair(
+        &mut self,
+        highlights: &[Filter],
+        pairs: &[HighlightPair<'_>],
+    ) -> Result<(), Refusal> {
         let args = highlights
             .iter()
             .map(|f| f.apply(&self.hoist(f, true)))
@@ -466,23 +470,26 @@ impl<'a, 'b> Writer<'a, 'b> {
         let close = ast
             .delimiters(site)
             .map_or(ast.span(site).end - 1, |(_, c)| c.start);
-        for p in &self.plan.highlights {
+        for p in pairs {
             let expr = self.render(Some(ast.without_ignore(p.expression)))?;
             let mut calc = format!("CALCULATE({expr}, {args})");
             if ast.function(site) == "SUMMARIZECOLUMNS" {
                 calc = format!("IGNORE({calc})");
             }
-            let name = format!("__hl_{}", p.alias);
-            self.insert(close, format!(", {}, {calc}", quote_string_literal(&name)));
+            self.insert(
+                close,
+                format!(", {}, {calc}", quote_string_literal(&p.name)),
+            );
             self.added_output_columns
-                .push(json!({"name":name, "role":"highlight"}));
+                .push(json!({"name":p.name, "role":"highlight",
+                    "baseline":{"name":p.baseline.name,"ordinal":p.baseline.ordinal}}));
         }
         if let Some(t) = self.trace.as_deref_mut() {
             t.add(
                 "highlight.projection",
                 "projection",
                 site,
-                "Add paired measures at this projection.",
+                "Add the selected highlight pairs at this projection.",
             );
         }
         self.injected += 1;

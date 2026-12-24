@@ -277,7 +277,7 @@ fn generate_refuses_unsupported_arguments_and_paired_highlights() {
     }
     let result = run_rewrite(
         r#"EVALUATE GENERATEALL(VALUES('Account'[Key]), ROW("N", [Net sales EUR]))"#,
-        &json!({"highlights": account_filters(), "highlightMode":"singleQuery"}),
+        &json!({"highlightOutputs": [{"name":"N"}], "highlights": account_filters(), "highlightMode":"singleQuery"}),
         Some(&schema),
     );
     assert!(result["dax"].is_null());

@@ -4,6 +4,166 @@ use common::*;
 use serde_json::{Value, json};
 
 #[test]
+fn prepared_highlights_pair_only_selected_outputs_without_reranking() {
+    let dax = r#"EVALUATE TOPN(5, SUMMARIZECOLUMNS('Account'[Key], "Sales", [Net sales EUR], "Ratio", DIVIDE([Net sales EUR], [Invoiced EUR]), "Other", [Net quantity]), [Sales], DESC) ORDER BY [Sales] DESC"#;
+    let plan = run_prepare(dax, None, Some(&schema_value()));
+    let handle = plan["handle"].as_i64().unwrap() as i32;
+    let mut request = json!({"highlights":account_filters(),"highlightOutputs":[{"name":"Ratio"}],"baselineCached":true});
+    let ratio = run_rewrite_prepared(handle, &request);
+    assert_eq!(ratio["appliedStrategy"]["highlightMode"], "singleQuery");
+    assert_eq!(
+        ratio["addedOutputColumns"],
+        json!([{
+            "name":"__hl_Ratio","role":"highlight","ordinal":4,"baseline":{"name":"Ratio","ordinal":2}
+        }])
+    );
+    let pair = r#", "__hl_Ratio", IGNORE(CALCULATE(DIVIDE([Net sales EUR], [Invoiced EUR]), KEEPFILTERS(__ix_hl1)))"#;
+    assert!(
+        ratio["dax"]
+            .as_str()
+            .unwrap()
+            .ends_with(&dax.replace("[Net quantity]", &format!("[Net quantity]{pair}")))
+    );
+    request["highlightOutputs"] = json!([{"ordinal":1}]);
+    let sales = run_rewrite_prepared(handle, &request);
+    let text = sales["dax"].as_str().unwrap();
+    assert!(text.contains(r#""__hl_Sales", IGNORE(CALCULATE([Net sales EUR],"#));
+    assert_eq!(text.matches("__hl_").count(), 1);
+    assert_ne!(ratio["stateHash"], sales["stateHash"]);
+    request["highlights"] = json!([]);
+    let clear = run_rewrite_prepared(handle, &request);
+    assert_eq!(clear["dax"], dax);
+    assert!(clear["appliedStrategy"].get("highlightMode").is_none());
+    assert!(clear.get("addedOutputColumns").is_none());
+    assert!(run_release(handle));
+}
+
+#[test]
+fn active_highlights_require_distinct_unambiguous_recalculable_outputs() {
+    let dax = r#"EVALUATE SUMMARIZECOLUMNS('Account'[Key], "Value", [Net sales EUR], "Value", [Invoiced EUR], "Constant", 42)"#;
+    let schema = schema_value();
+    for mode in ["auto", "dualQuery", "highlightOnly", "singleQuery"] {
+        let mut request = json!({"highlights":account_filters(),"highlightMode":mode});
+        assert_eq!(
+            run_rewrite(dax, &request, Some(&schema))["status"],
+            "refused"
+        );
+        for refs in [
+            json!([]),
+            json!("all"),
+            json!([{"all":true}]),
+            json!([{"name":"*"}]),
+            json!([{"name":"value"}]),
+            json!([{"name":"missing"}]),
+            json!([{"ordinal":-1}]),
+            json!([{"ordinal":4}]),
+            json!([{"name":"Value","ordinal":0}]),
+            json!([{"name":"Key"}]),
+            json!([{"name":"Constant"}]),
+            json!([{"ordinal":1},{"name":"Value","ordinal":1}]),
+            json!([{"ordinal":1},{"name":"missing"}]),
+        ] {
+            request["highlightOutputs"] = refs;
+            let result = run_rewrite(dax, &request, Some(&schema));
+            assert_eq!(result["status"], "refused", "{request}: {result}");
+            assert!(result.get("dax").is_none() && result.get("highlightDax").is_none());
+        }
+        request["highlightOutputs"] = json!([{"name":"Value","ordinal":2}]);
+        let result = success(dax, &request, None);
+        if matches!(mode, "auto" | "singleQuery") {
+            assert!(
+                result["dax"]
+                    .as_str()
+                    .unwrap()
+                    .contains(r#""__hl_Value", IGNORE(CALCULATE([Invoiced EUR],"#)
+            );
+            assert_eq!(result["addedOutputColumns"][0]["baseline"]["ordinal"], 2);
+        }
+    }
+    let result = success(
+        dax,
+        &json!({"highlights":account_filters(),"highlightOutputs":[{"ordinal":1},{"ordinal":2}]}),
+        None,
+    );
+    let added = &result["addedOutputColumns"];
+    assert_eq!(added[0]["baseline"]["ordinal"], 1);
+    assert_eq!(added[1]["baseline"]["ordinal"], 2);
+    assert_ne!(added[0]["name"], added[1]["name"]);
+}
+
+#[test]
+fn mixed_selection_falls_back_as_a_unit_and_separate_queries_keep_every_output() {
+    let dax = r#"EVALUATE VAR v = [Invoiced EUR] RETURN ROW("Earlier", v, "Direct", [Net sales EUR], "Extra", [Net quantity])"#;
+    let mut request =
+        json!({"highlights":account_filters(), "highlightOutputs":[{"name":"Direct"}]});
+    let paired = success(dax, &request, None);
+    assert_eq!(paired["appliedStrategy"]["highlightMode"], "singleQuery");
+    assert_eq!(paired["addedOutputColumns"].as_array().unwrap().len(), 1);
+    request["highlightOutputs"] = json!([{"name":"Direct"},{"name":"Earlier"}]);
+    let fallback = success(dax, &request, None);
+    assert_eq!(fallback["appliedStrategy"]["highlightMode"], "dualQuery");
+    assert_eq!(fallback["dax"], dax);
+    assert!(has_diag(&fallback, "DAXR3012_HIGHLIGHT_FALLBACK"));
+    request["highlightMode"] = "singleQuery".into();
+    let refused = run_rewrite(dax, &request, Some(&schema_value()));
+    assert!(has_diag(
+        &refused,
+        "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT"
+    ));
+    assert!(refused.get("dax").is_none());
+    assert!(refused["appliedStrategy"].get("highlightMode").is_none());
+    request["highlightOutputs"] = json!([{"name":"Direct"}]);
+    for mode in ["dualQuery", "highlightOnly"] {
+        request["highlightMode"] = mode.into();
+        let result = success(dax, &request, None);
+        assert_eq!(result["appliedStrategy"]["highlightMode"], mode);
+        let subset = &result[if mode == "dualQuery" {
+            "highlightDax"
+        } else {
+            "dax"
+        }];
+        assert_eq!(subset, &fallback["highlightDax"]);
+        assert!(
+            subset.as_str().unwrap().contains(
+                r#"ROW("Earlier", v, "Direct", [Net sales EUR], "Extra", [Net quantity])"#
+            )
+        );
+        assert!(result.get("addedOutputColumns").is_none());
+    }
+}
+
+#[test]
+fn unrelated_alias_collisions_do_not_change_the_selected_pair() {
+    let request = json!({"highlights":account_filters(), "highlightOutputs":[{"name":"Sales"}]});
+    for extra in ["", r#", "Units", [Net quantity], "__hl_Units", 0"#] {
+        let dax = format!(r#"EVALUATE ROW("Sales", [Net sales EUR]{extra})"#);
+        let result = success(&dax, &request, None);
+        assert_eq!(result["appliedStrategy"]["highlightMode"], "singleQuery");
+        assert_eq!(result["addedOutputColumns"].as_array().unwrap().len(), 1);
+        assert!(
+            result["dax"]
+                .as_str()
+                .unwrap()
+                .ends_with(r#", "__hl_Sales", CALCULATE([Net sales EUR], KEEPFILTERS(__ix_hl1)))"#)
+        );
+    }
+}
+
+#[test]
+fn renamed_materialized_ratios_require_separate_recalculation() {
+    let dax = r#"EVALUATE SELECTCOLUMNS(ADDCOLUMNS(VALUES('Account'[Key]), "Rate", DIVIDE([Net sales EUR], [Invoiced EUR])), "Ratio", [Rate], "Sales", [Net sales EUR])"#;
+    let request = json!({"highlights":account_filters(),"highlightOutputs":[{"name":"Ratio"}]});
+    let result = success(dax, &request, None);
+    assert_eq!(result["appliedStrategy"]["highlightMode"], "dualQuery");
+    assert!(
+        result["highlightDax"]
+            .as_str()
+            .unwrap()
+            .contains("CALCULATETABLE(ADDCOLUMNS(")
+    );
+}
+
+#[test]
 fn prepared_columns_preserve_identity_through_renames_and_table_wrappers() {
     let dax = r#"DEFINE VAR Grain = SUMMARIZECOLUMNS('Account'[Account Type], 'Account'[Key])
 EVALUATE VAR Extended = ADDCOLUMNS(Grain, "Amount", [Net sales EUR])
@@ -176,14 +336,13 @@ fn only_successful_shape_changes_report_added_columns_in_final_order() {
     let plan = run_prepare(dax, None, Some(&schema));
     let handle = plan["handle"].as_i64().unwrap() as i32;
     let sort = json!([{"column":month_field()}]);
-    let request =
-        json!({"orderBy":sort, "highlights":account_filters(), "highlightMode":"singleQuery"});
+    let request = json!({"orderBy":sort, "highlightOutputs": [{"name":"Sales"}], "highlights":account_filters(), "highlightMode":"singleQuery"});
     let rewritten = run_rewrite_prepared(handle, &request);
     assert_eq!(
         rewritten["addedOutputColumns"],
         json!([
             {"ordinal":0,"name":"Month Start","table":"Trend Date","role":"sortHelper"},
-            {"ordinal":3,"name":"__hl_Sales","role":"highlight"}
+            {"ordinal":3,"name":"__hl_Sales","role":"highlight","baseline":{"name":"Sales","ordinal":1}}
         ]),
         "{rewritten}"
     );
@@ -193,7 +352,7 @@ fn only_successful_shape_changes_report_added_columns_in_final_order() {
     assert!(plain.get("addedOutputColumns").is_none());
     let refused = run_rewrite_prepared(
         handle,
-        &json!({"orderBy":[{"alias":"missing"}],"highlights":account_filters()}),
+        &json!({"orderBy":[{"alias":"missing"}],"highlightOutputs": [{"name":"Sales"}], "highlights":account_filters()}),
     );
     assert_eq!(refused["status"], "refused");
     assert!(refused.get("addedOutputColumns").is_none());
