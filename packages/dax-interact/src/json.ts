@@ -40,7 +40,7 @@ function values(input: Values): Values {
   return copy(input, row => row !== null && typeof row === "object" ? copy(row, v => v) : row);
 }
 
-function predicate(p: Predicate): Predicate {
+function predicate(p: Predicate, validate = true): Predicate {
   const common = { mode: p.mode, parameter: p.parameter, groupOnKeys: optional(p.groupOnKeys, field) };
   const kind = p.kind;
   switch (kind) {
@@ -54,18 +54,18 @@ function predicate(p: Predicate): Predicate {
     case "datePart": return { ...common, kind, column: field(p.column), part: p.part,
       ...(p.values !== undefined ? { values: copy(p.values, v => v) } : { value: p.value }) };
     case "topN":
-      if (!Number.isSafeInteger(p.count) || p.count <= 0) throw new TypeError("Top N count must be a positive safe integer.");
+      if (validate && (!Number.isSafeInteger(p.count) || p.count <= 0)) throw new TypeError("Top N count must be a positive safe integer.");
       return { ...common, kind, count: p.count, orderBy: p.orderBy, direction: p.direction,
-        rankingFields: copy(p.rankingFields, field), incomingFilters: optional(p.incomingFilters, predicate), breakTies: p.breakTies };
+        rankingFields: copy(p.rankingFields, field), incomingFilters: optional(p.incomingFilters, child => predicate(child, validate)), breakTies: p.breakTies };
     case "anyOf": return { ...common, kind, columns: copy(p.columns, field),
-      alternatives: copy(p.alternatives, row => copy(row, predicate)) };
+      alternatives: copy(p.alternatives, row => copy(row, child => predicate(child, validate))) };
     default: throw new TypeError("Unknown predicate kind.");
   }
 }
 
-function value(input: Scalar | Values | Predicate | undefined) {
+function value(input: Scalar | Values | Predicate, validate = true) {
   if (!input || typeof input !== "object") return input;
-  return !Array.isArray(input) && "kind" in input ? predicate(input) : values(input);
+  return !Array.isArray(input) && "kind" in input ? predicate(input, validate) : values(input);
 }
 
 function checkWidth(rows: Values, width: number) {
@@ -116,21 +116,29 @@ function bindingDefault(b: Binding, width: number) {
   throw new TypeError("Expected a filter default compatible with the binding.");
 }
 
-function binding(b: Binding, runtime: boolean) {
+type ConfigMode = "runtime" | "analysis" | "inspection";
+function binding(b: Binding, mode: ConfigMode) {
   const column = b.column == null ? undefined : field(b.column);
   const columns = "columns" in b ? optional(b.columns, field) : undefined;
   const common = { kind: b.kind, onEmpty: b.onEmpty, column, columns };
   // Analysis must see incomplete bindings so Core can locate diagnostics in the DAX.
-  if (!runtime) return { ...common, default: value(b.default) };
+  if (mode !== "runtime") {
+    const input = b.default;
+    return { ...common, default: input === undefined ? undefined : value(input, mode !== "inspection") };
+  }
   if (column) checkField(column);
   columns?.forEach(checkField);
   const width = columns?.length || (column ? 1 : 0);
   return { ...common, default: bindingDefault(b, width) };
 }
 
-export function configJson({ parameters }: QueryConfig, runtime = false) {
-  return JSON.stringify({ parameters: parameters &&
-    Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b, runtime)])) }, finiteNumbers);
+function projectConfig({ parameters }: QueryConfig, mode: ConfigMode): QueryConfig {
+  return { parameters: parameters &&
+    Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b, mode) as Binding])) };
+}
+
+export function configJson(config: QueryConfig, runtime = false) {
+  return JSON.stringify(projectConfig(config, runtime ? "runtime" : "analysis"), finiteNumbers);
 }
 
 function cursorScalar(v: Scalar) {
@@ -153,14 +161,56 @@ export function slicerJson(o: SlicerOptions, request: InteractionRequest) {
   }, finiteNumbers);
 }
 
-export function requestJson(r: InteractionRequest, inspect = false) {
-  return JSON.stringify({
-    explain: r.explain || inspect || undefined,
-    filters: optional(r.filters, predicate), highlights: optional(r.highlights, predicate),
+function projectRequest(r: InteractionRequest, explain: boolean | undefined, validate = true): InteractionRequest {
+  const filter = validate ? predicate : (p: Predicate) => predicate(p, false);
+  return {
+    explain,
+    filters: optional(r.filters, filter), highlights: optional(r.highlights, filter),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
     orderBy: optional(r.orderBy, key => ({ direction: key.direction,
       ...(key.alias !== undefined ? { alias: key.alias } : { column: field(key.column) }) })),
     startAt: r.startAt && { values: r.startAt.values, stateHash: r.startAt.stateHash },
-    parameters: r.parameters && Object.fromEntries(Object.entries(r.parameters).map(([name, v]) => [name, value(v)])),
-  }, finiteNumbers);
+    parameters: r.parameters && Object.fromEntries(Object.entries(r.parameters).map(([name, v]) => [name, value(v, validate)])),
+  };
+}
+
+export function requestJson(r: InteractionRequest, inspect = false) {
+  return JSON.stringify(projectRequest(r, r.explain || inspect || undefined), finiteNumbers);
+}
+
+// Even malformed requests may contain nested proxies. Copy data, not host methods,
+// without JSON's conversion of non-finite numbers to null.
+function plainData(value: unknown, seen = new WeakMap<object, object>()): unknown {
+  if (typeof value === "function" || typeof value === "symbol") return undefined;
+  if (!value || typeof value !== "object") return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const items: unknown[] = [];
+    seen.set(value, items);
+    for (let i = 0; i < value.length; i++) items.push(plainData(value[i], seen));
+    return items;
+  }
+  const fields: Record<string, unknown> = Object.create(null);
+  seen.set(value, fields);
+  for (const [key, item] of Object.entries(value)) {
+    const data = plainData(item, seen);
+    if (data !== undefined) fields[key] = data;
+  }
+  return fields;
+}
+
+export function refusedInput(request: InteractionRequest, query: QueryConfig): { input: InteractionRequest } & QueryConfig {
+  let input: InteractionRequest, parameters: QueryConfig["parameters"];
+  try {
+    input = projectRequest(request, request.explain, false);
+    if (request.config) input.config = projectConfig(request.config, "inspection");
+    parameters = projectConfig(query, "inspection").parameters;
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    // Malformed JavaScript inputs (e.g. an unknown predicate) can fail projection itself.
+    const { explain, filters, highlights, highlightMode, baselineCached, orderBy, startAt, parameters: values, config } = request;
+    input = { explain, filters, highlights, highlightMode, baselineCached, orderBy, startAt, parameters: values, config };
+    parameters = query.parameters;
+  }
+  return structuredClone(plainData({ input, parameters })) as { input: InteractionRequest } & QueryConfig;
 }

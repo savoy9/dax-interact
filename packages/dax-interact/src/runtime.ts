@@ -1,6 +1,6 @@
 import type { BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, QueryConfig, RewriteResult, SlicerOptions, SlicerQuery, TimingMetrics } from "./contracts.js";
 import { canBypass } from "./bypass.js";
-import { configJson, requestJson, schemaJson, slicerJson } from "./json.js";
+import { configJson, refusedInput, requestJson, schemaJson, slicerJson } from "./json.js";
 import { createEngine } from "./engine.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 const now = () => performance.now();
@@ -85,8 +85,8 @@ export interface ClientOptions {
   onSchemaError?: (error: unknown) => void;
 }
 
-async function inspect(observer: (event: RewriteInspection) => void, query: InteractiveQuery,
-  request: InteractionRequest, result: RewriteResult, entry?: Registration, json?: string) {
+function inspection(query: InteractiveQuery, request: InteractionRequest, result: RewriteResult,
+  entry?: Registration, json?: string): RewriteInspection | undefined {
   try {
     const { explanation } = result;
     if (!request.explain) delete result.explanation;
@@ -96,8 +96,9 @@ async function inspect(observer: (event: RewriteInspection) => void, query: Inte
     let input: InteractionRequest;
     if (json === undefined && result.status === "refused") {
       // SDK refusals can include values (e.g. NaN) that cannot cross the JSON boundary.
-      input = structuredClone(request);
-      if (query.parameters) original.parameters = structuredClone(query.parameters);
+      const projected = refusedInput(request, query);
+      input = projected.input;
+      if (projected.parameters) original.parameters = projected.parameters;
       else if (entry?.settings && !request.config) original.parameters = JSON.parse(entry.settings).parameters;
     } else {
       // Reuse projected inputs rather than cloning host methods or reactive proxies.
@@ -108,7 +109,16 @@ async function inspect(observer: (event: RewriteInspection) => void, query: Inte
       if (request.config) input.config = settings ? JSON.parse(settings) : {};
       else if (settings) original.parameters = JSON.parse(settings).parameters;
     }
-    await observer({ query: original, request: input, result: snapshot });
+    return { query: original, request: input, result: snapshot };
+  } catch {
+    // A host object's getters can throw. Never log private data or fail the rewrite.
+    return undefined;
+  }
+}
+
+async function inspect(observer: (event: RewriteInspection) => void, event: RewriteInspection) {
+  try {
+    await observer(event);
   } catch {
     // Even a rejected observer may contain private query data. Never log it or fail the rewrite.
   }
@@ -221,10 +231,15 @@ export class DaxClient {
     return entry.current;
   }
 
-  private finish<T extends PreparedQuery | RewriteResult>(result: T, timing: TimingMetrics, start: number): T {
+  private finish(result: RewriteResult, timing: TimingMetrics, start: number, request: InteractionRequest,
+    query?: InteractiveQuery, entry?: Registration, json?: string): RewriteResult {
     timing.totalMs = now() - start;
+    const completed = { ...result, metrics: timing };
+    const observer = this.options.onInspect;
+    const event = observer && query && inspection(query, request, completed, entry, json);
     notify(this.options.onMetrics, timing);
-    return { ...result, metrics: timing };
+    if (observer && event) void inspect(observer, event);
+    return completed;
   }
 
   async prepare(query: Query): Promise<PreparedQuery> {
@@ -237,7 +252,9 @@ export class DaxClient {
     const original = this.options.onInspect && { dax: entry.dax, defaultDax: q.defaultDax };
     entry.references++;
     let released = false;
-    return this.finish<PreparedQuery>({
+    timing.totalMs = now() - start;
+    notify(this.options.onMetrics, timing);
+    return {
       analysis, metrics: timing,
       rewrite: async (request = {}) => {
         if (request.config) throw new Error("Supply config once, before preparation.");
@@ -257,7 +274,7 @@ export class DaxClient {
         if (--entry.references === 0) this.evict(entry);
         return true;
       },
-    }, timing, start);
+    };
   }
 
   async rewrite(query: Query, request: InteractionRequest = {}): Promise<RewriteResult> {
@@ -271,11 +288,9 @@ export class DaxClient {
         !request.startAt && !Object.keys(request.parameters ?? {}).length &&
         canBypass(base)) {
       const { onInspect } = this.options;
-      const result = this.finish<RewriteResult>({ status: "ok", dax: base.defaultDax ?? base.dax, diagnostics: [], metrics: timing,
+      return this.finish({ status: "ok", dax: base.defaultDax ?? base.dax, diagnostics: [], metrics: timing,
         ...((request.explain || onInspect) && { explanation: { decisions: [], summary: "No active interaction; skipped the planner." } }),
-        appliedStrategy: { usedSchema: false, boundParameters: Object.keys(base.parameters ?? {}), injectedSites: 0 } }, timing, start);
-      if (onInspect) void inspect(onInspect, q, request, result);
-      return result;
+        appliedStrategy: { usedSchema: false, boundParameters: Object.keys(base.parameters ?? {}), injectedSites: 0 } }, timing, start, request, q);
     }
     await this.ready(timing);
     this.checkOpen();
@@ -297,9 +312,7 @@ export class DaxClient {
       if (!(error instanceof DaxInputError)) throw error;
       result = error.result;
     }
-    const completed = this.finish(result, timing, start);
-    if (onInspect) void inspect(onInspect, query, request, completed, entry, json);
-    return completed;
+    return this.finish(result, timing, start, request, query, entry, json);
   }
 
   async analyzeQuery(query: Query, configDocument?: string): Promise<QueryAnalysis> {
