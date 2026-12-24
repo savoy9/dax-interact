@@ -593,9 +593,11 @@ impl Plan {
         for reset in resets {
             let function = self.ast.function(reset);
             let args = self.ast.args(reset);
+            let mut comparison_tables = self.tables(reset);
             let role = match function {
                 "ALLSELECTED" => {
-                    let Some(role) = self.selection_role(reset, &args) else {
+                    let Some(role) = self.selection_role(reset, &args, &mut comparison_tables)
+                    else {
                         continue;
                     };
                     role
@@ -604,7 +606,7 @@ impl Plan {
                 "ALL" | "ALLEXCEPT" | "ALLNOBLANKROW" if !args.is_empty() => ResetRole::Table,
                 _ => ResetRole::Modifier,
             };
-            if self.scoped_reset(reset, role) {
+            if self.scoped_reset(reset, role, &comparison_tables) {
                 continue;
             }
             let names = |args: &[Id]| {
@@ -695,7 +697,12 @@ impl Plan {
 
     // Walk from the innermost iterator out. Only the first shadow for each
     // column applies, even when it preserves the current selection.
-    fn selection_role(&self, reset: Id, selected: &[Id]) -> Option<ResetRole> {
+    fn selection_role(
+        &self,
+        reset: Id,
+        selected: &[Id],
+        comparison_tables: &mut Vec<String>,
+    ) -> Option<ResetRole> {
         let ast = &self.ast;
         let covers = |scope: Id, target: Id| {
             eq(ast.name(scope), ast.name(target))
@@ -715,7 +722,7 @@ impl Plan {
             if !selected.is_empty()
                 && let Some(&variable) = self.variables.get(&call)
                 && (self.ignored(variable) || self.sites.iter().any(|s| s.forced))
-                && !self.filtered_at(reset, &self.tables(reset))
+                && !self.filtered_at(reset, comparison_tables)
             {
                 return Some(ResetRole::Table);
             }
@@ -749,7 +756,12 @@ impl Plan {
                 "TREATAS" if args.len() > 1 => (&args[1..], false),
                 "" if ast.kind(source) == TableConstructorExpression => continue,
                 // Unclassified inputs may project a wider shadow with lineage.
-                _ => return Some(wider_role),
+                _ => {
+                    if selected.is_empty() {
+                        comparison_tables.extend(self.tables(source));
+                    }
+                    return Some(wider_role);
+                }
             };
             if inherits_filters && self.filtered_at(source, &self.tables(source)) {
                 preserved.extend_from_slice(columns);
@@ -766,19 +778,20 @@ impl Plan {
                 if preserved.iter().any(|&p| covers(p, column)) {
                     continue;
                 }
-                if selected.is_empty()
-                    || selected.iter().any(|&target| {
-                        covers(target, column)
-                            || covers(column, target)
-                                && !preserved.iter().any(|&p| covers(p, target))
-                    })
-                {
+                if selected.is_empty() {
+                    // Only widened shadows matter to a global denominator.
+                    comparison_tables.push(ast.name(column).to_owned());
+                } else if selected.iter().any(|&target| {
+                    covers(target, column)
+                        || covers(column, target) && !preserved.iter().any(|&p| covers(p, target))
+                }) {
                     return Some(wider_role);
                 }
             }
         }
         // Multiple columns are a projection of ALLSELECTED(table).
         match selected {
+            [] if !comparison_tables.is_empty() => Some(ResetRole::Modifier),
             &[target]
                 if self.qualified(target).is_some()
                     && !preserved.iter().any(|&p| covers(p, target)) =>
@@ -791,7 +804,7 @@ impl Plan {
 
     // Follow the reset's result, not arbitrary descendants of a filter or denominator.
     // A shared VAR is safe only when every consumer has a recognized role.
-    fn scoped_reset(&self, reset: Id, role: ResetRole) -> bool {
+    fn scoped_reset(&self, reset: Id, role: ResetRole, comparison_tables: &[String]) -> bool {
         use ResetRole::*;
 
         let ast = &self.ast;
@@ -819,7 +832,7 @@ impl Plan {
                 if self.operator(parent) == "/"
                     && let [left, right] = ast.children(parent)[..]
                     && right == expr
-                    && self.comparison_value(left, reset)
+                    && self.comparison_value(left, comparison_tables)
                 {
                     continue;
                 }
@@ -839,7 +852,18 @@ impl Plan {
                     pending.push((call, role))
                 }
                 (Table | SelectedColumn, "TREATAS") if args.first() == Some(&expr) => {
-                    pending.push((call, Table))
+                    if role == SelectedColumn
+                        && self.resolve_input(expr) == reset
+                        && let [_, target] = args[..]
+                        && let Some((table, name)) = self.qualified(target)
+                        && self
+                            .qualified(ast.args(reset)[0])
+                            .is_some_and(|(t, n)| eq(t, table) && eq(n, name))
+                    {
+                        pending.push((call, SelectedColumn))
+                    } else {
+                        pending.push((call, Table))
+                    }
                 }
                 (SelectedColumn, "TOPN") if args.get(1) == Some(&expr) => {
                     pending.push((call, role))
@@ -878,7 +902,7 @@ impl Plan {
                 (Scalar, "DIVIDE")
                     if args.get(1) == Some(&expr)
                         && !ast.has_omitted_argument(call)
-                        && self.comparison_value(args[0], reset) => {}
+                        && self.comparison_value(args[0], comparison_tables) => {}
                 (Table | SelectedColumn, "RANKX") if args.first() == Some(&expr) => {
                     // RANKX(table, expression, [value], ...) defaults value to expression.
                     let mut slots = ast.tree.argument_slots(ast::node(call));
@@ -886,7 +910,7 @@ impl Plan {
                         return false;
                     };
                     let value = slots.next().flatten().unwrap_or(expression);
-                    if !self.comparison_value(value.index(), reset) {
+                    if !self.comparison_value(value.index(), comparison_tables) {
                         return false;
                     }
                 }
@@ -968,18 +992,9 @@ impl Plan {
         })
     }
 
-    fn comparison_value(&self, expr: Id, reset: Id) -> bool {
+    fn comparison_value(&self, expr: Id, tables: &[String]) -> bool {
         let value = self.resolve_input(expr);
-        let mut tables = self.tables(reset);
-        // Global ALLSELECTED names no tables; the iterator supplies its scope.
-        if self.ast.function(reset) == "ALLSELECTED" && self.ast.args(reset).is_empty() {
-            for call in self.ast.ancestors(reset) {
-                if let Some(input) = self.iterator_input(call, reset) {
-                    tables.extend(self.tables(self.resolve_input(input)));
-                }
-            }
-        }
-        if !self.filtered_at(value, &tables) {
+        if !self.filtered_at(value, tables) {
             return false;
         }
         match self.ast.kind(value) {

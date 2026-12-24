@@ -579,6 +579,7 @@ fn filter_reset_selected_columns_used_only_as_calculate_filters_stay_responsive(
         format!("WINDOW(1, ABS, 0, REL, {keys})"),
         format!("CALCULATETABLE({keys})"),
         format!("KEEPFILTERS({keys})"),
+        format!("TREATAS({keys}, 'Account'[Key])"),
         "KEEPFILTERS(ALLNOBLANKROW('Account'[Key]))".into(),
     ] {
         let query = format!(r#"EVALUATE ROW("N", CALCULATE([Net sales EUR], {filter}))"#);
@@ -589,6 +590,13 @@ fn filter_reset_selected_columns_used_only_as_calculate_filters_stay_responsive(
             "{query}: {result}"
         );
     }
+    let remapped = format!(
+        r#"EVALUATE ROW("N", CALCULATE(COUNTROWS('Regions'), TREATAS({keys}, 'Regions'[Key])))"#
+    );
+    assert!(has_diag(
+        &run_analyze(&remapped, None, Some(&schema)),
+        "DAXR3010_FILTER_RESET"
+    ));
     for (extra, warn) in [("", false), (r#", "N", COUNTROWS(k)"#, true)] {
         let query = format!(
             r#"EVALUATE VAR k = {keys} RETURN ROW("Selected", CALCULATE([Net sales EUR], k){extra})"#
@@ -618,12 +626,19 @@ fn filter_reset_allselected_in_an_ignored_filter_var_can_replace_selected_keys()
 #[test]
 fn filter_reset_global_allselected_comparisons_require_a_responsive_numerator() {
     for (table, warn) in [("Account", false), ("Regions", true)] {
-        let query = format!(
-            r#"EVALUATE ROW("N", AVERAGEX(TREATAS({{1,2}}, 'Account'[Key]), DIVIDE(COUNTROWS('{table}'), CALCULATE(COUNTROWS('Account'), ALLSELECTED()))))"#
+        let ratio = format!(
+            "AVERAGEX(TREATAS({{1,2}}, 'Account'[Key]), DIVIDE(COUNTROWS('{table}'), CALCULATE(COUNTROWS('Account'), ALLSELECTED())))"
         );
-        let result = run_analyze(&query, None, Some(&schema_value()));
-        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{result}");
-        assert_eq!(has_diag(&result, "DAXR3010_FILTER_RESET"), warn, "{result}");
+        for value in [format!("AVERAGEX(VALUES('Regions'[Key]), {ratio})"), ratio] {
+            let query = format!(r#"EVALUATE ROW("N", {value})"#);
+            let result = run_analyze(&query, None, Some(&schema_value()));
+            assert!(!has_diag(&result, "DAXR1000_PARSE"), "{result}");
+            assert_eq!(
+                has_diag(&result, "DAXR3010_FILTER_RESET"),
+                warn,
+                "{query}: {result}"
+            );
+        }
     }
 }
 
