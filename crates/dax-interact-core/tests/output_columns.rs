@@ -235,6 +235,7 @@ fn syntax_only_output_aliases_do_not_hide_measure_dependencies() {
     for dax in [
         r#"EVALUATE SUMMARIZECOLUMNS('Account'[Key], "Sales", [Sales])"#,
         r#"EVALUATE ROW("Sales", [Sales])"#,
+        r#"EVALUATE VAR v = [Sales] RETURN ROW("Sales", v)"#,
         r#"EVALUATE SELECTCOLUMNS(ROW("A", 1), "Sales", [Sales])"#,
         r#"EVALUATE ROW("Other", 1, "Sales", [Other] * 2)"#,
     ] {
@@ -253,6 +254,29 @@ fn syntax_only_output_aliases_do_not_hide_measure_dependencies() {
         r#"EVALUATE SELECTCOLUMNS(GENERATESERIES(1, 2), "Sales", [Value])"#,
     ] {
         assert_eq!(run_rewrite(dax, &request, None)["status"], "refused");
+    }
+}
+
+#[test]
+fn correlated_scalar_variables_bind_where_declared() {
+    let request = json!({"highlights":account_filters(),"highlightMode":"dualQuery","highlightOutputs":[{"name":"Sales"}]});
+    let left = r#"ADDCOLUMNS(VALUES('Account'[Key]), "Computed", [Net sales EUR])"#;
+    for op in ["GENERATE", "GENERATEALL"] {
+        let dax =
+            format!(r#"EVALUATE {op}({left}, VAR v = [Computed] RETURN ROW("Sales", v * 2))"#);
+        let result = success(&dax, &request, None);
+        assert_eq!(result["dax"], dax);
+        assert!(
+            result["highlightDax"]
+                .as_str()
+                .unwrap()
+                .contains("KEEPFILTERS(__ix_hl1)")
+        );
+        let fixed = dax.replace("[Net sales EUR]", "1");
+        assert_eq!(
+            run_rewrite(&fixed, &request, Some(&schema_value()))["status"],
+            "refused"
+        );
     }
 }
 

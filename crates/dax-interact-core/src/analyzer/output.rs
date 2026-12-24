@@ -447,6 +447,18 @@ impl Plan {
             for id in self.nodes(expr).filter(|&id| ast.is_unqualified_member(id)) {
                 self.bind_member(&mut c, id, scope.or(grouped_input.as_ref()));
             }
+            // Earlier scalar VARs see the row at their declaration, not the
+            // projection's input. Keep their spans for enclosing GENERATEs.
+            for dep in self.active_dependencies(expr) {
+                if !ast.span(expr).contains(ast.span(dep.declaration))
+                    && !self.is_table(dep.expression)
+                {
+                    c.unresolved.extend(
+                        self.nodes(dep.expression)
+                            .filter(|&id| ast.is_unqualified_member(id)),
+                    );
+                }
+            }
             if kind == "GROUPBY" {
                 c.role = "unknown";
                 c.lineage = Lineage::Unknown;
