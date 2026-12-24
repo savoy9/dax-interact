@@ -53,7 +53,7 @@ pub(crate) struct Plan {
     pub ast: Ast,
     pub model: Model,
     pub bindings: IndexMap<String, Value>,
-    pub variables: IndexMap<String, Variable>,
+    pub variables: IndexMap<Id, Variable>,
     pub parameters: Vec<Id>,
     pub sites: Vec<Site>,
     pub tops: Vec<Id>,
@@ -185,7 +185,7 @@ impl Plan {
     pub(crate) fn syntax_target(&self, site: &Site) -> bool {
         self.model.schema.is_null()
             && (Some(site.node) == self.output && site.kind == "SUMMARIZECOLUMNS"
-                || site.kind == "CALCULATETABLE"
+                || self.ast.function(site.node) == "CALCULATETABLE"
                     && !self.ast.ancestors(site.node).iter().any(|&i| {
                         matches!(
                             self.ast.kind(i),
@@ -472,6 +472,7 @@ impl Plan {
 impl Plan {
     fn collect_declarations(&mut self) -> Vec<Id> {
         let mut resets = vec![];
+        let mut names = HashSet::new();
         for n in self.ast.descendants(self.ast.root()) {
             match self.ast.kind(n) {
                 MeasureDefinition => {
@@ -487,7 +488,7 @@ impl Plan {
                 }
                 VariableDeclaration | QueryVariableDefinition if self.in_query_chain(n) => {
                     let name = self.ast.name(n);
-                    if self.variables.contains_key(&key(name)) {
+                    if !names.insert((self.ast.parent(n), key(name))) {
                         self.diagnostic(
                             "DAXR2004_AMBIGUOUS_FILTER_TARGET",
                             &format!("Shadowed VAR {name}."),
@@ -497,7 +498,7 @@ impl Plan {
                         );
                     } else if let Some(expression) = self.ast.expr(n) {
                         self.variables.insert(
-                            key(name),
+                            n,
                             Variable {
                                 declaration: n,
                                 expression,
@@ -729,7 +730,7 @@ impl Plan {
         let mut seen = HashSet::new();
         while self.ast.kind(e) == IdentifierName
             && seen.insert(e)
-            && let Some(v) = self.variables.get(&key(self.ast.name(e)))
+            && let Some(v) = self.resolve_variable(e, true)
         {
             e = self.ast.unwrap(v.expression);
         }
@@ -851,9 +852,7 @@ impl Plan {
                     if !self.in_definition(n)
                         && self.table_reference(self.consumer_expression(n)) =>
                 {
-                    !self.variables.contains_key(&key(name))
-                        && !self.table_exists(name)
-                        && self.local_declaration(n).is_none()
+                    self.ast.var_declaration(n).is_none() && !self.table_exists(name)
                 }
                 _ => false,
             };
@@ -921,10 +920,6 @@ impl Plan {
             })
     }
 
-    pub(crate) fn visible(&self, id: Id, declaration: Id) -> bool {
-        !self.in_definition(id) && self.ast.var_declaration(id) == Some(declaration)
-    }
-
     pub(crate) fn local_declaration(&self, id: Id) -> Option<Id> {
         if !self.is_reference(id) || self.in_definition(id) {
             return None;
@@ -955,20 +950,15 @@ impl Plan {
         n
     }
 
-    fn resolve_variable(&self, id: Id, locals: bool) -> Option<Variable> {
-        if locals
-            && let Some(d) = self.local_declaration(id)
-            && !self.in_query_chain(d)
-        {
-            return Some(Variable {
-                declaration: d,
-                expression: self.ast.expr(d)?,
-            });
+    pub(crate) fn resolve_variable(&self, id: Id, locals: bool) -> Option<Variable> {
+        let declaration = self.ast.var_declaration(id)?;
+        if self.in_definition(id) || !locals && !self.variables.contains_key(&declaration) {
+            return None;
         }
-        self.variables
-            .get(&key(self.ast.name(id)))
-            .copied()
-            .filter(|v| self.visible(id, v.declaration))
+        Some(Variable {
+            declaration,
+            expression: self.ast.expr(declaration)?,
+        })
     }
 
     fn resolve_input(&self, mut e: Id) -> Id {
@@ -1153,11 +1143,7 @@ impl Plan {
             }
             match self.ast.kind(n) {
                 QualifiedName | QuotedName => Some(self.ast.name(n).to_owned()),
-                IdentifierName
-                    if self.is_reference(n)
-                        && !self.variables.contains_key(&key(self.ast.name(n)))
-                        && self.local_declaration(n).is_none() =>
-                {
+                IdentifierName if self.is_reference(n) && self.ast.var_declaration(n).is_none() => {
                     Some(self.ast.name(n).to_owned())
                 }
                 _ => None,
@@ -2052,24 +2038,14 @@ impl Plan {
         if !self.hint(e).is_empty() {
             hint = self.hint(e);
         }
-        if self.ast.kind(e) == IdentifierName {
-            let variable = self
-                .local_declaration(e)
-                .filter(|&d| !self.in_query_chain(d))
-                .and_then(|d| {
-                    self.ast.expr(d).map(|expression| Variable {
-                        declaration: d,
-                        expression,
-                    })
-                })
-                .or_else(|| self.variables.get(&key(self.ast.name(e))).copied());
-            if let Some(v) = variable {
-                if !self.hint(v.declaration).is_empty() {
-                    hint = self.hint(v.declaration);
-                }
-                self.visit(v.expression, output, hint, track_top);
-                return;
+        if self.ast.kind(e) == IdentifierName
+            && let Some(v) = self.resolve_variable(e, true)
+        {
+            if !self.hint(v.declaration).is_empty() {
+                hint = self.hint(v.declaration);
             }
+            self.visit(v.expression, output, hint, track_top);
+            return;
         }
         if hint == "ignore" {
             return;
@@ -2152,6 +2128,11 @@ impl Plan {
                     .push(Site::new(e, &kind, false, distinct(tables), forced));
                 return;
             }
+            "FILTER" if !output && !forced && args.len() == 2 && self.bound_row_source(e) => {
+                self.visit_input(e, track_top, true);
+                self.mark_grain(e, None);
+                return;
+            }
             "FILTER"
                 if output
                     && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
@@ -2190,9 +2171,16 @@ impl Plan {
                     self.visit_table_dependencies(filter, true, false);
                 }
                 let input = args[0];
+                let resets = !forced
+                    && args[1..].iter().any(|&arg| {
+                        matches!(
+                            self.ast.function(self.ast.unwrap(arg)),
+                            "REMOVEFILTERS" | "ALL"
+                        )
+                    });
                 self.sites.push(Site::new(
                     e,
-                    &kind,
+                    if resets { "table" } else { &kind },
                     self.evaluates(input),
                     self.tables(input),
                     forced,
@@ -2202,9 +2190,19 @@ impl Plan {
                     || self.ast.kind(inner) == IdentifierName
                         && self.resolve_variable(inner, true).is_some()
                 {
-                    self.visit(input, output, "", track_top);
+                    if !output && self.ast.function(inner) == "FILTER" {
+                        self.visit_input(input, track_top, false);
+                    } else {
+                        self.visit(input, output, "", track_top);
+                    }
                     let resolved = self.resolve_input(inner);
-                    if contains(self.ast.span(input), self.ast.span(resolved)) {
+                    if resets {
+                        // Apply context outside the reset, never inside it. Earlier VARs
+                        // are evaluated elsewhere and retain their own placement.
+                        let span = self.ast.span(input);
+                        self.sites
+                            .retain(|s| s.forced || !contains(span, self.ast.span(s.node)));
+                    } else if contains(self.ast.span(input), self.ast.span(resolved)) {
                         self.sites.retain(|s| {
                             s.node != resolved
                                 || !matches!(
@@ -2237,7 +2235,7 @@ impl Plan {
             }
             "ADDCOLUMNS" | "SUMMARIZE" | "DISTINCT" => {
                 if !forced {
-                    self.visit_input(args[0], track_top && kind != "SUMMARIZE");
+                    self.visit_input(args[0], track_top && kind != "SUMMARIZE", false);
                 } else {
                     if track_top && kind != "SUMMARIZE" {
                         self.track_input_caps(args[0]);
@@ -2304,7 +2302,30 @@ impl Plan {
             .push(Site::new(e, &kind, self.evaluates(e), tables, forced));
     }
 
-    fn visit_input(&mut self, input: Id, track_top: bool) {
+    fn bound_row_source(&self, call: Id) -> bool {
+        // Assigning another name is not itself a row use. Follow aliases until
+        // a consumer uses the value as something other than a filter argument.
+        let mut pending = vec![call];
+        let mut seen = HashSet::new();
+        while let Some(node) = pending.pop() {
+            let expression = self.consumer_expression(node);
+            if let Some(declaration) = self.ast.parent(expression)
+                && matches!(
+                    self.ast.kind(declaration),
+                    VariableDeclaration | QueryVariableDefinition
+                )
+            {
+                if seen.insert(declaration) {
+                    pending.extend_from_slice(self.ast.var_uses(declaration));
+                }
+            } else if node != call && !parameters::is_filter_argument(&self.ast, expression) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn visit_input(&mut self, input: Id, track_top: bool, materialized: bool) {
         let value = self.ast.unwrap(input);
         if self.ast.function(value) == "TREATAS" {
             if self.hint(input) == "ignore" || self.hint(value) == "ignore" {
@@ -2320,13 +2341,22 @@ impl Plan {
         if self.ast.function(value) == "FILTER"
             && let [table, predicates @ ..] = self.ast.args(value).as_slice()
         {
-            self.visit_input(*table, track_top);
+            self.visit_input(*table, track_top, materialized);
             for &p in predicates {
                 self.visit_table_dependencies(p, true, true);
+                // The consumer's context cannot reach a predicate evaluated in a VAR.
+                if materialized && (self.evaluates(p) || self.reads(p)) {
+                    self.sites
+                        .push(Site::new(value, "FILTER", true, vec![], false));
+                }
             }
             return;
         }
-        if self.ast.kind(value) == VariableExpression
+        let needs_site = materialized
+            && !matches!(self.ast.function(value), "ALL" | "ALLNOBLANKROW")
+            && self.ast.kind(value) != TableConstructorExpression;
+        if needs_site
+            || self.ast.kind(value) == VariableExpression
             || self.ast.kind(value) == IdentifierName
                 && self.resolve_variable(value, true).is_some()
             || matches!(
@@ -2416,7 +2446,7 @@ impl Plan {
                         .iter()
                         .all(|&t| contains(self.ast.span(source), self.ast.span(t)))
                 {
-                    self.visit_input(source, false);
+                    self.visit_input(source, false, false);
                     if !tops.iter().all(|&t| {
                         self.state
                             .visited

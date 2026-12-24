@@ -33,7 +33,7 @@ impl Writer<'_, '_> {
                 return Some(ast.name(i).into());
             }
             if ast.kind(i) == IdentifierName {
-                let Some(v) = self.plan.variables.get(&key(ast.name(i))) else {
+                let Some(v) = self.plan.resolve_variable(i, true) else {
                     return Some(ast.name(i).into());
                 };
                 i = v.expression;
@@ -83,8 +83,7 @@ impl Writer<'_, '_> {
                 let outside = if let Some(local) = plan.local_declaration(n) {
                     ast.span(local).start < ast.span(e).start && !plan.encloses(local, top)
                 } else {
-                    plan.variables
-                        .get(&key(name))
+                    plan.resolve_variable(n, false)
                         .is_some_and(|v| ast.span(v.declaration).end > ast.span(top).start)
                 };
                 if outside {
