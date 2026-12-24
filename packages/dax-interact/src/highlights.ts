@@ -254,17 +254,24 @@ function indexRows(table: HighlightTable, role: string, keys: number[], measures
 type CacheInputs<B extends HighlightTable> = Required<Pick<HighlightOptions<B>, "cachedBaseline" | "expectedBaselineId">>;
 type Cached = { appliedStrategy: { highlightMode: "highlightOnly" } } & CacheInputs<HighlightTable>;
 type Direct = { appliedStrategy: { highlightMode?: "singleQuery" | "dualQuery" } };
+// Distribute a union of complete calls before selecting each strategy's baseline.
+type MixedCalls<O> = O & ([O] extends [Cached] | [Direct] ? never : unknown);
+type Baseline<O extends { table: HighlightTable }> = O extends Cached ? O["cachedBaseline"]["table"] : O["table"];
+// Inferring the whole call must not absorb misspelled options or output mappings.
+type CheckedSelection<O> = SelectedHighlightOptions & Record<Exclude<keyof O, keyof SelectedHighlightOptions>, never>;
 
 /** Align host-executed results without loading WASM, executing queries or managing a cache. */
+export function normalizeHighlightResult<O extends SelectedHighlightOptions & (Cached | Direct)>(
+  options: MixedCalls<O> & CheckedSelection<O>,
+): SelectedHighlightResult<Baseline<O>>;
 export function normalizeHighlightResult<
   T extends HighlightTable, B extends HighlightTable = T,
   H extends HighlightTable = HighlightTable, M extends Mode = undefined,
 >(options: SelectedHighlightOptions<T, B, H, M> & ([M] extends ["highlightOnly"] ? CacheInputs<B> : unknown)):
   SelectedHighlightResult<[M] extends ["highlightOnly"] ? B : "highlightOnly" extends M ? T | B : T>;
-// Distribute a union of complete calls before selecting each strategy's baseline.
 export function normalizeHighlightResult<O extends HighlightOptions & (Cached | Direct)>(
-  options: O & ([O] extends [Cached] | [Direct] ? never : unknown),
-): HighlightResult<O extends Cached ? O["cachedBaseline"]["table"] : O["table"]>;
+  options: MixedCalls<O>,
+): HighlightResult<Baseline<O>>;
 export function normalizeHighlightResult<T extends HighlightTable, B extends HighlightTable>(
   options: HighlightOptions<T, B> & CacheInputs<B> & { appliedStrategy: { highlightMode: "highlightOnly" } },
 ): HighlightResult<B>;
