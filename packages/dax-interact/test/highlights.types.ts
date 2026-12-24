@@ -77,5 +77,18 @@ const fromCache = normalizeHighlightResult({
   cachedBaseline: { id: "v1", table }, expectedBaselineId: "v1",
 });
 const fromCacheCaption: string = fromCache.all.caption;
+
+const subsetTable = { columns: table.columns, rows: [[1]] };
+const selectedTables = useCache
+  ? { appliedStrategy: subset.appliedStrategy, table: subsetTable,
+      cachedBaseline: { id: "page", table }, expectedBaselineId: "page" }
+  : { appliedStrategy: dual.appliedStrategy, table, highlightTable: subsetTable };
+const selectedShared = normalizeHighlightResult({ ...selected, ...selectedTables });
+const selectedCaption: string = selectedShared.all.caption;
+// @ts-expect-error Mixed calls must still check connector option names.
+normalizeHighlightResult({ ...selected, ...selectedTables, connectorMaping: "ordinal" });
+// @ts-expect-error A misspelled replacement would silently use BLANK instead of zero.
+normalizeHighlightResult({ ...selected, ...selectedTables, highlightOutputs: [{ ordinal: 0, missingValue: 0 }] });
+
 // @ts-expect-error A selected highlightOnly call still requires a cache and independent expected ID.
 normalizeHighlightResult({ ...selected, appliedStrategy: { highlightMode: "highlightOnly" }, table });
