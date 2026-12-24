@@ -18,7 +18,7 @@ When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the 
 
 | Label                | Color     | Meaning                                                           |
 | -------------------- | --------- | ----------------------------------------------------------------- |
-| `human-review-required` | `#b60205` | Issue: human review and manual merge required. PR: ready for maintainer review now. |
+| `human-review-required` | `#b60205` | Human review and manual merge required. On PRs, also ready for maintainer review now. |
 | `automerge:approved` | `#5319e7` | Approved by automated review for auto-merge (non-holdout PRs)     |
 | `factory`            | `#0b7285` | PR is owned by the software factory: it may finish, review and merge it |
 
@@ -41,11 +41,13 @@ For example, a specified breaking parser upgrade can be `ready-for-agent` + `hum
 
 ## Before merge: who reviews the implementation?
 
-**Review requirement.** Before any automated approval or merge, check every linked issue for `human-review-required`, check for explicit maintainer requests (including recorded holds in PR comments), and compare the current diff with the holdouts below. The PR label does not decide this. If any check cannot be completed, stop automated approval and merge. If any hold applies, remove any stale `automerge:approved`, disable auto-merge and leave review and merge to a human. Never grant `automerge:approved` or auto-merge a held PR.
+**Review requirement.** Before any automated approval or merge, check the PR and every linked issue (including non-closing references) for `human-review-required`, check for explicit maintainer requests and `Held for human review: <reason>` comments, and compare the current diff with the holdouts below. Each is an independent hold. A present PR label always holds the PR; a missing label never clears a hold. If any check cannot be completed, stop automated approval and merge. If any hold applies, remove any stale `automerge:approved`, disable auto-merge and leave review and merge to a human. Never grant `automerge:approved` or auto-merge a held PR.
 
-Link the issue with `Fixes #N` in the PR description; you may also note the review reason there. If neither a linked issue nor a holdout accounts for the hold (for example, the maintainer requested review on the PR), post a `Held for human review: <reason>` comment so the hold survives PR label removal.
+Link the issue in the PR description with `Fixes #N` for completed work or `Part of #N` for partial work. You may also note the review reason there.
 
-**Review readiness.** Do not copy `human-review-required` to the PR at creation. The factory (or the owning session for PRs outside the factory) adds it only when human review is required, the current head has a clean automated review, `rust` and `sdk` are green, and there are no conflicts or unresolved threads. Remove the PR label if readiness lapses, including when fixes are needed or new non-merge commits land. A clean merge of `main` alone does not remove it.
+**Review readiness.** Do not copy `human-review-required` to the PR at creation. The factory (or the owning session for PRs outside the factory) adds it only when human review is required, the current head has a clean automated review, `rust` and `sdk` are green, and there are no conflicts or unresolved threads.
+
+Record any hold not covered by a linked issue label or a diff holdout in a `Held for human review: <reason>` PR comment. If readiness lapses, including when fixes are needed or new non-merge commits land, remove the PR label **only after** confirming a linked issue carries the label, the diff touches a holdout, or that comment exists. If none applies, post the comment first. A clean merge of `main` alone does not remove the label.
 
 The following are mandatory human-review holdouts even if triage missed the label:
 

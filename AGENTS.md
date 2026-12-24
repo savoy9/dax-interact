@@ -10,7 +10,7 @@ GitHub Issues on `savoy9/dax-interact` via the `gh` CLI. See `docs/agents/issue-
 
 ### Triage labels
 
-`ready-for-human` blocks autonomous implementation. `ready-for-agent` permits implementation and PR creation, not merge. `human-review-required` sets policy on issues but signals readiness on PRs. Follow `docs/agents/triage-labels.md` before applying the PR label or automating approval or merge. Never auto-approve or auto-merge a PR that requires human review, even when unlabelled.
+`ready-for-human` blocks autonomous implementation. `ready-for-agent` permits implementation and PR creation, not merge. `human-review-required` on an issue or PR always holds the PR for human review. On PRs it also signals readiness. Follow `docs/agents/triage-labels.md` before adding or removing the PR label or automating approval or merge. Never auto-approve or auto-merge a held PR, even when unlabelled.
 
 ### Domain docs
 
