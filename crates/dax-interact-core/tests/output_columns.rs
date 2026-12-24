@@ -230,6 +230,63 @@ fn structural_and_inherited_names_cannot_become_pairs_or_join_keys() {
 }
 
 #[test]
+fn syntax_only_output_aliases_do_not_hide_measure_dependencies() {
+    let request = json!({"highlights":account_filters(),"highlightMode":"dualQuery","highlightOutputs":[{"name":"Sales"}]});
+    for dax in [
+        r#"EVALUATE SUMMARIZECOLUMNS('Account'[Key], "Sales", [Sales])"#,
+        r#"EVALUATE ROW("Sales", [Sales])"#,
+        r#"EVALUATE SELECTCOLUMNS(ROW("A", 1), "Sales", [Sales])"#,
+        r#"EVALUATE ROW("Other", 1, "Sales", [Other] * 2)"#,
+    ] {
+        let result = run_rewrite(dax, &request, None);
+        assert_eq!(result["dax"], dax, "{result}");
+        assert!(
+            result["highlightDax"]
+                .as_str()
+                .unwrap()
+                .contains("KEEPFILTERS(__ix_hl1)"),
+            "{result}"
+        );
+    }
+    for dax in [
+        r#"EVALUATE SELECTCOLUMNS(ROW("Sales", 1), "Sales", [Sales])"#,
+        r#"EVALUATE SELECTCOLUMNS(GENERATESERIES(1, 2), "Sales", [Value])"#,
+    ] {
+        assert_eq!(run_rewrite(dax, &request, None)["status"], "refused");
+    }
+}
+
+#[test]
+fn correlated_generate_outputs_inherit_only_the_referenced_left_calculations() {
+    for op in ["GENERATE", "GENERATEALL"] {
+        let dax = format!(
+            r#"EVALUATE {op}(ADDCOLUMNS(VALUES('Account'[Key]), "Computed", [Net sales EUR], "Constant", 1), ROW("Twice", [Computed] * 2, "Fixed", [Constant] * 2))"#
+        );
+        for mode in ["dualQuery", "highlightOnly"] {
+            let mut request = json!({"highlights":account_filters(),"highlightMode":mode,"highlightOutputs":[{"name":"Twice"}]});
+            let result = success(&dax, &request, None);
+            assert_eq!(result["appliedStrategy"]["highlightMode"], mode);
+            let text = if mode == "dualQuery" {
+                &result["highlightDax"]
+            } else {
+                &result["dax"]
+            };
+            assert!(text.as_str().unwrap().contains("KEEPFILTERS(__ix_hl1)"));
+            request["highlightOutputs"] = json!([{"name":"Fixed"}]);
+            assert_eq!(
+                run_rewrite(&dax, &request, Some(&schema_value()))["status"],
+                "refused"
+            );
+        }
+        let forced = json!({"highlights":account_filters(),"highlightMode":"singleQuery","highlightOutputs":[{"name":"Twice"}]});
+        assert!(has_diag(
+            &run_rewrite(&dax, &forced, Some(&schema_value())),
+            "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT"
+        ));
+    }
+}
+
+#[test]
 fn inherited_and_derived_calculations_remain_selectable_without_replaying_aliases() {
     let input = r#"ADDCOLUMNS(VALUES('Account'[Key]), "Computed", [Net sales EUR])"#;
     let join = format!("NATURALLEFTOUTERJOIN({input}, VALUES('Account'[Key]))");

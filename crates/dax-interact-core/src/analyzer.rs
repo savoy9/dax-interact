@@ -78,6 +78,7 @@ pub(crate) struct Plan {
     pub top_after_output: bool,
     pub ranked_packet: bool,
     locals: HashSet<String>,
+    syntax_measures: HashSet<Id>,
     local_measures: HashSet<String>,
     has_hints: bool,
     state: AnalysisState,
@@ -154,6 +155,7 @@ impl Plan {
             top_after_output: false,
             ranked_packet: false,
             locals: HashSet::new(),
+            syntax_measures: HashSet::new(),
             local_measures: HashSet::new(),
             state: AnalysisState::default(),
         };
@@ -338,8 +340,9 @@ impl Plan {
                 }
             }
         }
-        if parsed {
-            let resets = self.collect_declarations();
+        let resets = parsed.then(|| self.collect_declarations());
+        let (columns, complete, projections) = self.output_columns(parsed && !unsupported_query);
+        if let Some(resets) = resets {
             for (name, binding) in names {
                 self.validate_binding(name, binding);
             }
@@ -426,7 +429,7 @@ impl Plan {
             .bindings
             .values()
             .any(|b| !b.is_null() && b["kind"] != "scalar");
-        let (columns, complete) = self.output_columns(parsed && !unsupported_query);
+        self.register_highlights(projections);
         let single = valid && self.highlight_outputs.iter().any(|o| o.pair.is_some());
         if !single && let Some(expr) = self.evaluate.and_then(|e| self.ast.expr(e)) {
             self.diagnostic(
@@ -1167,6 +1170,7 @@ impl Plan {
                 BracketedName if self.ast.is_unqualified_member(n) => {
                     let name = self.ast.name(n);
                     (self.is_measure(name)
+                        || self.syntax_measures.contains(&n)
                         || self.model.schema.is_null() && !self.locals.contains(&key(name)))
                         && !is_alias(name)
                 }

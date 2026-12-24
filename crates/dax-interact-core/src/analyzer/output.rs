@@ -13,7 +13,7 @@ pub(crate) struct HighlightPair<'a> {
     pub name: String,
 }
 
-struct ProjectionFact {
+pub(super) struct ProjectionFact {
     name: String,
     ordinal: Option<usize>,
     expression: Option<Id>,
@@ -50,6 +50,8 @@ struct Column<'a> {
     // Recomputing the full query can reevaluate upstream expressions even
     // when this column has no expression that is safe to replay locally.
     evaluations: HashSet<Id>,
+    // A free member can still bind to the outer row of a GENERATE.
+    unresolved: HashSet<Id>,
 }
 
 impl<'a> Column<'a> {
@@ -61,6 +63,7 @@ impl<'a> Column<'a> {
             lineage: Lineage::Unknown,
             expression: None,
             evaluations: HashSet::new(),
+            unresolved: HashSet::new(),
         }
     }
 
@@ -96,13 +99,16 @@ struct Shape<'a> {
 }
 
 impl Plan {
-    pub(super) fn output_columns(&mut self, ordinary_query: bool) -> (Vec<Value>, bool) {
+    pub(super) fn output_columns(
+        &mut self,
+        ordinary_query: bool,
+    ) -> (Vec<Value>, bool, Vec<ProjectionFact>) {
         let Some(expr) = self
             .evaluate
             .and_then(|e| self.ast.expr(e))
             .filter(|_| ordinary_query)
         else {
-            return (vec![], false);
+            return (vec![], false, vec![]);
         };
         let shape = self.shape(expr, 0, &mut HashMap::new());
         let mut backing = HashSet::new();
@@ -127,6 +133,7 @@ impl Plan {
         }
         let mut columns = Vec::with_capacity(shape.columns.len());
         let mut projections = Vec::with_capacity(shape.columns.len());
+        let mut syntax_measures = HashSet::new();
         for (ordinal, mut c) in shape.columns.into_iter().enumerate() {
             if !backing.is_empty()
                 && let Lineage::Direct(m) = c.lineage
@@ -140,14 +147,26 @@ impl Plan {
             }
             let ordinal = complete.then_some(ordinal);
             columns.push(c.json(ordinal));
+            // Output labels do not bind references in their own expressions.
+            // Resolve this before filter placement, not just during selection.
+            if self.model.schema.is_null() {
+                syntax_measures.extend(c.unresolved);
+            }
             projections.push(ProjectionFact {
                 name: c.name.to_owned(),
                 ordinal,
-                expression: c.expression,
+                expression: c
+                    .expression
+                    .filter(|_| !names.contains(&key(&format!("__hl_{}", c.name)))),
                 evaluations: c.evaluations,
                 role: c.role,
             });
         }
+        self.syntax_measures = syntax_measures;
+        (columns, complete, projections)
+    }
+
+    pub(super) fn register_highlights(&mut self, projections: Vec<ProjectionFact>) {
         let can_pair =
             self.highlight_site.is_some() && !self.model.schema.is_null() && !self.state.ambiguous;
         for ProjectionFact {
@@ -163,12 +182,8 @@ impl Plan {
                     && evaluations
                         .into_iter()
                         .any(|e| self.depends_on_evaluation(e) || self.reads_filter_context(e));
-            let pair = expression.filter(|e| {
-                supported
-                    && can_pair
-                    && self.state.pairable.contains(e)
-                    && !names.contains(&key(&format!("__hl_{name}")))
-            });
+            let pair =
+                expression.filter(|e| supported && can_pair && self.state.pairable.contains(e));
             self.highlight_outputs.push(HighlightOutput {
                 name,
                 ordinal,
@@ -176,7 +191,6 @@ impl Plan {
                 pair,
             });
         }
-        (columns, complete)
     }
 
     pub(crate) fn select_highlights(
@@ -304,6 +318,7 @@ impl Plan {
                         if side.complete && side.columns.len() == shape.columns.len() {
                             for (c, source) in shape.columns.iter_mut().zip(side.columns) {
                                 c.evaluations.extend(source.evaluations);
+                                c.unresolved.extend(source.unresolved);
                             }
                         }
                     }
@@ -316,7 +331,21 @@ impl Plan {
             ) => {
                 // Keep visible names, not ordinals or lineage across the join.
                 shape.complete = false;
-                for side in [input(*left), input(*right)] {
+                let left = input(*left);
+                let mut right_shape = input(*right);
+                if matches!(kind, "GENERATE" | "GENERATEALL") {
+                    for column in &mut right_shape.columns {
+                        let members = std::mem::take(&mut column.unresolved);
+                        for member in members {
+                            if ast.span(*right).contains(ast.span(member)) {
+                                self.bind_member(column, member, Some(&left));
+                            } else {
+                                column.unresolved.insert(member);
+                            }
+                        }
+                    }
+                }
+                for side in [left, right_shape] {
                     shape.inherited_tables.extend(side.inherited_tables);
                     for mut c in side.columns {
                         if kind.starts_with("NATURAL")
@@ -388,6 +417,7 @@ impl Plan {
             _ => return Shape::default(),
         }
 
+        let grouped_input = matches!(kind, "SUMMARIZE" | "GROUPBY").then(|| input(args[0]));
         let mut added = Vec::new();
         while let [first, rest @ ..] = projections {
             let (name, table, expr) = if ast.is_label(*first) && !rest.is_empty() {
@@ -414,18 +444,8 @@ impl Plan {
             let scope = matches!(kind, "SELECTCOLUMNS" | "ADDCOLUMNS").then_some(&shape);
             let mut c = self.projection(ast.unwrap(ast.without_ignore(ast.unwrap(expr))), scope);
             c.evaluations.insert(expr);
-            if let Some(scope) = scope {
-                for id in self.nodes(expr).filter(|&id| ast.is_unqualified_member(id)) {
-                    let mut matches = scope
-                        .columns
-                        .iter()
-                        .filter(|input| eq(input.name, ast.name(id)));
-                    if let Some(source) = matches.next()
-                        && matches.next().is_none()
-                    {
-                        c.evaluations.extend(&source.evaluations);
-                    }
-                }
+            for id in self.nodes(expr).filter(|&id| ast.is_unqualified_member(id)) {
+                self.bind_member(&mut c, id, scope.or(grouped_input.as_ref()));
             }
             if kind == "GROUPBY" {
                 c.role = "unknown";
@@ -449,6 +469,21 @@ impl Plan {
         }
         cache.insert(e, shape.clone());
         shape
+    }
+
+    fn bind_member(&self, column: &mut Column<'_>, member: Id, scope: Option<&Shape<'_>>) {
+        let mut matches = scope
+            .into_iter()
+            .flat_map(|s| &s.columns)
+            .filter(|input| eq(input.name, self.ast.name(member)));
+        if let Some(source) = matches.next() {
+            if matches.next().is_none() {
+                column.evaluations.extend(&source.evaluations);
+                column.unresolved.extend(&source.unresolved);
+            }
+        } else if scope.is_none_or(|s| s.complete) || !self.model.schema.is_null() {
+            column.unresolved.insert(member);
+        }
     }
 
     fn add_grouping_keys<'a>(&'a self, shape: &mut Shape<'a>, arg: Id) {
@@ -546,6 +581,7 @@ impl Plan {
             lineage: Lineage::Direct(Member { kind, meta }),
             expression: None,
             evaluations: HashSet::new(),
+            unresolved: HashSet::new(),
         }
     }
 
