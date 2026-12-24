@@ -1,6 +1,11 @@
-import { DaxClient, type PreparedRequest, type PreparedQuery, type QueryAnalysis, type RewriteResult } from "dax-interact";
+import { DaxClient, type PreparedRequest, type PreparedQuery, type QueryAnalysis, type RewriteInspection, type RewriteResult } from "dax-interact";
 
-const client = new DaxClient();
+const client = new DaxClient({ onInspect(event) {
+  const { query, request, result }: RewriteInspection = event;
+  query.dax.toUpperCase();
+  request.filters?.map(filter => filter.kind);
+  if (result.status !== "refused") result.dax.toUpperCase();
+} });
 const prepared: PreparedQuery = await client.prepare('EVALUATE ROW("Count", 1)');
 const analysis: QueryAnalysis = prepared.analysis;
 const request: PreparedRequest = { explain: true };

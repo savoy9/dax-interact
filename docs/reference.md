@@ -101,6 +101,8 @@ Supply bindings at preparation, not on prepared rewrites. For one-shot calls use
 
 Set `explain: true` on a request to collect placement, binding, reset and highlight decisions for one rewrite. Share only `result.explanation` (`decisions` or the human-readable `summary`), not the surrounding result, which can contain DAX and identifiers. See the [SDK example and decision fields](../packages/dax-interact/README.md#browser-worker-and-node-setup). Tracing is off by default.
 
+For development only, [`DaxClient`'s `onInspect` subscriber](../packages/dax-interact/README.md#inspect-rewrites-during-development) receives each completed rewrite with available planner decisions, full DAX, model names and selected values. It does not change the caller's `explain` setting. Use `onMetrics` for timings alone.
+
 ### Prepared output columns
 
 `analyze_query` / `analyze_value`, WASM and SDK `analyzeQuery`, `prepared.analysis` and both CLIs' `check --json` share one analysis contract. `outputColumns` is an ordered array, not a name map. Keep duplicate names. `ordinal` is zero-based, `name` is the unescaped output label, and `table` is present for a qualified output, not for an explicit alias. These are **output identity**, not instructions about what to filter or highlight.

@@ -153,9 +153,9 @@ export function slicerJson(o: SlicerOptions, request: InteractionRequest) {
   }, finiteNumbers);
 }
 
-export function requestJson(r: InteractionRequest) {
+export function requestJson(r: InteractionRequest, inspect = false) {
   return JSON.stringify({
-    explain: r.explain || undefined,
+    explain: r.explain || inspect || undefined,
     filters: optional(r.filters, predicate), highlights: optional(r.highlights, predicate),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
     orderBy: optional(r.orderBy, key => ({ direction: key.direction,

@@ -1,4 +1,4 @@
-import type { BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, RewriteResult, SlicerOptions, SlicerQuery, TimingMetrics } from "./contracts.js";
+import type { BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSchema, PreparedQuery, QueryAnalysis, QueryConfig, RewriteResult, SlicerOptions, SlicerQuery, TimingMetrics } from "./contracts.js";
 import { canBypass } from "./bypass.js";
 import { configJson, requestJson, schemaJson, slicerJson } from "./json.js";
 import { createEngine } from "./engine.js";
@@ -20,7 +20,7 @@ interface Registration {
 function template(query: Query): InteractiveQuery {
   return typeof query === "string" ? { dax: query } : query;
 }
-function config(query: InteractiveQuery, runtime = false) {
+function config(query: QueryConfig, runtime = false) {
   return query.parameters ? project(() => configJson(query, runtime)) : null;
 }
 
@@ -66,6 +66,13 @@ function infoRows(table: InfoTable) {
   });
 }
 
+/** A completed rewrite, not a query execution. Contains full DAX and selected values. */
+export interface RewriteInspection {
+  query: InteractiveQuery;
+  request: InteractionRequest;
+  result: RewriteResult;
+}
+
 export interface ClientOptions {
   schema?: ModelSchema;
   executeQuery?: (dax: string) => Promise<{ table: InfoTable }>;
@@ -73,7 +80,38 @@ export interface ClientOptions {
   caseSensitive?: boolean;
   collation?: string;
   onMetrics?: (metrics: Readonly<TimingMetrics>) => void;
+  /** Development only: receive a detached snapshot including available planner decisions. */
+  onInspect?: (event: RewriteInspection) => void;
   onSchemaError?: (error: unknown) => void;
+}
+
+async function inspect(observer: (event: RewriteInspection) => void, query: InteractiveQuery,
+  request: InteractionRequest, result: RewriteResult, entry?: Registration, json?: string) {
+  try {
+    const { explanation } = result;
+    if (!request.explain) delete result.explanation;
+    const snapshot = structuredClone(explanation ? { ...result, explanation } : result);
+    const original: InteractiveQuery = { dax: entry?.dax ?? query.dax };
+    if (query.defaultDax !== undefined) original.defaultDax = query.defaultDax;
+    let input: InteractionRequest;
+    if (json === undefined && result.status === "refused") {
+      // SDK refusals can include values (e.g. NaN) that cannot cross the JSON boundary.
+      input = structuredClone(request);
+      if (query.parameters) original.parameters = structuredClone(query.parameters);
+      else if (entry?.settings && !request.config) original.parameters = JSON.parse(entry.settings).parameters;
+    } else {
+      // Reuse projected inputs rather than cloning host methods or reactive proxies.
+      input = JSON.parse(json ?? requestJson(request));
+      if (request.explain === undefined) delete input.explain;
+      else input.explain = request.explain;
+      const settings = entry ? entry.settings : config(request.config ?? query, true);
+      if (request.config) input.config = settings ? JSON.parse(settings) : {};
+      else if (settings) original.parameters = JSON.parse(settings).parameters;
+    }
+    await observer({ query: original, request: input, result: snapshot });
+  } catch {
+    // Even a rejected observer may contain private query data. Never log it or fail the rewrite.
+  }
 }
 
 export class DaxClient {
@@ -193,8 +231,10 @@ export class DaxClient {
     const start = now(), timing = metrics();
     await this.ready(timing);
     this.checkOpen();
-    const entry = this.registration(template(query));
+    const q = template(query);
+    const entry = this.registration(q);
     const { analysis } = this.plan(entry, timing);
+    const original = this.options.onInspect && { dax: entry.dax, defaultDax: q.defaultDax };
     entry.references++;
     let released = false;
     return this.finish<PreparedQuery>({
@@ -209,7 +249,7 @@ export class DaxClient {
           this.checkOpen();
         }
         if (released) throw new Error("PreparedQuery is released.");
-        return this.run(request, timing, start, () => entry);
+        return this.run(request, timing, start, () => entry, original);
       },
       release: () => {
         if (released || this.disposed) return false;
@@ -230,26 +270,36 @@ export class DaxClient {
     if (absentOrEmpty(request.filters) && absentOrEmpty(request.highlights) && absentOrEmpty(request.orderBy) &&
         !request.startAt && !Object.keys(request.parameters ?? {}).length &&
         canBypass(base)) {
-      return this.finish<RewriteResult>({ status: "ok", dax: base.defaultDax ?? base.dax, diagnostics: [], metrics: timing,
-        ...(request.explain && { explanation: { decisions: [], summary: "No active interaction; skipped the planner." } }),
+      const { onInspect } = this.options;
+      const result = this.finish<RewriteResult>({ status: "ok", dax: base.defaultDax ?? base.dax, diagnostics: [], metrics: timing,
+        ...((request.explain || onInspect) && { explanation: { decisions: [], summary: "No active interaction; skipped the planner." } }),
         appliedStrategy: { usedSchema: false, boundParameters: Object.keys(base.parameters ?? {}), injectedSites: 0 } }, timing, start);
+      if (onInspect) void inspect(onInspect, q, request, result);
+      return result;
     }
     await this.ready(timing);
     this.checkOpen();
-    return this.run(request, timing, start, () => this.registration(base));
+    return this.run(request, timing, start, () => this.registration(base), q);
   }
 
-  private run(request: InteractionRequest, timing: TimingMetrics, start: number, registration: () => Registration): RewriteResult {
+  private run(request: InteractionRequest, timing: TimingMetrics, start: number,
+    registration: () => Registration, query?: InteractiveQuery): RewriteResult {
+    const onInspect = query && this.options.onInspect;
+    let entry: Registration | undefined, json: string | undefined, result: RewriteResult;
     try {
-      const { handle } = this.plan(registration(), timing);
+      entry = registration();
+      const { handle } = this.plan(entry, timing);
       const before = now();
-      const result: RewriteResult = JSON.parse(this.bridge!.rewritePrepared(handle, project(() => requestJson(request))));
+      json = project(() => requestJson(request, !!onInspect));
+      result = JSON.parse(this.bridge!.rewritePrepared(handle, json));
       timing.rewriteMs = now() - before;
-      return this.finish(result, timing, start);
     } catch (error) {
-      if (error instanceof DaxInputError) return this.finish(error.result, timing, start);
-      throw error;
+      if (!(error instanceof DaxInputError)) throw error;
+      result = error.result;
     }
+    const completed = this.finish(result, timing, start);
+    if (onInspect) void inspect(onInspect, query, request, completed, entry, json);
+    return completed;
   }
 
   async analyzeQuery(query: Query, configDocument?: string): Promise<QueryAnalysis> {
