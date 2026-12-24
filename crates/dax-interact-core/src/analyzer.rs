@@ -63,7 +63,7 @@ pub(crate) struct Plan {
     pub parameters: Vec<Id>,
     pub sites: Vec<Site>,
     placement_resets: Vec<PlacementReset>,
-    context_ranks: Vec<Id>,
+    context_ranks: HashSet<Id>,
     context_sort_aliases: HashSet<String>,
     pub tops: Vec<Id>,
     pub aliases: IndexMap<String, Id>,
@@ -141,7 +141,7 @@ impl Plan {
             parameters: vec![],
             sites: vec![],
             placement_resets: vec![],
-            context_ranks: vec![],
+            context_ranks: HashSet::new(),
             context_sort_aliases: HashSet::new(),
             tops: vec![],
             aliases: IndexMap::new(),
@@ -390,17 +390,7 @@ impl Plan {
                 self.classify_top_variables();
             }
             self.finish_sites();
-            if !self.placement_resets.is_empty()
-                && !self.top_after_output
-                && let [top] = self.tops[..]
-            {
-                for (alias, expr) in self.aliases.clone() {
-                    let expr = self.ast.without_ignore(expr);
-                    if self.rank_evaluates(expr, top) || self.reads(expr) {
-                        self.context_sort_aliases.insert(alias);
-                    }
-                }
-            }
+            self.finish_resets();
             self.diagnose_resets(resets);
         }
         self.dynamic_sort_sites = self
@@ -1165,6 +1155,12 @@ impl Plan {
         self.evaluates_except(expr, false, |name| {
             (self.is_measure(name) || self.model.schema.is_null())
                 && !source.is_some_and(|table| self.has_alias(table, name, &mut HashSet::new()))
+                && !self.ast.ancestors(expr).into_iter().any(|call| {
+                    matches!(self.ast.function(call), "GENERATE" | "GENERATEALL")
+                        && matches!(self.ast.args(call)[..], [outer, inner]
+                            if contains(self.ast.span(inner), self.ast.span(expr))
+                            && self.has_alias(outer, name, &mut HashSet::new()))
+                })
         })
     }
 
@@ -1189,9 +1185,10 @@ impl Plan {
                 QualifiedName if self.parent_kind(n) != Some(VariationExpression) => self
                     .qualified(n)
                     .is_some_and(|(t, c)| self.is_measure_in_table(t, c)),
-                CallExpression => {
-                    self.ast.function(n) == "CALCULATE" || aggregate(self.ast.function(n))
-                }
+                CallExpression => match self.ast.function(n) {
+                    "MIN" | "MAX" => self.ast.argument_slot_count(n) == 1,
+                    name => name == "CALCULATE" || aggregate(name),
+                },
                 _ => false,
             }
         })
@@ -1300,6 +1297,10 @@ impl Plan {
         let mut calls = vec![];
         while seen.insert(input) {
             input = self.resolve_input(input);
+            if self.ast.kind(input) == TableConstructorExpression {
+                calls.push(input);
+                break;
+            }
             if self.ast.kind(input) != CallExpression {
                 break;
             }
@@ -1324,7 +1325,8 @@ impl Plan {
                     calls.push(input);
                     break;
                 }
-                "SUMMARIZECOLUMNS" | "SUMMARIZE" | "GROUPBY" | "ROW" => {
+                "SUMMARIZECOLUMNS" | "SUMMARIZE" | "GROUPBY" | "ROW" | "DATATABLE"
+                | "GENERATESERIES" | "CALENDAR" | "CALENDARAUTO" => {
                     calls.push(input);
                     break;
                 }
@@ -1407,6 +1409,12 @@ impl Plan {
             return false;
         }
         for call in self.projection_lineage(input) {
+            match self.ast.function(call) {
+                "GENERATESERIES" => return eq(name, "Value"),
+                "CALENDAR" | "CALENDARAUTO" => return eq(name, "Date"),
+                _ if self.ast.kind(call) == TableConstructorExpression => return eq(name, "Value"),
+                _ => {}
+            }
             if matches!(
                 self.ast.function(call),
                 "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" | "GENERATE" | "GENERATEALL"
@@ -1702,37 +1710,41 @@ impl Plan {
         }
     }
 
-    fn reset_scopes_input(&mut self, input: Id, materialized: bool) -> bool {
-        let span = self.ast.span(input);
-        if materialized {
-            return true;
+    fn finish_resets(&mut self) {
+        if self.placement_resets.is_empty() {
+            return;
         }
         // A scalar is evaluated at its declaration, not at each use. Only
         // aliases supplied by its input can shadow an unqualified measure.
-        let scalars = self
-            .state
-            .reset_scalars
-            .iter()
-            .copied()
-            .chain(
-                self.state
-                    .required_locals
-                    .values()
-                    .map(|v| (v.expression, None)),
-            )
-            .filter(|&(expr, _)| contains(span, self.ast.span(expr)))
-            .collect::<Vec<_>>();
-        for (expr, source) in scalars {
-            if self.evaluates_in(expr, source) || self.reads(expr) {
-                return true;
+        self.state.reset_scalars.extend(
+            self.state
+                .required_locals
+                .values()
+                .map(|v| (v.expression, None)),
+        );
+        for (expr, source) in std::mem::take(&mut self.state.reset_scalars) {
+            if !self.evaluates_in(expr, source) && !self.reads(expr) {
+                continue;
+            }
+            let span = self.ast.span(expr);
+            if self.in_output_rank(expr) || self.rank_only_owners.contains_key(&span.start) {
+                self.context_ranks.insert(expr);
+                continue;
+            }
+            for reset in &mut self.placement_resets {
+                reset.scoped |= contains(self.ast.span(self.ast.args(reset.call)[0]), span);
             }
         }
-        !self.state.materialized_inputs.is_empty()
-            && self.active_dependencies(input).iter().any(|v| {
-                let source = self.resolve_input(v.expression);
-                self.ast.function(source) == "FILTER"
-                    && self.state.materialized_inputs.contains(&source)
-            })
+        if !self.top_after_output
+            && let [top] = self.tops[..]
+        {
+            for (alias, expr) in self.aliases.clone() {
+                let expr = self.ast.without_ignore(expr);
+                if self.rank_evaluates(expr, top) || self.reads(expr) {
+                    self.context_sort_aliases.insert(alias);
+                }
+            }
+        }
     }
 
     pub(crate) fn reset_ranks(&self, order: &[Value]) -> Vec<Span> {
@@ -1747,23 +1759,27 @@ impl Plan {
             return vec![];
         };
         // Sorting replaces the primary rank but keeps aligned tie breakers.
-        let retained = self.aligned(top)
-            && ast
-                .args(top)
-                .into_iter()
-                .skip(4)
-                .step_by(2)
-                .any(|rank| self.context_ranks.contains(&rank));
-        let synthesized = order.iter().any(|item| {
+        let mut ranks = vec![];
+        if self.aligned(top) {
+            for rank in ast.args(top).into_iter().skip(4).step_by(2) {
+                if self.context_ranks.contains(&rank) {
+                    ranks.push(ast.span(rank));
+                }
+                for var in self.active_dependencies(rank) {
+                    if self.context_ranks.contains(&var.expression) {
+                        ranks.push(ast.span(var.expression));
+                    }
+                }
+            }
+        }
+        if order.iter().any(|item| {
             item["alias"]
                 .as_str()
                 .is_some_and(|alias| self.context_sort_aliases.contains(&key(alias)))
-        });
-        if retained || synthesized {
-            vec![ast.span(top)]
-        } else {
-            vec![]
+        }) {
+            ranks.push(ast.span(top));
         }
+        ranks
     }
 
     pub(crate) fn placement_resets_for(
@@ -1811,7 +1827,7 @@ impl Plan {
         if self.ignored(v) || self.is_table(expr) {
             return;
         }
-        let evaluates = self.evaluates(expr);
+        let evaluates = self.evaluates_in(expr, None);
         let tables = self.tables(expr);
         if !evaluates && tables.is_empty() {
             return;
@@ -2301,15 +2317,8 @@ impl Plan {
                         self.output_ranks.insert(span.start, span);
                     }
                     self.visit_table_dependencies(rank, true, true);
-                    let evaluates = self.rank_evaluates(rank, e);
-                    if track_top {
-                        if evaluates || self.reads(rank) {
-                            self.context_ranks.push(rank);
-                        }
-                    } else {
-                        self.state.reset_scalars.push((rank, Some(args[1])));
-                    }
-                    if evaluates {
+                    self.state.reset_scalars.push((rank, Some(args[1])));
+                    if self.rank_evaluates(rank, e) {
                         self.sites
                             .push(Site::new(rank, "ranking", true, vec![], forced));
                     }
@@ -2462,7 +2471,13 @@ impl Plan {
                     self.output.get_or_insert(e);
                 }
                 if !resets.is_empty() {
-                    let scoped = self.reset_scopes_input(inner, materialized);
+                    let scoped = materialized
+                        || !self.state.materialized_inputs.is_empty()
+                            && self.active_dependencies(inner).iter().any(|v| {
+                                let source = self.resolve_input(v.expression);
+                                self.ast.function(source) == "FILTER"
+                                    && self.state.materialized_inputs.contains(&source)
+                            });
                     self.placement_resets
                         .extend(resets.into_iter().map(|modifier| PlacementReset {
                             call: e,
@@ -2615,6 +2630,7 @@ impl Plan {
             self.visit_input(*table, track_top);
             for &p in predicates {
                 self.visit_table_dependencies(p, true, true);
+                self.state.reset_scalars.push((p, Some(*table)));
                 // The consumer's context cannot reach a predicate evaluated in a VAR.
                 if materialized && (self.evaluates(p) || self.reads(p)) {
                     self.sites

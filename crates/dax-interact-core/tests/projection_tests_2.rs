@@ -630,6 +630,10 @@ fn inline_reset_keeps_grouping_for_constant_locals() {
             "TOPN(1, SUMMARIZECOLUMNS('Account'[Key]), 'Account'[Key], ASC)",
             "VAR n = 1 RETURN TOPN(n, SUMMARIZECOLUMNS('Account'[Key]), 'Account'[Key], ASC)",
         ),
+        (
+            "TOPN(MIN(1, 2), SUMMARIZECOLUMNS('Account'[Key]), 'Account'[Key], ASC)",
+            r#"VAR n = MAX(1, 2) RETURN SUMMARIZECOLUMNS('Account'[Key], "N", n)"#,
+        ),
     ] {
         for input in [inline, local] {
             let query = format!("EVALUATE CALCULATETABLE({input}, REMOVEFILTERS('Account'))");
@@ -685,6 +689,46 @@ fn inline_reset_distinguishes_input_alias_from_output_label() {
 }
 
 #[test]
+fn inline_reset_preserves_earlier_measures_and_iterator_columns_without_schema() {
+    let query = r#"EVALUATE VAR earlier = [Net sales EUR] RETURN CALCULATETABLE(ROW("Net sales EUR", [Net sales EUR], "Before", earlier), REMOVEFILTERS('Account'))"#;
+    let result = run_rewrite(query, &account_request(), None);
+    assert!(
+        result["dax"]
+            .as_str()
+            .unwrap()
+            .contains("VAR earlier = CALCULATE([Net sales EUR], KEEPFILTERS("),
+        "{result}"
+    );
+    for input in [
+        r#"GENERATE(SUMMARIZECOLUMNS('Account'[Key], "S", 1), ROW("Copy", [S]))"#,
+        r#"GENERATE(VALUES('Account'[Key]), ADDCOLUMNS(GENERATESERIES(1, 3), "Twice", [Value] * 2))"#,
+        r#"GENERATE(VALUES('Account'[Key]), TOPN(2, GENERATESERIES(1, 5), [Value], DESC))"#,
+    ] {
+        let query = format!("EVALUATE CALCULATETABLE({input}, REMOVEFILTERS('Account'))");
+        let result = run_rewrite(&query, &account_request(), None);
+        assert!(
+            result["dax"]
+                .as_str()
+                .unwrap()
+                .contains("REMOVEFILTERS('Account'), KEEPFILTERS("),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn inline_reset_scopes_filter_predicate_like_its_local_form() {
+    for (binding, predicate) in [
+        ("", "ISFILTERED('Account'[Account Type])"),
+        ("VAR n = ISFILTERED('Account'[Account Type]) RETURN ", "n"),
+    ] {
+        assert_external_account_filter(&format!(
+            r#"CALCULATETABLE({binding}ADDCOLUMNS(FILTER(VALUES('Account'[Key]), {predicate}), "N", 1), REMOVEFILTERS('Account'))"#
+        ));
+    }
+}
+
+#[test]
 fn inline_reset_expands_only_table_targets_along_lookup_paths() {
     assert_external_account_filter(&format!(
         "CALCULATETABLE({LOCAL_ROW}, REMOVEFILTERS('Invoices'))"
@@ -736,6 +780,12 @@ fn inline_reset_scopes_rank_synthesized_from_outer_projection() {
     );
     let replaced = query.replace("'Account'[Key], ASC", "[Net sales EUR], DESC");
     request["orderBy"] = json!([{ "column": { "table": "Account", "column": "Key" } }]);
+    let local = "EVALUATE CALCULATETABLE(VAR n = [Net sales EUR] RETURN TOPN(5, SUMMARIZECOLUMNS('Account'[Key]), n, DESC), REMOVEFILTERS('Account'))";
+    assert_placement(
+        local,
+        &request,
+        "SUMMARIZECOLUMNS('Account'[Key], KEEPFILTERS(",
+    );
     assert_placement(
         &replaced,
         &request,
