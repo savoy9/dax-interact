@@ -14,6 +14,10 @@ const GROUPED_SUMMARY: &str = concat!(
 
 // Interpret only the two-stage aggregation and inner filters in these fixtures.
 fn positive_key_counts(query: &str) -> Vec<(&'static str, usize)> {
+    counts_on_fixture(query, false)
+}
+
+fn counts_on_fixture(query: &str, include_dropped: bool) -> Vec<(&'static str, usize)> {
     let tree = parse_query_ok(query);
     let vars = query_var_initializers(&tree, query);
     let root = tree.root().unwrap();
@@ -26,7 +30,20 @@ fn positive_key_counts(query: &str) -> Vec<(&'static str, usize)> {
         r#"GROUPBY(G, 'T'[D], "N", SUMX(CURRENTGROUP(), IF([V] > 0, 1, 0)))"#,
         tree.trimmed_span(output).text(query)
     );
-    let summary = vars["G"];
+    let mut summary = vars["G"];
+    let wrapped = tree
+        .trimmed_span(summary)
+        .text(query)
+        .starts_with("CALCULATETABLE(");
+    if wrapped {
+        let args: Vec<_> = tree.arguments(summary).collect();
+        assert_eq!(2, args.len());
+        assert_eq!(
+            r#"'T'[Flag] = "keep""#,
+            tree.trimmed_span(args[1]).text(query)
+        );
+        summary = args[0];
+    }
     let callee = tree
         .children(summary)
         .iter()
@@ -40,12 +57,21 @@ fn positive_key_counts(query: &str) -> Vec<(&'static str, usize)> {
         .collect();
     assert_eq!(vec!["'T'[D]", "'T'[K]", r#""V""#, "SUM('T'[X])"], boundary);
 
-    let mut rows: Vec<(&'static str, &'static str, i32)> = vec![
-        ("2023-12-31", "x", 3),
-        ("2024-01-01", "x", 2),
-        ("2024-01-01", "x", -1),
-        ("2024-01-01", "y", 4),
+    let mut rows = vec![
+        ("2023-12-31", "x", 3, "keep"),
+        ("2024-01-01", "x", 2, "keep"),
+        ("2024-01-01", "x", -1, "keep"),
+        ("2024-01-01", "y", 4, "keep"),
     ];
+    if include_dropped {
+        rows.extend([
+            ("2024-01-01", "x", -9, "drop"),
+            ("2024-01-02", "z", 5, "drop"),
+        ]);
+    }
+    if wrapped {
+        rows.retain(|r| r.3 == "keep");
+    }
 
     for &arg in &args[2..args.len() - 2] {
         let mut filter = arg;
@@ -66,6 +92,7 @@ fn positive_key_counts(query: &str) -> Vec<(&'static str, usize)> {
         }
         match tree.trimmed_span(filter).text(query) {
             r#"TREATAS({ "x" }, 'T'[K])"# => rows.retain(|r| r.1 == "x"),
+            r#"TREATAS({ "z" }, 'T'[K])"# => rows.retain(|r| r.1 == "z"),
             r#"FILTER(ALL('T'[D]), 'T'[D] >= dt"2024-01-01")"#
             | r#"FILTER(ALL('T'[D]), NOT(ISBLANK('T'[D])) && 'T'[D] >= dt"2024-01-01T00:00:00")"# =>
             {
@@ -76,7 +103,7 @@ fn positive_key_counts(query: &str) -> Vec<(&'static str, usize)> {
     }
 
     let mut sums: BTreeMap<(&'static str, &'static str), i32> = BTreeMap::new();
-    for (d, k, x) in rows {
+    for (d, k, x, _) in rows {
         *sums.entry((d, k)).or_default() += x;
     }
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -87,6 +114,81 @@ fn positive_key_counts(query: &str) -> Vec<(&'static str, usize)> {
         }
     }
     counts.into_iter().collect()
+}
+
+fn wrapped_summary() -> String {
+    GROUPED_SUMMARY
+        .replace("G = ", "G = CALCULATETABLE(")
+        .replace("\nEVALUATE", ", 'T'[Flag] = \"keep\")\nEVALUATE")
+}
+
+#[test]
+fn wrapped_group_by_intersects_before_discarding_the_finer_key() {
+    let mut model = date_model();
+    model["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"table":"T","name":"Flag","dataType":"String"}));
+    let query = wrapped_summary();
+    let counts = |q: &str| counts_on_fixture(q, true);
+    assert_eq!(
+        counts(GROUPED_SUMMARY),
+        vec![("2023-12-31", 1), ("2024-01-01", 1), ("2024-01-02", 1)]
+    );
+    assert_eq!(counts(&query), vec![("2023-12-31", 1), ("2024-01-01", 2)]);
+    let by_key = |k: &str| json!({"kind":"set", "column":{"table":"T","column":"K"}, "values":[k]});
+    for schema in [Some(&model), None] {
+        for (selection, inner, expected) in [
+            (
+                since_january(),
+                r#"FILTER(ALL('T'[D]), 'T'[D] >= dt"2024-01-01")"#,
+                vec![("2024-01-01", 2)],
+            ),
+            (
+                by_key("x"),
+                r#"TREATAS({ "x" }, 'T'[K])"#,
+                vec![("2023-12-31", 1), ("2024-01-01", 1)],
+            ),
+            (by_key("z"), r#"TREATAS({ "z" }, 'T'[K])"#, vec![]),
+        ] {
+            let reference = query.replace("\"V\",", &format!("{inner}, \"V\","));
+            assert_eq!(expected, counts(&reference));
+            let result = run_rewrite(&query, &json!({"filters":[selection]}), schema);
+            assert_eq!(result["appliedStrategy"]["injectedSites"], 1, "{result}");
+            let output = result["dax"].as_str().unwrap();
+            assert!(output.contains("CALCULATETABLE(SUMMARIZECOLUMNS"));
+            assert_eq!(expected, counts(output));
+        }
+    }
+}
+
+#[test]
+fn wrapped_group_by_requires_one_unambiguous_summary_consumer() {
+    let query = wrapped_summary();
+    for bad in [
+        query.replace("EVALUATE", "VAR other = COUNTROWS(G)\nEVALUATE"),
+        query
+            .replace("EVALUATE", "VAR H = G\nVAR other = COUNTROWS(G)\nEVALUATE")
+            .replace("GROUPBY(G,", "GROUPBY(H,"),
+        query.replace("'T'[Flag] = \"keep\"", "REMOVEFILTERS('T'[Flag])"),
+        query.replace("'T'[Flag] = \"keep\"", "'U'[Flag] = \"keep\""),
+        query.replace("SUM('T'[X])", "CALCULATE([Amount], 'T'[Flag] = \"drop\")"),
+        query.replace("CURRENTGROUP()", "G"),
+        query.replace(
+            "SUMMARIZECOLUMNS",
+            "\n-- @dax-interact: ignore-filters\nSUMMARIZECOLUMNS",
+        ),
+    ] {
+        let result = run_rewrite(&bad, &json!({"filters":[since_january()]}), None);
+        assert!(
+            result["dax"].is_null() && result["highlightDax"].is_null(),
+            "{bad}: {result}"
+        );
+        assert!(
+            has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"),
+            "{result}"
+        );
+    }
 }
 
 #[test]

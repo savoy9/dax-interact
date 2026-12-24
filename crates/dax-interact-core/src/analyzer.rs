@@ -2479,14 +2479,14 @@ impl Plan {
             }
             "GROUPBY" if !forced => {
                 // CURRENTGROUP consumes rows already materialized by its summary.
-                let summary = self.resolve_input(args[0]);
                 if output
-                    && self.ast.kind(self.ast.unwrap(args[0])) == IdentifierName
-                    && self.ast.function(summary) == "SUMMARIZECOLUMNS"
+                    && let Some((summary, scope)) = self.grouped_input(args[0])
                     && self.is_grouped_summary(summary, &args)
                 {
-                    self.visit(args[0], false, hint, track_top);
-                    if self.sites.iter().any(|s| s.node == summary) {
+                    let target = if scope.is_some() { summary } else { args[0] };
+                    self.visit(target, false, hint, track_top);
+                    if let Some(site) = self.sites.iter_mut().find(|s| s.node == summary) {
+                        site.result_scope = scope;
                         return;
                     }
                 }
@@ -2964,6 +2964,39 @@ impl Plan {
         Some(site)
     }
 
+    fn grouped_input(&self, input: Id) -> Option<(Id, Option<ResultScope>)> {
+        let mut value = self.ast.unwrap(input);
+        if self.ast.kind(value) != IdentifierName {
+            return None;
+        }
+        let resolved = self.resolve_input(input);
+        let bare = self.ast.function(resolved) == "SUMMARIZECOLUMNS";
+        while self.ast.kind(value) == IdentifierName {
+            let v = self.resolve_variable(value, true)?;
+            if self.visible_uses(v) != [value] || !bare && !self.variable_hint(v).is_empty() {
+                return None;
+            }
+            value = self.ast.unwrap(v.expression);
+        }
+        if bare {
+            return Some((resolved, None));
+        }
+        let (summary, scope, _) = self.aggregate_scope(value)?;
+        if self.ast.args(value).len() != 2
+            || !self.hint(value).is_empty()
+            || !self.hint(summary).is_empty()
+            || scope.overridden.is_some()
+            || self
+                .ast
+                .projections(summary)
+                .iter()
+                .any(|p| self.is_measure(&p.alias) || self.ast.function(p.expression) != "SUM")
+        {
+            return None;
+        }
+        Some((summary, Some(scope)))
+    }
+
     fn is_grouped_summary(&mut self, summary: Id, args: &[Id]) -> bool {
         let keys = self
             .ast
@@ -3036,6 +3069,25 @@ impl Plan {
         calculation: Id,
         predicate: Id,
     ) -> Option<(Id, Option<ResultScope>)> {
+        let (summary, scope, legacy) = self.aggregate_scope(calculation)?;
+        let label = self.ast.projections(summary).pop()?.alias;
+        if !self.nonblank_alias(predicate, &label) {
+            return None;
+        }
+        // Preserve the original two-site control. New shapes have one summary input.
+        if legacy && scope.overridden.is_none() {
+            return Some((calculation, None));
+        }
+        // Only bypass the wrapper when it has no placement directive of its own.
+        let target = match self.hint(calculation) {
+            "" => summary,
+            "target" if !self.hint(summary).is_empty() => return None,
+            _ => calculation,
+        };
+        Some((target, Some(scope)))
+    }
+
+    fn aggregate_scope(&self, calculation: Id) -> Option<(Id, ResultScope, bool)> {
         if self.ast.function(calculation) != "CALCULATETABLE" || self.omitted(calculation) {
             return None;
         }
@@ -3049,7 +3101,7 @@ impl Plan {
             return None;
         };
         let (table, _) = self.qualified(*keys.first()?)?;
-        if !self.ast.is_label(*label) || !self.nonblank_alias(predicate, self.ast.name(*label)) {
+        if !self.ast.is_label(*label) {
             return None;
         }
         let mut names = HashSet::new();
@@ -3115,22 +3167,13 @@ impl Plan {
             }
             _ => return None,
         };
-        // Preserve the original two-site control. New shapes have one summary input.
-        if legacy && overridden.is_none() {
-            return Some((calculation, None));
-        }
-        // Only bypass the wrapper when it has no placement directive of its own.
-        let target = match self.hint(calculation) {
-            "" => summary,
-            "target" if !self.hint(summary).is_empty() => return None,
-            _ => calculation,
-        };
         Some((
-            target,
-            Some(ResultScope {
+            summary,
+            ResultScope {
                 table: table.to_owned(),
                 overridden,
-            }),
+            },
+            legacy,
         ))
     }
 
