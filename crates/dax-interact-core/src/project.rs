@@ -62,9 +62,10 @@ pub struct ProjectQuery {
 
 /// Build a starter from local, project-relative paths. A snapshot's presence
 /// never establishes which queries use it, even if there is only one.
+/// A `None` snapshot marks a file that was read but was not valid UTF-8.
 pub fn init_project(
     mut queries: Vec<String>,
-    snapshots: BTreeMap<String, String>,
+    snapshots: BTreeMap<String, Option<String>>,
     mut catalogs: Vec<String>,
     windows: bool,
 ) -> Result<(String, String), String> {
@@ -83,9 +84,12 @@ pub fn init_project(
         lines.push("No .dax files found. Add a query before running check.".into());
     }
     for (path, raw) in snapshots {
-        match contracts::read_json(raw.trim_start_matches('\u{feff}'), "schema")
-            .and_then(|value| Model::new(&value))
-        {
+        let Some(raw) = raw else {
+            lines.push(format!("Skipped {path}: expected UTF-8"));
+            continue;
+        };
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        match contracts::read_json(raw, "schema").and_then(|value| Model::new(&value)) {
             Ok(_) => {
                 project["models"][&path] = json!({"schema": path});
                 lines.push(format!("Named model: {path}"));

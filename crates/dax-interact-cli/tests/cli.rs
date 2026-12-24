@@ -26,6 +26,25 @@ fn json_output(args: &[&str], exit: i32) -> Value {
 }
 
 #[test]
+fn init_matches_models_directories_using_platform_casing() {
+    let dir = env::temp_dir().join(format!("dax-init-case-{}", std::process::id()));
+    fs::create_dir_all(dir.join("Models")).unwrap();
+    let path = "Models/stock.json";
+    fs::copy(Path::new(FIXTURES).join("schema.json"), dir.join(path)).unwrap();
+    let (report, _) = run(&dir, &["init"], 0);
+    let project: Value =
+        serde_json::from_slice(&fs::read(dir.join("dax-interact.config.json")).unwrap()).unwrap();
+    if cfg!(windows) {
+        assert_eq!(project["models"][path]["schema"], path);
+        assert!(report.contains("Named model: Models/stock.json"));
+    } else {
+        assert!(project.get("models").is_none());
+        assert!(!report.contains(path));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn init_discovers_local_inputs_without_assigning_models_or_overwriting_settings() {
     let dir = env::temp_dir().join(format!("dax-init-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -73,6 +92,7 @@ fn init_discovers_local_inputs_without_assigning_models_or_overwriting_settings(
         fs::create_dir_all(dir.join(folder)).unwrap();
     }
     fs::copy(dir.join("schema.json"), dir.join("models/other.json")).unwrap();
+    fs::write(dir.join("models/bad.json"), [0xff]).unwrap();
     fs::write(dir.join("models/incomplete.json"), "{}").unwrap();
     fs::write(dir.join(".schema/models/id/model.sqlite"), "not opened").unwrap();
     fs::write(dir.join("queries/b.dax"), dax).unwrap();
@@ -82,6 +102,9 @@ fn init_discovers_local_inputs_without_assigning_models_or_overwriting_settings(
     )
     .unwrap();
     let (multi, _) = run(&dir, &force, 0);
+    assert!(
+        multi.contains("Skipped models/bad.json: expected UTF-8\nSkipped models/incomplete.json")
+    );
     assert!(multi.contains("Query: q.dax\nQuery: queries/b.dax") && !multi.contains("ignored"));
     assert!(
         multi.contains("Skipped models/incomplete.json")

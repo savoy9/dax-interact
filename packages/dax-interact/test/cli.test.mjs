@@ -106,9 +106,18 @@ test("init produces repeatable, unassigned projects in both CLIs", async t => {
   assert.equal((await resolveProject(root))[0].schema, undefined);
   assert.equal(projectCheck(root, 0).length, 1);
 
+  mkdirSync(join(root, "archive", "Models"), { recursive: true });
+  const mixed = "archive/Models/stock.json";
+  writeFileSync(join(root, mixed), JSON.stringify(schema));
+  const report = init(0, "--force");
+  assert.equal(report.includes(`Named model: ${mixed}`), process.platform === "win32");
+  const models = JSON.parse(readFileSync(config)).models;
+  assert.equal(models[mixed]?.schema, process.platform === "win32" ? mixed : undefined);
+
   mkdirSync(join(root, "models"));
   mkdirSync(join(root, "dist"));
   writeFileSync(join(root, "models", "stock.json"), JSON.stringify(schema));
+  writeFileSync(join(root, "models", "bad.json"), Buffer.from([0xff]));
   writeFileSync(join(root, "models", "missing.json"), "{");
   writeFileSync(join(root, "models", "model.sqlite"), "unopened");
   writeFileSync(join(root, "dist", "ignored.dax"), "EVALUATE @Missing");
@@ -116,12 +125,22 @@ test("init produces repeatable, unassigned projects in both CLIs", async t => {
   const multi = init(0, "--force");
   assert.equal(init(0, "--force"), multi);
   assert.match(multi, /Query: a.dax\nQuery: q.dax/);
+  assert.match(multi, /Skipped models\/bad\.json: expected UTF-8\nSkipped models\/missing\.json/);
   assert.match(multi, /Skipped models\/missing.json/);
   assert.match(multi, /models\/model.sqlite/);
   assert.doesNotMatch(multi, /ignored/);
-  assert.deepEqual(Object.keys(JSON.parse(readFileSync(config)).models), ["models/stock.json", "schema.json"]);
+  const expected = ["models/stock.json", "schema.json"];
+  if (process.platform === "win32") expected.unshift(mixed);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(config)).models), expected);
   assert.deepEqual((await resolveProject(root)).map(q => q.schema), [undefined, undefined]);
   assert.equal(projectCheck(root, 0).length, 2);
+
+  const bom = join(root, "schema.json");
+  writeFileSync(bom, "\uFEFF" + JSON.stringify(schema));
+  assert.match(init(0, "--force"), /Named model: schema\.json/);
+  writeFileSync(bom, "\uFEFF\uFEFF" + JSON.stringify(schema));
+  assert.match(init(0, "--force"), /Skipped schema\.json:/);
+  assert.equal(JSON.parse(readFileSync(config)).models["schema.json"], undefined);
 });
 
 test("project checks apply per-query settings from the nearest root in both CLIs", async t => {

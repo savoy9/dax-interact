@@ -11,13 +11,13 @@ const CONFIG: &str = "dax-interact.config.json";
 #[derive(Default)]
 struct Inventory {
     queries: Vec<String>,
-    snapshots: BTreeMap<String, String>,
+    snapshots: BTreeMap<String, Option<String>>,
     catalogs: Vec<String>,
 }
 
 impl Inventory {
     // Unlike check, initialization must not follow links out of the project.
-    fn scan(&mut self, root: &Path, dir: &Path) -> std::io::Result<()> {
+    fn scan(&mut self, root: &Path, dir: &Path, in_models: bool) -> std::io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
             let kind = entry.file_type()?;
@@ -29,7 +29,7 @@ impl Inventory {
             };
             if kind.is_dir() {
                 if !matches!(name.as_str(), ".git" | "node_modules" | "dist" | "target") {
-                    self.scan(root, &path)?;
+                    self.scan(root, &path, in_models || name == "models")?;
                 }
             } else if kind.is_file() {
                 let file = relative(root, &path);
@@ -40,9 +40,10 @@ impl Inventory {
                 } else if name == "schema.json"
                     || name.ends_with("-schema.json")
                     || name.ends_with(".schema.json")
-                    || name.ends_with(".json") && file.split('/').any(|s| s == "models")
+                    || in_models && name.ends_with(".json")
                 {
-                    self.snapshots.insert(file, fs::read_to_string(path)?);
+                    let bytes = fs::read(path)?;
+                    self.snapshots.insert(file, String::from_utf8(bytes).ok());
                 }
             }
         }
@@ -70,7 +71,7 @@ pub fn init(mut args: impl Iterator<Item = String>) -> Result<u8, String> {
     let root = env::current_dir().map_err(|e| e.to_string())?;
     let mut files = Inventory::default();
     files
-        .scan(&root, &root)
+        .scan(&root, &root, false)
         .map_err(|e| format!("{}: {e}", root.display()))?;
     let (contents, report) = dax_interact_core::init_project(
         files.queries,
