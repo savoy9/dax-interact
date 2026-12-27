@@ -50,6 +50,7 @@ pub struct Ast {
     functions: HashMap<Id, String>,
     var_declarations: HashMap<Id, Option<Id>>,
     var_uses: HashMap<Id, Vec<Id>>,
+    forward_use_counts: HashMap<Id, usize>,
 }
 
 impl Ast {
@@ -59,6 +60,7 @@ impl Ast {
         let mut functions = HashMap::new();
         let mut var_declarations = HashMap::new();
         let mut var_uses: HashMap<Id, Vec<Id>> = HashMap::new();
+        let mut forward_use_counts = HashMap::new();
 
         let spans: Vec<Span> = (0..tree.nodes.len())
             .map(|i| {
@@ -94,9 +96,10 @@ impl Ast {
                     let ref_id = r.node.index();
                     let declaration = r.declaration.map(NodeId::index);
                     if let Some(decl_id) = declaration {
-                        // dax-core binds DEFINE VAR query-wide. Only follow completed
-                        // declarations so planner dependencies stay acyclic.
+                        // DEFINE references count in either order, but only completed
+                        // declarations can be followed without introducing cycles.
                         if spans[decl_id].end > spans[ref_id].start {
+                            *forward_use_counts.entry(decl_id).or_default() += 1;
                             continue;
                         }
                         var_uses.entry(decl_id).or_default().push(ref_id);
@@ -116,6 +119,7 @@ impl Ast {
             functions,
             var_declarations,
             var_uses,
+            forward_use_counts,
             spans,
         }
     }
@@ -165,6 +169,15 @@ impl Ast {
 
     pub fn var_uses(&self, declaration: Id) -> &[Id] {
         self.var_uses.get(&declaration).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn total_var_uses(&self, declaration: Id) -> usize {
+        self.var_uses(declaration).len()
+            + self
+                .forward_use_counts
+                .get(&declaration)
+                .copied()
+                .unwrap_or(0)
     }
 
     pub fn children(&self, i: Id) -> Vec<Id> {
