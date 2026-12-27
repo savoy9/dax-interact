@@ -103,7 +103,9 @@ Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDa
 
 `fromFabric(fields, selection)` also accepts a single `SemanticSelection`. Multiple selections in a contribution are ORed, predicates within a selection are ANDed, and separate sources intersect. Positive exact selections use identity keys and preserve tuple correlations. Other same-table alternatives use `anyOf`; an active empty Fabric set matches no rows, unlike a cleared source. Top N retains the incoming ranking scope and an ascending entity tie-breaker. Pass normalized model dates or timezone-free timestamps with up to millisecond precision. `singleQuery` emits paired `__hl_` measures; for `dualQuery` execute `highlightDax` separately.
 
-The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Supply one cell per column, using `null` for blanks. Return complete `INFO.VIEW` results or reject the request: the SDK cannot distinguish omitted rows from legitimate schema removals.
+The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Supply one cell per column, using `null` for blanks. Return complete `INFO.VIEW` results or reject the request: the SDK cannot distinguish unmarked omissions from legitimate schema removals.
+
+Shared loads and `refreshSchema()` require JSON-serializable results, nonempty `TABLES` and `COLUMNS`, and a nonblank `DataType` string on every column. The SDK rejects reported truncation, inconsistent row counts, duplicates and missing column references before replacing a snapshot. Initial, non-shared `hydrateInBackground()` still accepts best-effort metadata without column types.
 
 Four parallel `INFO.VIEW` requests share one promise; the default timeout is 10 seconds. An unavailable schema yields `DAXR3001_SCHEMA_UNAVAILABLE` on engine calls. Retry hydration or use `DaxClient.fromCachedSchema(json, options)` with a prior `client.exportSchemaJson()` result (null before success). Scope caches by model, permissions and schema version. Supply model `caseSensitive` and `collation` in client options when known.
 

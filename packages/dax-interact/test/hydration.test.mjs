@@ -163,23 +163,57 @@ test("refresh serves the last good schema, updates peer handles but not captured
   await assert.rejects(plan.rewrite(request), /released/);
 });
 
-test("a truncated positional refresh cannot replace the last good schema", async t => {
+test("incomplete or inconsistent refreshes cannot replace the last good schema", async t => {
   const provider = new SharedSchemaProvider(), source = connector("Date", true), errors = [];
   const reader = visual(t, provider, "A", source);
-  await reader.hydrateInBackground();
+  const plan = await reader.prepare(dax);
   const before = reader.exportSchemaJson();
+  let columns;
   const refreshing = visual(t, provider, "A", {
     async executeQuery(query) {
-      const result = await source.executeQuery(query);
-      if (query.includes("COLUMNS")) result.table.rows[0].pop();
-      return result;
+      return query.includes("COLUMNS") ? columns : source.executeQuery(query);
     },
   }, { onSchemaError: error => errors.push(error) });
+  const truncated = await source.executeQuery("EVALUATE INFO.VIEW.COLUMNS()");
+  truncated.table.rows[0].pop();
+  const field = { Table: "T", Name: "D", DataType: "Text" };
+  for (columns of [
+    truncated, { table: [] }, { table: [{ Table: "T", Name: "D" }] },
+    { table: [{ ...field, DataType: 42 }] }, { table: [field, { ...field, Name: "d" }] },
+    { table: [{ ...field, SortByColumn: "Missing" }] }, { table: [field], truncated: true },
+  ]) {
+    await refreshing.refreshSchema();
+    assert.equal(reader.exportSchemaJson(), before, JSON.stringify(columns));
+    assert.match((await plan.rewrite(request)).dax, dateLiteral);
+    assert.equal(errors.length, 1);
+    assert.match(errors.pop().message, /INFO.VIEW/);
+  }
+  columns = { table: [field] };
   await refreshing.refreshSchema();
-  assert.equal(reader.exportSchemaJson(), before);
-  assert.match((await reader.rewrite(dax, request)).dax, dateLiteral);
-  assert.equal(errors.length, 1);
-  assert.match(errors[0].message, /one cell per column/);
+  assert.doesNotMatch((await plan.rewrite(request)).dax, dateLiteral);
+  assert.deepEqual(errors, []);
+});
+
+test("shared loads and local refresh reject missing types without changing best-effort local hydration", async t => {
+  const source = connector(undefined), provider = new SharedSchemaProvider(), errors = [];
+  const options = { onSchemaError: error => errors.push(error) };
+  const shared = visual(t, provider, "A", source, options);
+  const local = new DaxClient({ executeQuery: source.executeQuery, ...options });
+  t.after(() => local.dispose());
+  await local.hydrateInBackground();
+  assert.equal(JSON.parse(local.exportSchemaJson()).columns[0].name, "D");
+  assert.deepEqual(errors, []);
+  await shared.hydrateInBackground();
+  assert.equal(provider.size, 0);
+  assert.match(errors.pop().message, /datatype/i);
+  source.type = "Date";
+  await shared.hydrateInBackground();
+  await local.refreshSchema();
+  assert.equal(local.exportSchemaJson(), shared.exportSchemaJson());
+  source.type = null;
+  await local.refreshSchema();
+  assert.match(errors.pop().message, /datatype/i);
+  assert.match((await local.rewrite(dax, request)).dax, dateLiteral);
 });
 
 test("non-shared cached hydration stays a no-op until explicit refresh", async t => {

@@ -64,8 +64,6 @@ function infoRows(table: InfoTable) {
   return table.rows.map(row => {
     if (!Array.isArray(row)) return row;
     if (!table.columns) throw new Error("Row arrays require column metadata.");
-    if (row.length !== table.columns.length)
-      throw new Error("INFO.VIEW positional rows require one cell per column.");
     return Object.fromEntries(table.columns.map(({ name }, index) => [name, row[index]]));
   });
 }
@@ -92,7 +90,8 @@ export interface ClientOptions {
 
 const missingConnector = () => new Error("Schema hydration requires executeQuery.");
 
-async function loadSchema(options: ClientOptions, entry: SchemaEntry, localEngine?: () => Promise<WasmEngine>) {
+async function loadSchema(options: ClientOptions, entry: SchemaEntry, snapshot: boolean,
+  localEngine?: () => Promise<WasmEngine>) {
   const { executeQuery, timeoutMs = 10000, caseSensitive = false, collation } = options;
   if (!executeQuery) throw missingConnector();
   const { signal } = entry.controller;
@@ -108,9 +107,10 @@ async function loadSchema(options: ClientOptions, entry: SchemaEntry, localEngin
   try {
     const views = ["TABLES", "COLUMNS", "RELATIONSHIPS", "MEASURES"].map(async view => {
       if (reason) throw reason;
-      const { table } = await executeQuery(`EVALUATE INFO.VIEW.${view}()`);
+      const result = await executeQuery(`EVALUATE INFO.VIEW.${view}()`);
       if (reason) throw reason;
-      const rows = infoRows(table);
+      if (snapshot) return JSON.stringify(result);
+      const rows = infoRows(result.table);
       if (view === "TABLES" && !rows.length) throw new Error("INFO.VIEW returned no tables.");
       return JSON.stringify(rows);
     });
@@ -121,7 +121,9 @@ async function loadSchema(options: ClientOptions, entry: SchemaEntry, localEngin
       const engine = local ?? await createEngine();
       try {
         if (reason) throw reason;
-        const json = engine.buildSchemaFromInfoViews(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null);
+        const json = snapshot
+          ? engine.buildSchemaSnapshot(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null)
+          : engine.buildSchemaFromInfoViews(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null);
         decode<ModelSchema>(json);
         return json;
       } finally {
@@ -275,7 +277,8 @@ export class DaxClient {
     if (entry.json && mode !== "refresh") return;
     if (mode === "read" && !entry.pending &&
         (!this.shared || this.shared.provider[coolingDown](this.shared.scope))) return;
-    const load = () => loadSchema(this.options, entry, this.shared ? undefined : async () => {
+    const snapshot = !!this.shared || mode === "refresh";
+    const load = () => loadSchema(this.options, entry, snapshot, this.shared ? undefined : async () => {
       await this.preload();
       return this.bridge!;
     });

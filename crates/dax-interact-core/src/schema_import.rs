@@ -2,8 +2,41 @@ use crate::{contracts, key, list, model};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 
-/// Import a complete snapshot, unlike best-effort SDK hydration. Both CLIs emit
-/// these exact bytes only after validating all four views and their references.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    File,
+    Connector,
+}
+
+fn snapshot(
+    [tables, columns, relationships, measures]: [&str; 4],
+    case_sensitive: bool,
+    collation: Option<&str>,
+    source: Source,
+) -> Result<Value, String> {
+    let schema = model::from_info_views(
+        &view("TABLES", tables, source)?,
+        &view("COLUMNS", columns, source)?,
+        &view("RELATIONSHIPS", relationships, source)?,
+        &view("MEASURES", measures, source)?,
+        case_sensitive,
+        collation,
+    )?;
+    contracts::validate_contract(&schema, "schema")?;
+    validate_references(&schema)?;
+    Ok(schema)
+}
+
+/// Validate a shared or refreshed SDK snapshot without requiring CLI-only fields.
+pub fn build_schema_snapshot(
+    views: [&str; 4],
+    case_sensitive: bool,
+    collation: Option<&str>,
+) -> String {
+    contracts::export_json(|| snapshot(views, case_sensitive, collation, Source::Connector))
+}
+
+/// Both CLIs emit these exact bytes only after validating all four views and their references.
 pub fn import_schema(
     tables: &str,
     columns: &str,
@@ -11,16 +44,12 @@ pub fn import_schema(
     measures: &str,
     case_sensitive: bool,
 ) -> Result<String, String> {
-    let mut schema = model::from_info_views(
-        &view("TABLES", tables)?,
-        &view("COLUMNS", columns)?,
-        &view("RELATIONSHIPS", relationships)?,
-        &view("MEASURES", measures)?,
+    let mut schema = snapshot(
+        [tables, columns, relationships, measures],
         case_sensitive,
         None,
+        Source::File,
     )?;
-    contracts::validate_contract(&schema, "schema")?;
-    validate_references(&schema)?;
     for &(name, keys) in model::SCHEMA_KEYS {
         let rows = schema[name].as_array_mut().unwrap();
         rows.sort_unstable_by(|a, b| {
@@ -101,11 +130,14 @@ fn complete(payload: &Value, count: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn view(name: &str, raw: &str) -> Result<Value, String> {
+fn view(name: &str, raw: &str, source: Source) -> Result<Value, String> {
     let parse = || {
         let payload = contracts::read_metadata(raw.strip_prefix('\u{feff}').unwrap_or(raw))
             .map_err(|e| e.to_string())?;
-        let table = payload.get("table").unwrap_or(&payload);
+        let table = match source {
+            Source::File => payload.get("table").unwrap_or(&payload),
+            Source::Connector => payload.get("table").ok_or("Missing result table.")?,
+        };
         let rows = table
             .get("rows")
             .unwrap_or(table)
@@ -130,10 +162,10 @@ fn view(name: &str, raw: &str) -> Result<Value, String> {
             }
         }
         if rows.is_empty() && !headers.is_empty() {
-            let required = if name == "MEASURES" {
-                &["table", "name"][..]
-            } else {
-                &[
+            let required = match (name, source) {
+                ("MEASURES", _) => &["table", "name"][..],
+                (_, Source::Connector) => &["fromtable", "fromcolumn", "totable", "tocolumn"],
+                (_, Source::File) => &[
                     "fromtable",
                     "fromcolumn",
                     "totable",
@@ -142,7 +174,7 @@ fn view(name: &str, raw: &str) -> Result<Value, String> {
                     "tocardinality",
                     "crossfilteringbehavior",
                     "isactive",
-                ]
+                ],
             };
             for k in required {
                 if !headers.iter().any(|h| h == k) {
@@ -167,7 +199,7 @@ fn view(name: &str, raw: &str) -> Result<Value, String> {
                 _ => return Err("Expected an object or a full row matching result columns.".into()),
             }
             let mut row = Value::Object(fields);
-            validate_row(name, &mut row).map_err(|e| format!("Row {}: {e}", index + 1))?;
+            validate_row(name, &mut row, source).map_err(|e| format!("Row {}: {e}", index + 1))?;
             result.push(row);
         }
         Ok(Value::Array(result))
@@ -175,7 +207,7 @@ fn view(name: &str, raw: &str) -> Result<Value, String> {
     parse().map_err(|e| format!("INFO.VIEW.{name}: {e}"))
 }
 
-fn validate_row(view: &str, row: &mut Value) -> Result<(), String> {
+fn validate_row(view: &str, row: &mut Value, source: Source) -> Result<(), String> {
     let text = |k: &str| {
         row[k]
             .as_str()
@@ -191,6 +223,9 @@ fn validate_row(view: &str, row: &mut Value) -> Result<(), String> {
     match view {
         "TABLES" => {
             text("name")?;
+            if source == Source::Connector {
+                return Ok(());
+            }
             require("ishidden")?;
             if row.get("iscalculationgroup").is_some() {
                 require("iscalculationgroup")?;
@@ -205,9 +240,12 @@ fn validate_row(view: &str, row: &mut Value) -> Result<(), String> {
             text("table")?;
             text("name")?;
             text("datatype")?;
-            require("iskey")?;
-            require("ishidden")?;
+            if source == Source::File {
+                require("iskey")?;
+                require("ishidden")?;
+            }
             match row.get("sortbycolumn") {
+                None if source == Source::Connector => {}
                 Some(Value::Null) => {}
                 Some(Value::String(s)) if s.is_empty() => row["sortbycolumn"] = Value::Null,
                 Some(Value::String(_)) => {}
@@ -222,15 +260,28 @@ fn validate_row(view: &str, row: &mut Value) -> Result<(), String> {
             for k in ["fromtable", "fromcolumn", "totable", "tocolumn"] {
                 text(k)?;
             }
-            require("isactive")?;
+            if source == Source::File {
+                require("isactive")?;
+            }
             for k in ["fromcardinality", "tocardinality"] {
+                if source == Source::Connector && row[k].is_null() {
+                    continue;
+                }
                 match text(k)?.to_ascii_lowercase().as_str() {
                     "one" | "many" | "1" | "*" => {}
                     _ => return Err(format!("Invalid '{k}'.")),
                 }
             }
-            let direction = text("crossfilteringbehavior")?.to_ascii_lowercase();
-            match direction.as_str() {
+            let direction = match source {
+                Source::Connector if row["crossfilteringbehavior"].is_null() => {
+                    if row["crossfilterbehavior"].is_null() {
+                        return Ok(());
+                    }
+                    text("crossfilterbehavior")?
+                }
+                _ => text("crossfilteringbehavior")?,
+            };
+            match direction.to_ascii_lowercase().as_str() {
                 "onedirection" | "single" | "bothdirections" | "both" => {}
                 _ => return Err("Invalid CrossFilteringBehavior.".into()),
             }
