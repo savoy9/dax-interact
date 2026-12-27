@@ -32,11 +32,34 @@ These rules apply to every session, including ones the user starts by hand.
 
 ## Dependent issues
 
-Build dependent `ready-for-agent` slices as one linear GitHub-native PR stack, prerequisites first even when dependencies branch. A layer is ready to build on when its current head has a clean automated review, green `rust` and `sdk` checks, and no conflicts or unresolved threads.
+Build dependent `ready-for-agent` slices as one linear GitHub-native PR stack, prerequisites first even when dependencies branch. Respect [claims and ownership](#claiming-work) and explicit stops throughout.
 
-An open blocker is satisfied only if a lower PR in the same stack implements it and is ready to build on. Once every blocker is satisfied and the current top is ready to build on, base the next PR on that top without waiting for human review.
+### Ready to start
 
-Apply the [review gate](triage-labels.md#before-merge-who-reviews-the-implementation) to each layer and batch human review requests across the stack. Land bottom-up using only GitHub's stack merge, never `gh pr merge` or auto-merge.
+Every open blocker must be implemented by a pushed `factory` PR lower in the same stack. The current top must also be a `factory` PR. Base the next slice on its latest pushed head. Assess the top and each prerequisite against what the slice needs:
+
+- **Tightly coupled:** Normally wait for clean automated review, green `rust` and `sdk` checks, and no conflicts or unresolved threads on the current heads.
+- **Loosely coupled:** Work such as skills, docs or examples can start before those checks settle if the pushed parent already provides the needed behavior and the work does not depend on an open design decision.
+
+Record the parent SHA and any provisional assumptions on the issue or PR. Human review alone need not delay the start.
+
+### Final validation
+
+Before declaring a layer ready for review:
+
+1. Sync bottom-up through that layer. Verify that each parent's current pushed head is an ancestor of its child's pushed head.
+2. Resolve provisional assumptions against the final lower-layer contracts. Rerun all affected checks, examples and packaging tests against those contracts and require them to pass.
+3. Record the results on the PR with the exact parent and child head SHAs.
+
+Repeat validation for affected layers whenever a relevant lower contract changes, even if the child diff is unchanged.
+
+Apply the [review gate](triage-labels.md#before-merge-who-reviews-the-implementation) to each layer and batch human review requests across the stack. Merge manually, bottom-up, using only GitHub's stack merge, never `gh pr merge` or auto-merge.
+
+## Factory repairs
+
+On `factory` PRs, automatically investigate new findings and repair reproducible, in-scope defects unless an explicit stop applies. Record failed repairs on the PR by root cause, not as a PR-wide count. Reviews, syncs and repairs for unrelated defects do not consume a defect's attempts.
+
+Stop and escalate to the maintainer after two failed repairs of the same defect, or sooner if semantics are ambiguous, scope would expand materially or cumulative cost is excessive. Include the reproduction, attempted fixes and remaining blocker.
 
 ## Pull requests as a triage surface
 
