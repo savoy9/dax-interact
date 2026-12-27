@@ -23,12 +23,16 @@ function buildProject(t, config, entry) {
   } };
 }
 
-test("interactive imports reject overflowing defaults instead of emitting null", async t => {
-  const { root, load } = buildProject(t,
-    '{"queries":{"count.dax":{"parameters":{"Count":{"kind":"scalar","default":1e400}}}}}',
-    'export { default } from "./count.dax?interact";');
-  writeFileSync(join(root, "count.dax"), 'EVALUATE ROW("N", @Count)');
-  await assert.rejects(load(), /count\.dax.*non-finite/);
+test("interactive imports reject lossy defaults but accept equivalent decimal notation", async t => {
+  for (const token of ["1e400", "1e-400", "0.12345678901234567891", "9007199254740993", "1.20e+1", "0e-400"]) {
+    const { root, load } = buildProject(t,
+      `{"queries":{"count.dax":{"parameters":{"Count":{"kind":"scalar","default":${token}}}}}}`,
+      'export { default } from "./count.dax?interact";');
+    writeFileSync(join(root, "count.dax"), 'EVALUATE ROW("N", @Count)');
+    if (token === "1.20e+1" || token === "0e-400") {
+      assert.equal((await load()).default.parameters.Count.default, Number(token));
+    } else await assert.rejects(load(), /count\.dax.*unsafe JavaScript/);
+  }
 });
 
 test("selected aliases of an excluded query retain distinct configurations", async t => {
@@ -87,6 +91,8 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
         Mixed: { kind: "filterValues", column: { table: "T", column: "Mixed" }, default: [1, "two"] },
         Ids: { kind: "filterValues", columns: [{ table: "T", column: "Id" }], default: [[1], [2]] },
         Keys: { kind: "filterValues", columns: [{ table: "t", column: "id" }] },
+        Slot: { kind: "filterSlot" },
+        Other: { kind: "filterTable" },
       } },
       "app/bound.dax": { bindings, parameters: { Count: { kind: "scalar", default: 7 } } },
     },
@@ -96,7 +102,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
   writeFileSync(file, dax);
   writeFileSync(join(root, "required.dax"), dax);
   writeFileSync(join(root, "filters.dax"),
-    `EVALUATE CALCULATETABLE(ROW("N", @Count), TREATAS(@Mixed, 'T'[Mixed]), TREATAS(@Ids, 'T'[Id]), TREATAS(@Keys, 'T'[Id]))`);
+    `EVALUATE CALCULATETABLE(ROW("N", @Count), TREATAS(@Mixed, 'T'[Mixed]), TREATAS(@Ids, 'T'[Id]), TREATAS(@Keys, 'T'[Id]), @Slot, @Other)`);
   writeFileSync(join(root, "bound.dax"), 'EVALUATE ROW("N", [Sales]+@Count)');
   writeFileSync(join(root, "index.html"), `<script type="module">
     import query from "./count.dax?interact";
@@ -153,6 +159,15 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       const tuples: Filters = { Count: 1, Ids: filters.parameters.Ids.default };
       const selections: Filters = { Count: 1, Ids: [1, [2], null, [null]], Mixed: null };
       const singleton: Filters = { Count: 1, Mixed: [["two"], [1]] };
+      const set = { kind: "set", column: { table: "T", column: "Id" }, values: [1] } as const;
+      const predicates: Filters = { Count: 1, Ids: set, Slot: set, Other: set };
+      const cleared: Filters = { Count: 1, Slot: [], Other: [] };
+      // @ts-expect-error fieldless slots need a predicate for nonempty input
+      const slot: Filters = { Count: 1, Slot: [1] };
+      // @ts-expect-error fieldless filter tables need a predicate too
+      const table: Filters = { Count: 1, Other: [1] };
+      // @ts-expect-error TREATAS requires an included set
+      const excluded: Filters = { Count: 1, Ids: { ...set, operator: "notIn" } };
       const configured: "scalar" = filters.parameters.Unused.kind;
       // @ts-expect-error unused configuration isn't a valid rewrite input
       const unused: Filters = { Count: 1, Unused: 2 };
