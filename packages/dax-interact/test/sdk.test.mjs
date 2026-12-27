@@ -949,6 +949,92 @@ test("request projection drops structural extras and never overrides DAX or bypa
   client.dispose();
 });
 
+test("inherited toJSON cannot hide named bindings or a pinned projection on clear", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  class Bindings {
+    sales = { groupingKeys: [], highlightOutputs: [{ name: "Removed" }] };
+    toJSON() { return undefined; }
+  }
+  class Snapshot extends Array { toJSON() { return undefined; } }
+  const { outputColumns } = await client.analyzeQuery(kpi);
+  const expectedOutputs = new Snapshot({ ...outputColumns[0], name: "OldSales" });
+  for (const result of [
+    await client.rewrite({ dax: kpi, defaultDax: kpi, bindings: new Bindings() }),
+    await client.rewrite(kpi, { config: { expectedOutputs } }),
+  ]) {
+    assert.equal(result.status, "refused");
+    assert.ok(result.diagnostics.some(d => d.code === "DAXR2025_QUERY_BINDING"));
+  }
+});
+
+test("SDK projects named bindings and nested lineage by index without host metadata", async t => {
+  const events = [];
+  const client = new DaxClient({ schema, onInspect: event => events.push(event) });
+  t.after(() => client.dispose());
+  const dax = `EVALUATE SELECTCOLUMNS('Account', "ID", 'Account'[Key],
+    "Ratio", DIVIDE([Net sales EUR], [Invoiced EUR]))`;
+  const seed = await client.analyzeQuery(dax);
+  class HostArray extends Array {
+    [Symbol.iterator]() { throw new Error("Use indexed values"); }
+    toJSON() { throw new Error("Use projected values"); }
+  }
+  const extra = value => ({ ...value, label: "UI only" });
+  const expectedOutputs = seed.outputColumns.map(column => {
+    const { lineage } = column;
+    return extra({ ...column, lineage: extra(lineage.kind === "direct"
+      ? { ...lineage, source: extra(lineage.source) }
+      : { ...lineage, dependencies: new HostArray(...lineage.dependencies.map(extra)) }) });
+  });
+  const bindings = { ratio: extra({ componentIds: new HostArray("chart"),
+    groupingKeys: new HostArray(extra({ name: "ID", ordinal: 0 })),
+    highlightOutputs: new HostArray(extra({ ordinal: 1, missing: 0 })) }) };
+  assert.deepEqual(await client.analyzeQuery({ dax, bindings, expectedOutputs }), seed);
+  assert.equal((await client.rewrite({ dax, bindings, expectedOutputs })).status, "ok");
+  assert.deepEqual(events[0].query, { dax, expectedOutputs: seed.outputColumns, bindings: { ratio: {
+    componentIds: ["chart"], groupingKeys: [{ name: "ID", ordinal: 0 }], highlightOutputs: [{ ordinal: 1, missing: 0 }],
+  } } });
+  const filters = [{ kind: "unknown" }];
+  const refused = await client.rewrite(dax, { filters, config: { bindings, expectedOutputs } });
+  assert.equal(refused.status, "refused");
+  assert.deepEqual(events[1].request, { filters, config: {
+    bindings: events[0].query.bindings, expectedOutputs: seed.outputColumns,
+  } });
+  const malformed = { Types: { kind: "filterTable", default: { kind: "unknown" } } };
+  assert.equal((await client.rewrite({ dax, bindings, expectedOutputs, parameters: malformed })).status, "refused");
+  assert.deepEqual(events[2].query, { ...events[0].query, parameters: malformed });
+  expectedOutputs[1].lineage.dependencies[0].name = "Removed";
+  const drift = await client.rewrite({ dax, bindings, expectedOutputs });
+  assert.equal(drift.status, "refused");
+  assert.ok(drift.diagnostics.some(d => d.code === "DAXR2025_QUERY_BINDING"));
+});
+
+test("inspection keeps malformed declarations without copying valid siblings' metadata", async t => {
+  const events = [];
+  const client = new DaxClient({ schema, onInspect: event => events.push(event) });
+  t.after(() => client.dispose());
+  const { outputColumns } = await client.analyzeQuery(kpi);
+  const sales = { groupingKeys: [], highlightOutputs: [{ name: "Sales" }] };
+  const invalid = { groupingKeys: null, highlightOutputs: [] };
+  const result = await client.rewrite({ dax: kpi,
+    bindings: { sales: { ...sales, label: "UI only" }, invalid },
+    expectedOutputs: [{ ...outputColumns[0], label: "UI only" }, {}],
+  });
+  assert.equal(result.status, "refused");
+  assert.deepEqual(events[0].query, { dax: kpi, bindings: { sales, invalid }, expectedOutputs: [...outputColumns, {}] });
+});
+
+test("malformed declaration containers cannot project to absent or empty contracts", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  for (const config of [{ bindings: [] }, { bindings: null }, { expectedOutputs: null },
+    { bindings: { sales: { componentIds: null, groupingKeys: [], highlightOutputs: [{ name: "Sales" }] } } }]) {
+    const result = await client.rewrite(kpi, { config });
+    assert.equal(result.status, "refused");
+    assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+  }
+});
+
 test("prepared queries have independent lifetimes across releases, clients and concurrent preload", async () => {
   const client = new DaxClient({ schema }), other = new DaxClient({ schema });
   const [first, second] = await Promise.all([client.prepare(kpi), client.prepare(kpi)]);

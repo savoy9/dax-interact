@@ -1,4 +1,5 @@
-import type { Binding, Field, InteractionRequest, ModelSchema, Predicate, QueryConfig, Scalar, SlicerOptions, Values } from "./contracts.js";
+import type { Binding, Field, InteractionRequest, ModelSchema, OutputColumn, OutputLineage, OutputReference,
+  OutputSource, Predicate, QueryBinding, QueryConfig, Scalar, SlicerOptions, Values } from "./contracts.js";
 
 // JSON.stringify would otherwise silently turn non-finite numbers into DAX blanks.
 function finiteNumbers(_key: string, value: unknown) {
@@ -25,6 +26,8 @@ export function schemaJson(s: ModelSchema) {
 }
 
 // Read by index into a plain array: subclasses can override both iteration and toJSON.
+export function copy<T, U>(input: readonly [T, ...T[]], project: (item: T) => U): [U, ...U[]];
+export function copy<T, U>(input: readonly T[], project: (item: T) => U): U[];
 export function copy<T, U>(input: readonly T[], project: (item: T) => U): U[] {
   if (!Array.isArray(input)) throw new TypeError("Expected an array.");
   const result: U[] = [];
@@ -132,9 +135,57 @@ function binding(b: Binding, mode: ConfigMode) {
   return { ...common, default: bindingDefault(b, width) };
 }
 
+function outputReference({ name, ordinal }: OutputReference): OutputReference {
+  if (name !== undefined) return { name, ordinal };
+  if (ordinal !== undefined) return { ordinal };
+  throw new TypeError("Expected an output name or ordinal.");
+}
+
+function queryBinding({ componentIds, groupingKeys, highlightOutputs }: QueryBinding): QueryBinding {
+  return {
+    componentIds: componentIds === undefined ? undefined : copy(componentIds, id => id),
+    groupingKeys: copy(groupingKeys, outputReference),
+    highlightOutputs: copy(highlightOutputs, ref => ({ ...outputReference(ref), missing: ref.missing })),
+  };
+}
+
+function outputSource({ kind, table, name }: OutputSource): OutputSource {
+  return { kind, table, name };
+}
+
+function outputLineage(lineage: OutputLineage): OutputLineage {
+  const { kind } = lineage;
+  switch (kind) {
+    case "direct": return { kind, source: outputSource(lineage.source) };
+    case "derived": return { kind, dependencies: copy(lineage.dependencies, outputSource) };
+    case "unknown": return { kind };
+    default: throw new TypeError("Unknown output lineage kind.");
+  }
+}
+
+function expectedOutput({ ordinal, name, table, role, isGroupingKey, dataType, lineage }: OutputColumn): OutputColumn {
+  return { ordinal, name, table, role, isGroupingKey, dataType, lineage: outputLineage(lineage) };
+}
+
 function projectConfig({ parameters, bindings, expectedOutputs }: QueryConfig, mode: ConfigMode): QueryConfig {
-  return { bindings, expectedOutputs, parameters: parameters &&
-    Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b, mode) as Binding])) };
+  // Inspection retains malformed input without falling back to host data for unrelated declarations.
+  function project<T>(input: T, convert: (value: T) => T): T {
+    try { return convert(input); }
+    catch (error) {
+      if (mode !== "inspection" || !(error instanceof TypeError)) throw error;
+      return input;
+    }
+  }
+  return {
+    bindings: bindings === undefined ? undefined : project(bindings, entries => {
+      if (!entries || typeof entries !== "object" || Array.isArray(entries)) throw new TypeError("Expected a bindings object.");
+      return Object.fromEntries(Object.entries(entries).map(([id, b]) => [id, project(b, queryBinding)]));
+    }),
+    expectedOutputs: expectedOutputs === undefined ? undefined : project(expectedOutputs,
+      outputs => copy(outputs, output => project(output, expectedOutput))),
+    parameters: parameters && Object.fromEntries(Object.entries(parameters).map(([name, b]) =>
+      [name, project(b, item => binding(item, mode) as Binding)])),
+  };
 }
 
 export function configJson(config: QueryConfig, runtime = false) {
@@ -166,11 +217,7 @@ function projectRequest(r: InteractionRequest, explain: boolean | undefined, val
   return {
     explain,
     filters: optional(r.filters, filter), highlights: optional(r.highlights, filter),
-    highlightOutputs: optional(r.highlightOutputs, ({ name, ordinal }) => {
-      if (name !== undefined) return { name, ordinal };
-      if (ordinal !== undefined) return { ordinal };
-      throw new TypeError("Expected a highlight output name or ordinal.");
-    }),
+    highlightOutputs: optional(r.highlightOutputs, outputReference),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
     orderBy: optional(r.orderBy, key => ({ direction: key.direction,
       ...(key.alias !== undefined ? { alias: key.alias } : { column: field(key.column) }) })),
@@ -205,18 +252,16 @@ function plainData(value: unknown, seen = new WeakMap<object, object>()): unknow
 }
 
 export function refusedInput(request: InteractionRequest, query: QueryConfig): { input: InteractionRequest } & QueryConfig {
-  let input: InteractionRequest, parameters: QueryConfig["parameters"];
+  let input: InteractionRequest;
   try {
     input = projectRequest(request, request.explain, false);
-    if (request.config) input.config = projectConfig(request.config, "inspection");
-    parameters = projectConfig(query, "inspection").parameters;
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
     // Malformed JavaScript inputs (e.g. an unknown predicate) can fail projection itself.
-    const { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters: values, config } = request;
-    input = { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters: values, config };
-    parameters = query.parameters;
+    const { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters } = request;
+    input = { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters };
   }
-  const snapshot = plainData({ input, parameters, bindings: query.bindings, expectedOutputs: query.expectedOutputs });
+  if (request.config) input.config = projectConfig(request.config, "inspection");
+  const snapshot = plainData({ input, ...projectConfig(query, "inspection") });
   return structuredClone(snapshot) as { input: InteractionRequest } & QueryConfig;
 }
