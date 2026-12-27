@@ -246,13 +246,18 @@ impl Plan {
             if !keys.insert(index) {
                 return Err(format!("Repeated grouping key {reference}."));
             }
-            if !matches!(
-                columns[index]["role"].as_str(),
-                Some("column" | "groupingKey" | "rollupFlag" | "sortHelper")
-            ) {
-                return Err(format!(
-                    "{reference} is not a grouping column or rollup flag."
-                ));
+            match columns[index]["role"].as_str() {
+                Some("column" | "groupingKey" | "rollupFlag" | "sortHelper") => {}
+                Some("unknown") => {
+                    return Err(format!(
+                        "Cannot determine the role of grouping key {reference}. Supply a model schema or use a projection with classified keys."
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "{reference} is not a grouping column or rollup flag."
+                    ));
+                }
             }
         }
         for (index, column) in columns.iter().enumerate() {

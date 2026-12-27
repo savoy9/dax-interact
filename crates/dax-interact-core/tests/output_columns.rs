@@ -59,6 +59,41 @@ fn named_bindings_use_prepared_identities_and_require_all_proven_keys() {
 }
 
 #[test]
+fn binding_keys_distinguish_unclassified_outputs_from_known_non_keys() {
+    let dax =
+        r#"EVALUATE SELECTCOLUMNS('Account', "ID", 'Account'[Key], "Sales", [Net sales EUR])"#;
+    let config = |name: &str| {
+        json!({"bindings":{"detail":{
+            "groupingKeys":[{"name":name}],"highlightOutputs":[{"name":"Sales"}]
+        }}})
+    };
+    fn binding_error(analysis: &Value) -> &str {
+        assert_eq!(analysis["tier"], "Incompatible");
+        diagnostics(analysis)
+            .iter()
+            .find(|d| d["code"] == "DAXR2025_QUERY_BINDING")
+            .unwrap()["message"]
+            .as_str()
+            .unwrap()
+    }
+    let unknown = run_analyze(dax, Some(&config("ID")), None);
+    assert_eq!(unknown["outputColumns"][0]["role"], "unknown");
+    let message = binding_error(&unknown);
+    assert!(
+        message.contains("ID") && message.contains("schema") && message.contains("classified"),
+        "{message}"
+    );
+
+    let schema = schema_value();
+    assert_eq!(
+        run_analyze(dax, Some(&config("ID")), Some(&schema))["tier"],
+        "Canonical"
+    );
+    let measure = run_analyze(dax, Some(&config("Sales")), Some(&schema));
+    assert!(binding_error(&measure).contains("not a grouping column"));
+}
+
+#[test]
 fn checked_in_outputs_detect_shape_and_lineage_drift_without_binding_intent() {
     let dax = r#"EVALUATE SUMMARIZECOLUMNS('Account'[Key], "Sales", [Net sales EUR])"#;
     let schema = schema_value();

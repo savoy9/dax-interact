@@ -92,6 +92,8 @@ Binding IDs are case-sensitive and unique within a project. Optional `componentI
 
 Use explicit prepared references, not connector headers, strings or `all` shorthand. Names match case-insensitively; use a zero-based ordinal to disambiguate, and supply both to check both. Include all known grouping keys (even sort helpers marked `isGroupingKey`) and rollup flags. Direct columns can supply additional identity; `[]` asserts a single row. The host must still check uniqueness in actual results. Select at least one distinct recalculable measure or expression. `missing` is `null` (default) or `0` for absent groups only. A binding never implicitly activates or selects highlights.
 
+If a proposed key has role `unknown`, analysis could not classify it. Supply the model schema or project a column with a known role. An ordinal disambiguates a name but cannot establish a key's role.
+
 **Pin a projection (optional).** Run `dax-interact check detail.dax --json` with the intended schema. When `analysis.outputColumnsComplete` is true, copy the first result's `analysis.outputColumns` array into `queries["detail.dax"].expectedOutputs`, alongside `bindings`. This exact snapshot also works without bindings. It guards order, names, qualifiers, roles, known types and lineage, including a different source measure behind an unchanged alias. It cannot detect changes that leave the metadata identical. `check` reports `DAXR2025_QUERY_BINDING` for drift, incomplete projections with expectations, or incompatible bindings, and never rewrites the contract. Review intentional changes before replacing the array.
 
 ### Explain a diagnostic

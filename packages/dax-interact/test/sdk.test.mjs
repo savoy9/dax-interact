@@ -1042,6 +1042,24 @@ test("inspection isolates malformed nested entries from host metadata", async t 
   assert.deepEqual(events[0].request.config, { bindings: { sales: binding }, expectedOutputs: [output] });
 });
 
+test("expectedOutputs requires complete analysis but inspection retains unknown ordinals", async t => {
+  const events = [];
+  const client = new DaxClient({ schema, onInspect: event => events.push(event) });
+  t.after(() => client.dispose());
+  const dax = queries["04-round-2.dax"];
+  const seed = await client.analyzeQuery(dax);
+  assert.equal(seed.outputColumnsComplete, false);
+  assert.equal(seed.outputColumns[0].ordinal, null);
+  const config = { expectedOutputs: seed.outputColumns };
+  const message = /expectedOutputs.*complete/i;
+  await assert.rejects(client.prepare({ dax, ...config }), message);
+  const refused = await client.rewrite(dax, { config });
+  assert.equal(refused.status, "refused");
+  assert.equal(refused.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+  assert.match(refused.diagnostics[0].message, message);
+  assert.deepEqual(events[0].request.config, config);
+});
+
 test("binding primitives cannot be erased or substituted by toJSON", async t => {
   const client = new DaxClient({ schema });
   t.after(() => client.dispose());

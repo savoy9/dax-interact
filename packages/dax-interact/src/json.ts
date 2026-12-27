@@ -197,7 +197,9 @@ function projectConfig({ parameters, bindings, expectedOutputs }: QueryConfig, m
     }
   }
   function expectedOutput({ ordinal, name, table, role, isGroupingKey, dataType, lineage }: OutputColumn) {
-    if (validate && ordinal !== null && !Number.isSafeInteger(ordinal)) throw new TypeError("Expected an integer output ordinal.");
+    if (validate && ordinal === null)
+      throw new TypeError("expectedOutputs cannot contain a null ordinal. Copy outputColumns from a complete analysis (outputColumnsComplete: true).");
+    if (validate && !Number.isSafeInteger(ordinal)) throw new TypeError("Expected an integer output ordinal.");
     if (validate && isGroupingKey !== undefined && typeof isGroupingKey !== "boolean")
       throw new TypeError("Expected a boolean isGroupingKey.");
     return { ordinal: validate ? ordinal : inspectedScalar(ordinal), name: text(name), table: text(table),
