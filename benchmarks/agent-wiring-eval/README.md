@@ -1,4 +1,4 @@
-# SpaceParts agent wiring: T1 Overview and Detail, T4 advanced interactions
+# SpaceParts agent wiring: T1 Overview and Detail, T2 highlights, T4 advanced interactions
 
 Run from the repository root with Git, Node 22.18+, npm and the
 [Rust WASM build tools](../../packages/dax-interact/README.md#browser-worker-and-node-setup).
@@ -22,6 +22,41 @@ at seven requests each and four Detail steps at two each), with six `.dax`
 files changed in A and zero in B. These are smoke results, not agent pass rates.
 Dry-run also checks the reference manager's handling of overlapping batches;
 agent trials are not required to use its private modules or scheduling.
+
+## T2: cross-highlighting
+
+```powershell
+node benchmarks\agent-wiring-eval\run.mjs --task T2 --dry-run --out benchmarks\agent-wiring-eval\scorecard\T2
+node --test benchmarks\agent-wiring-eval\holdout\t2\grade.test.mjs
+```
+
+Both arms get the [same task](task-t2.md), an unwired Highlights view over
+the three original chart templates and the Rust test schema augmented with
+the three missing budget measures. The extra metadata matters: without a
+schema the SDK falls back to dual queries. This is a separate slice, not
+a requirement to redo T1 slicers, KPIs or Detail. Use `--driver PATH` in
+place of `--dry-run` for an agent trial.
+
+The hidden test clicks both bar sources, switches within and between them,
+toggles off each source and resets. It intercepts `chartModel.executeQuery`
+and checks the rendered series against the loader tables. The [offline
+verifier](verifier/README.md) checks the tables in baseline order against
+synthetic Group/Sales rows, including reordered, sparse and empty subsets.
+Only absent groups may use either zero or blank. The grader also matches
+the full DAX templates, including Trend bounds and all paired measures.
+
+With caching disabled, expect **42 vs 30 requests** over ten steps. Each
+active step has one baseline-only source and two recipients. A uses
+`createHighlightData` with two requests per recipient; B uses the packaged
+SDK's `auto` and `normalizeHighlightResult` with one paired request each.
+Initial and clear steps have three baseline requests in both arms. The
+Markdown card compares per-target counts. JSON retains `steps[].queries`
+in dispatch order with parallel `queryTargets`, `queryRoles` (`baseline`,
+`highlight` or `paired`) and `clientTtqMs` (action to mock dispatch), plus
+`charts` and per-target `fanOut`. Strategy labels describe observed DAX
+shapes, not a claim about API usage. Paired DAX carries both series; no
+extra replay query is synthesized. These are offline captures, not Fabric
+execution, performance measurements or live numerical parity.
 
 ## T4: advanced interactions and safety rails
 

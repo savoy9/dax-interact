@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import type { Diagnostic, QueryAnalysis, RewriteResult } from "./contracts.js";
 import { createEngine } from "./engine.js";
-import { queryPaths, resolveQueries } from "./project.js";
+import { initProject, queryPaths, resolveQueries } from "./project.js";
 import { importSchema } from "./schema-import.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 
@@ -12,6 +12,7 @@ function parse([command, ...args]: string[]) {
   if (command !== "check" && (!path || (diff ? [...diff, path].some(p => !p || p.startsWith("--")) :
       !["rewrite", "bench"].includes(command))))
     throw new Error(`Usage: dax-interact check [PATH] [--config FILE] [--schema FILE] [--strict] [--json]
+       dax-interact init [--force]
        dax-interact rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--json] [--iterations N]
        dax-interact explain CODE [--json]
        dax-interact schema import (--catalog FILE | --tables FILE --columns FILE --relationships FILE --measures FILE) --case-sensitive true|false [--output FILE]
@@ -150,10 +151,11 @@ try {
   const args = process.argv.slice(2);
   if (args[0] === "explain") explain(args.slice(1));
   else {
-    const query = args[0] === "schema" && args[1] === "import" ? undefined : parse(args);
+    const query = args[0] === "init" || args[0] === "schema" && args[1] === "import" ? undefined : parse(args);
     const engine = await createEngine();
     try {
       if (query) process.exitCode = run(engine, query);
+      else if (args[0] === "init") initProject(engine, args.slice(1));
       else await importSchema(engine, args.slice(2));
     }
     finally { engine.free(); }

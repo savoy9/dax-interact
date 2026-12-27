@@ -6,6 +6,7 @@ export function wire(app, arm, task) {
   const src = join(app, "src");
   if (arm === "A") {
     const files = task === "T4" ? ["accounts"]
+      : task === "T2" ? ["accounts", "product-types", "trend"]
       : ["accounts", "kpis-budget", "product-types", "trend", "invoice-lines", "invoice-kpis"];
     for (const file of files) {
       const path = join(src, "queries", `${file}.dax`);
@@ -18,9 +19,10 @@ export function wire(app, arm, task) {
       else writeFileSync(path, text.replace('"Sales"', `${marker} "Sales"`));
     }
   }
-  if (task === "T4") {
-    copyFileSync(new URL(`./t4/${arm}.ts`, import.meta.url), join(src, "rewrite.ts"));
-    copyFileSync(new URL("./t4/load.ts", import.meta.url), join(src, "load.ts"));
+  if (task === "T2" || task === "T4") {
+    const folder = task.toLowerCase();
+    copyFileSync(new URL(`./${folder}/${arm}.ts`, import.meta.url), join(src, "rewrite.ts"));
+    copyFileSync(new URL(`./${folder}/load.ts`, import.meta.url), join(src, "load.ts"));
     return;
   }
   copyFileSync(new URL(`./${arm}.ts`, import.meta.url), join(src, "rewrite.ts"));

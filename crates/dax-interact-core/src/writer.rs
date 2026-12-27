@@ -18,7 +18,7 @@ pub(crate) struct Writer<'a, 'b> {
     pub intersected: HashSet<usize>,
     hoisted: IndexMap<String, String>,
     pub injected: usize,
-    pub ranking_filters: Vec<String>,
+    pub ranking_filters: Vec<(String, Vec<Span>)>,
     pub pending: HashSet<String>,
     pub deferred: HashMap<usize, Vec<(Site, Value, String)>>,
     pub key_types: Vec<Option<String>>,
@@ -146,7 +146,9 @@ impl<'a, 'b> Writer<'a, 'b> {
     pub fn inject(&mut self, filters: &[Filter], highlights: &[Filter]) -> Result<(), Refusal> {
         let plan = self.plan;
         let ast = &plan.ast;
-        let dynamic = !list(&self.request["orderBy"]).is_empty();
+        let order = list(&self.request["orderBy"]);
+        let dynamic = !order.is_empty();
+        let ranks = plan.reset_ranks(order);
         let forced = plan.sites.iter().any(|s| s.forced);
         let sites = if dynamic {
             &plan.dynamic_sort_sites
@@ -162,6 +164,9 @@ impl<'a, 'b> Writer<'a, 'b> {
         {
             let p = &filter.predicate;
             let mode = p["mode"].as_str().unwrap_or("keepFilters");
+            if plan.ranked_packet && mode == "nonVisual" {
+                return Err(self.missing());
+            }
             if mode == "replace" || !p["parameter"].is_null() {
                 return Err(Refusal::new(
                     "Replacement or named predicate requires a matching parameter with a default.",
@@ -177,12 +182,12 @@ impl<'a, 'b> Writer<'a, 'b> {
                 })
             };
             let unknown = plan.model.schema.is_null();
-            // A materialized FILTER sees context before its own modifiers. A later
-            // reset cannot change VARs declared outside the calculation's input.
+            // Match each selection after all local sites are known. A reset cannot
+            // change VARs declared outside the calculation's input.
             let resets = if forced || highlight || mode == "nonVisual" {
                 HashMap::new()
             } else {
-                plan.bound_resets_for(&fields)
+                plan.placement_resets_for(&fields, &ranks)
             };
             let mut targets: Vec<_> = sites
                 .iter()
@@ -273,7 +278,8 @@ impl<'a, 'b> Writer<'a, 'b> {
             let can_rank = dynamic && mode == "keepFilters";
             let applied = filter.apply(&expr);
             if can_rank {
-                self.ranking_filters.push(applied.clone());
+                self.ranking_filters
+                    .push((applied.clone(), resets.values().copied().collect()));
             }
             let mut used = false;
             for t in targets {
@@ -405,7 +411,7 @@ impl<'a, 'b> Writer<'a, 'b> {
         let args = ast.args(call);
         let skip = if ast.function(call) == "ADDMISSINGITEMS" {
             args.iter()
-                .take_while(|&&a| ast.kind(a) == QualifiedName)
+                .take_while(|&&a| ast.is_grouping_column(a))
                 .count()
                 + 1
         } else {
@@ -418,7 +424,7 @@ impl<'a, 'b> Writer<'a, 'b> {
             .skip(skip)
         {
             let u = ast.unwrap(arg);
-            if ast.kind(u) == QualifiedName
+            if ast.is_grouping_column(u)
                 || self.removed.get(&call).is_some_and(|x| x.contains(&idx))
             {
                 continue;

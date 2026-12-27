@@ -63,11 +63,11 @@ pub fn import(mut args: impl Iterator<Item = String>) -> Result<u8, String> {
     Ok(0)
 }
 
-fn publish(path: &Path, schema: &str) -> std::io::Result<()> {
+pub(super) fn publish(path: &Path, contents: &str) -> std::io::Result<()> {
     let temp = path.with_file_name(format!(".dax-schema-{}.tmp", process::id()));
     let mut file = fs::File::create_new(&temp)?;
     let result = file
-        .write_all(schema.as_bytes())
+        .write_all(contents.as_bytes())
         .and_then(|_| file.sync_all());
     drop(file);
     let result = result.and_then(|_| fs::rename(&temp, path));

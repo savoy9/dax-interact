@@ -43,7 +43,7 @@ impl Writer<'_, '_> {
             i = match ast.function(i) {
                 "TOPN" => *args.get(1)?,
                 "ADDCOLUMNS" | "CALCULATETABLE" | "FILTER" => *args.first()?,
-                "DISTINCT" | "VALUES" if args.len() == 1 && ast.kind(args[0]) != QualifiedName => {
+                "DISTINCT" | "VALUES" if args.len() == 1 && !ast.is_grouping_column(args[0]) => {
                     args[0]
                 }
                 "SUMMARIZECOLUMNS" | "SUMMARIZE" | "VALUES" | "DISTINCT" => {
@@ -93,7 +93,10 @@ impl Writer<'_, '_> {
                     ));
                 }
             }
-            if ast.kind(n) == BracketedName && parent != Some(QualifiedName) {
+            if ast.kind(n) == VariationExpression {
+                return Err(error("Cannot resolve a variation at TOPN.", n));
+            }
+            if ast.is_unqualified_member(n) {
                 let input = ast.args(top)[1];
                 if plan.computed_after_top(name, top)
                     || !(plan.is_measure(name)
@@ -136,7 +139,20 @@ impl Writer<'_, '_> {
     }
 
     fn filter_rank(&mut self, expr: String, target: Id) -> String {
-        self.pending.clear();
+        // An inner TOPN and its outer ORDER BY can have different reset scopes.
+        let span = self.plan.ast.span(target);
+        let filters: Vec<_> = self
+            .ranking_filters
+            .iter()
+            .filter(|(_, resets)| !resets.iter().any(|input| input.contains(span)))
+            .map(|(filter, _)| filter.as_str())
+            .collect();
+        if filters.is_empty() {
+            return expr;
+        }
+        for &filter in &filters {
+            self.pending.remove(filter);
+        }
         self.injected += 1;
         if let Some(t) = self.trace.as_deref_mut() {
             t.add(
@@ -146,7 +162,7 @@ impl Writer<'_, '_> {
                 "Apply filter context to the dynamic ranking expression.",
             );
         }
-        format!("CALCULATE({expr}, {})", self.ranking_filters.join(", "))
+        format!("CALCULATE({expr}, {})", filters.join(", "))
     }
 
     fn alias_for(&mut self, f: &Value) -> Result<Option<(String, String)>, Refusal> {
