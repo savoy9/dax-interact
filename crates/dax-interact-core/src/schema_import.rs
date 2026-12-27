@@ -240,7 +240,7 @@ fn validate_row(view: &str, row: &mut Value, source: Source) -> Result<(), Strin
         }
         "COLUMNS" => {
             text("table")?;
-            text("name")?;
+            let name = text("name")?;
             text("datatype")?;
             if source == Source::File {
                 require("iskey")?;
@@ -250,6 +250,9 @@ fn validate_row(view: &str, row: &mut Value, source: Source) -> Result<(), Strin
                 None if source == Source::Connector => {}
                 Some(Value::Null) => {}
                 Some(Value::String(s)) if s.is_empty() => row["sortbycolumn"] = Value::Null,
+                Some(Value::String(s)) if source == Source::Connector && key(s) == key(name) => {
+                    return Err("A column cannot use itself as its SortByColumn.".into());
+                }
                 Some(Value::String(_)) => {}
                 _ => return Err("Missing or invalid SortByColumn (use null for none).".into()),
             }
@@ -266,7 +269,7 @@ fn validate_row(view: &str, row: &mut Value, source: Source) -> Result<(), Strin
                 require("isactive")?;
             }
             for k in ["fromcardinality", "tocardinality"] {
-                if source == Source::Connector && row[k].is_null() {
+                if source == Source::Connector && row.get(k).is_none() {
                     continue;
                 }
                 match text(k)?.to_ascii_lowercase().as_str() {
@@ -274,12 +277,15 @@ fn validate_row(view: &str, row: &mut Value, source: Source) -> Result<(), Strin
                     _ => return Err(format!("Invalid '{k}'.")),
                 }
             }
-            let direction = match source {
-                Source::Connector if row["crossfilteringbehavior"].is_null() => {
-                    if row["crossfilterbehavior"].is_null() {
-                        return Ok(());
-                    }
-                    text("crossfilterbehavior")?
+            let direction = match (
+                source,
+                row.get("crossfilteringbehavior"),
+                row.get("crossfilterbehavior"),
+            ) {
+                (Source::Connector, None, None) => return Ok(()),
+                (Source::Connector, None, Some(_)) => text("crossfilterbehavior")?,
+                (Source::Connector, Some(_), Some(_)) => {
+                    return Err("Duplicate filter direction.".into());
                 }
                 _ => text("crossfilteringbehavior")?,
             };

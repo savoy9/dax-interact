@@ -180,7 +180,8 @@ test("incomplete or inconsistent refreshes cannot replace the last good schema",
   for (columns of [
     truncated, { table: [] }, { table: [{ Table: "T", Name: "D" }] },
     { table: [{ ...field, DataType: 42 }] }, { table: [field, { ...field, Name: "d" }] },
-    { table: [{ ...field, SortByColumn: "Missing" }] }, { table: [field], truncated: true },
+    { table: [{ ...field, SortByColumn: "Missing" }] }, { table: [{ ...field, SortByColumn: "d" }] },
+    { table: [field], truncated: true },
   ]) {
     await refreshing.refreshSchema();
     assert.equal(reader.exportSchemaJson(), before, JSON.stringify(columns));
@@ -188,7 +189,7 @@ test("incomplete or inconsistent refreshes cannot replace the last good schema",
     assert.equal(errors.length, 1);
     assert.match(errors.pop().message, /INFO.VIEW/);
   }
-  columns = { table: [field] };
+  columns = { table: [{ ...field, SortByColumn: null }] };
   await refreshing.refreshSchema();
   assert.doesNotMatch((await plan.rewrite(request)).dax, dateLiteral);
   assert.deepEqual(errors, []);
@@ -233,7 +234,7 @@ test("a local refresh upgrades an in-flight best-effort load before publication"
   assert.match(errors[0].message, /datatype/i);
 });
 
-test("connector success status and omitted activity are valid, but null activity and HTTP failures are not", async t => {
+test("connector success status and omitted relationship flags are valid, but null flags and HTTP failures are not", async t => {
   const source = connector("Date"), errors = [];
   const relationship = { FromTable: "T", FromColumn: "D", ToTable: "T", ToColumn: "D" };
   let status = 200;
@@ -246,9 +247,13 @@ test("connector success status and omitted activity are valid, but null activity
   await client.hydrateInBackground();
   const before = client.exportSchemaJson();
   assert.equal(JSON.parse(before).relationships[0].isActive, true);
-  relationship.IsActive = null;
-  await client.refreshSchema();
-  assert.match(errors.pop().message, /isactive/i);
+  for (const key of ["IsActive", "FromCardinality", "ToCardinality", "CrossFilteringBehavior", "CrossFilterBehavior"]) {
+    relationship[key] = null;
+    await client.refreshSchema();
+    assert.match(errors.pop().message, new RegExp(key, "i"));
+    assert.equal(client.exportSchemaJson(), before);
+    delete relationship[key];
+  }
   relationship.IsActive = false;
   status = 503;
   await client.refreshSchema();
