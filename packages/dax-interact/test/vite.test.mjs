@@ -48,6 +48,47 @@ async function checkAdditions(t, pattern) {
   }
 }
 
+test("flat external includes ignore nested queries and don't reload for excluded additions", { timeout: 10000 }, async t => {
+  const project = mkdtempSync(join(tmpdir(), "dax-flat-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const root = join(project, "app"), queries = join(project, "queries");
+  mkdirSync(root);
+  mkdirSync(queries);
+  writeFileSync(join(project, "dax-interact.config.json"), JSON.stringify({
+    include: ["queries/*.dax"], exclude: ["queries/ignored.dax"],
+  }));
+  const dax = 'EVALUATE ROW("N", 1)';
+  writeFileSync(join(queries, "seed.dax"), dax);
+  const ignored = Promise.withResolvers(), selected = Promise.withResolvers();
+  const observer = { name: "observe-additions", enforce: "post", hotUpdate({ file }) {
+    if (this.environment.name !== "client") return;
+    if (file.endsWith("/ignored.dax")) ignored.resolve();
+    if (file.endsWith("/selected.dax")) selected.resolve();
+  } };
+  const dev = await (await createServer({ root, logLevel: "silent", plugins: [daxPlugin(), observer],
+    server: { port: 0, fs: { allow: [project] } } })).listen();
+  try {
+    const send = t.mock.method(dev.ws, "send");
+    const reloads = () => send.mock.calls.filter(call => call.arguments[0]?.type === "full-reload").length;
+    const additions = [];
+    dev.watcher.on("add", file => { if (file.endsWith(".dax")) additions.push(file); });
+    mkdirSync(join(queries, "nested"));
+    writeFileSync(join(queries, "nested", "child.dax"), dax);
+    writeFileSync(join(queries, "ignored.dax"), dax);
+    await ignored.promise;
+    assert.equal(reloads(), 0);
+    writeFileSync(join(queries, "selected.dax"), dax);
+    await selected.promise;
+    assert.equal(reloads(), 1);
+    assert.ok(!additions.some(file => file.endsWith("child.dax")));
+    const types = readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
+    assert.match(types, /selected\.dax\?interact/);
+    assert.doesNotMatch(types, /(?:ignored|child)\.dax\?interact/);
+  } finally {
+    await dev.close();
+  }
+});
+
 function buildProject(t, config, entry) {
   const root = mkdtempSync(join(tmpdir(), "dax-project-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

@@ -182,6 +182,14 @@ function writeTypes(root: string, artifacts: Map<string, Artifact>) {
   } else writeFileSync(file, text, { flag: "wx" });
 }
 
+function invalidateImports(server: ViteDevServer) {
+  for (const { moduleGraph } of Object.values(server.environments)) {
+    for (const [id, mod] of moduleGraph.idToModuleMap) {
+      if (interactiveImport.test(id)) moduleGraph.invalidateModule(mod);
+    }
+  }
+}
+
 // Keep Vite's types out of the build entry point for standalone Node consumers.
 export function projectPlugin(options: ProjectOptions): { name: string } {
   let root = process.cwd(), server: ViteDevServer | undefined;
@@ -300,12 +308,17 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
           !(type !== "update" && (/\.dax$/i.test(file) || basename(file) === configName))) return;
       // Vite waits for editors that truncate the file before writing it.
       if (type === "update") await read();
-      for (const { moduleGraph } of Object.values(server.environments)) {
-        for (const [id, mod] of moduleGraph.idToModuleMap) {
-          if (interactiveImport.test(id)) moduleGraph.invalidateModule(mod);
-        }
+      const previous = artifacts, recovering = !!failure;
+      let unchanged = false;
+      try {
+        await refresh(path => server.watcher.add(path), message => server.config.logger.warn(message));
+        // A directory watch also sees excluded files. Let Core decide whether anything changed.
+        unchanged = type === "create" && outside(root, file) && !recovering &&
+          previous.size === artifacts.size && [...previous].every(([id, value]) => artifacts.get(id) === value);
+      } finally {
+        if (!unchanged) invalidateImports(server);
       }
-      await refresh(path => server.watcher.add(path), message => server.config.logger.warn(message));
+      if (unchanged) return;
       server.ws.send({ type: "full-reload" });
       return [];
     },
