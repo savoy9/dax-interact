@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Plugin, ViteDevServer } from "vite";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
@@ -34,20 +34,23 @@ function key(path: string) {
   return process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
 }
 
-function watchQueryDirectories(server: ViteDevServer, project: string) {
-  const dir = dirname(project);
-  if (key(dir) === key(server.config.root)) return;
+function outside(root: string, path: string) {
+  const child = relative(root, path);
+  return child === ".." || child.startsWith(".." + sep) || isAbsolute(child);
+}
+
+function queryDirectories(root: string, project: string) {
+  const dir = dirname(project), external = new Map<string, boolean>();
+  if (key(dir) === key(root)) return external;
   const { include }: { include?: string[] } = JSON.parse(read(project));
-  const external = new Set<string>();
   for (const pattern of include ?? ["**/*.dax"]) {
     // Exact files are tracked separately. Watch the directory before the first glob.
     const glob = pattern.search(/[*?[]/);
     if (glob < 0) continue;
     const base = resolve(dir, pattern.slice(0, pattern.lastIndexOf("/", glob) + 1));
-    const fromRoot = relative(server.config.root, base);
-    if (fromRoot === ".." || fromRoot.startsWith(".." + sep) || isAbsolute(fromRoot)) external.add(base);
+    if (outside(root, base)) external.set(base, external.get(base) || pattern.includes("/", glob));
   }
-  if (external.size) server.watcher.add([...external]);
+  return external;
 }
 
 function describe(file: string, d: Diagnostic) {
@@ -183,15 +186,39 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
   let root = process.cwd(), server: ViteDevServer | undefined;
   let artifacts = new Map<string, Artifact>();
   const dependencies = new Set<string>();
+  const directories = new Map<string, { watcher: FSWatcher; recursive: boolean }>();
   let failure: Error | undefined;
 
-  async function refresh(watch: (file: string) => void, warn: (message: string) => void) {
+  function watchQueryDirectories(dev: ViteDevServer, project: string) {
+    if (dev.config.server.watch === null) return;
+    const next = queryDirectories(root, project);
+    for (const [dir, current] of directories) {
+      if (next.get(dir) === current.recursive) continue;
+      current.watcher.close();
+      directories.delete(dir);
+    }
+    for (const [dir, recursive] of next) {
+      if (directories.has(dir)) continue;
+      // Vite 6 can finish its one-time ready event before a late add() silently
+      // inventories new files. Attach synchronously; leave known files to Vite.
+      const watcher = watch(dir, { recursive }, (event, name) => {
+        if (event !== "rename" || !name || !/\.dax$/i.test(name)) return;
+        const file = join(dir, name);
+        if (outside(root, file) && !dependencies.has(key(file)) && existsSync(file))
+          dev.watcher.emit("add", file);
+      });
+      watcher.on("error", error => dev.config.logger.error(`${dir}: ${error.message}`));
+      directories.set(dir, { watcher, recursive });
+    }
+  }
+
+  async function refresh(trackFile: (file: string) => void, warn: (message: string) => void) {
     const engine = await createEngine();
     try {
       dependencies.clear();
       function track(file: string) {
         dependencies.add(key(file));
-        watch(file);
+        trackFile(file);
       }
       const project = discover(root);
       track(project ?? join(root, configName));
@@ -236,6 +263,10 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       artifacts.clear();
     },
     configureServer(dev) { server = dev; },
+    closeBundle() {
+      for (const { watcher } of directories.values()) watcher.close();
+      directories.clear();
+    },
     async buildStart() {
       try { await refresh(file => this.addWatchFile(file), message => this.warn(message)); }
       catch (error) {
