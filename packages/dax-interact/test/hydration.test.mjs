@@ -363,6 +363,22 @@ test("warm invalidation notifies before a stalled boot fails, but not after an o
   assert.equal(errors.length, 1);
 });
 
+test("a peer clearing on hydration completion reaches a reader still waiting for boot", async t => {
+  const provider = new SharedSchemaProvider(), source = connector("Date"), errors = [];
+  const peer = visual(t, provider, "A", source);
+  const reader = visual(t, provider, "A", source, { onSchemaError: e => errors.push(e) });
+  const boot = Promise.withResolvers();
+  reader.preload = () => boot.promise;
+  const clearing = peer.hydrateInBackground().then(() => provider.clear());
+  const reading = reader.prepare(dax);
+  await clearing;
+  boot.reject(new Error("boot failed"));
+  await assert.rejects(reading, /boot failed/);
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0] instanceof SchemaInvalidatedError);
+  assert.equal(source.calls.length, 4);
+});
+
 test("disposal interrupts stalled boot and releases the evicted snapshot", async t => {
   const provider = new SharedSchemaProvider(1), source = connector("Date");
   const client = visual(t, provider, "A", source);

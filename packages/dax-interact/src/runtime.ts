@@ -304,6 +304,7 @@ export class DaxClient {
       const schema = wait?.then(() => {
         timing.schemaWaitMs = now() - start;
         awaitingFlight = false;
+        if (signal.aborted) this.reportInvalidation(entry);
       });
       await Promise.race([Promise.all([boot, schema]), disposed]);
     } finally {
