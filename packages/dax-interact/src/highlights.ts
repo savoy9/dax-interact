@@ -180,9 +180,13 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   // Older analysis lost the original role of sort helpers. Require those keys unless ruled out.
   const proven: OutputIdentity[] = outputs.filter(o => o.role === "groupingKey" || o.role === "rollupFlag" ||
     (o.role === "sortHelper" && o.isGroupingKey !== false));
+  const currency = new Set<OutputIdentity>(outputs.filter(o => o.dataType?.toLowerCase() === "currency"));
   // Core qualifies added grouping columns with a table, but not SELECTCOLUMNS sort aliases.
   for (const output of added) {
-    if (output.role === "sortHelper" && output.table !== undefined) proven.push(output);
+    if (output.role === "sortHelper" && output.table !== undefined) {
+      proven.push(output);
+      if (output.dataType?.toLowerCase() === "currency") currency.add(output);
+    }
   }
   if (groupingKeys !== undefined) {
     if (!Array.isArray(groupingKeys)) throw new Error("Supply groupingKeys as an array.");
@@ -198,7 +202,6 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   if (groupingKeys && keys.length < proven.length) throw new Error(insufficient);
   // Key tuple positions are shared even when the connector reorders the subset.
   const covered = new Set<number>(), currencyKeys = new Set<number>();
-  const currency = new Set<OutputIdentity>(outputs.filter(o => o.dataType?.toLowerCase() === "currency"));
   for (const key of proven) {
     const ref = header(key);
     const position = column(ref);

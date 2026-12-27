@@ -39,7 +39,9 @@ test("prepared output identity matches a synthetic connector result and both JSO
   assert.equal(analysis.outputColumns[1].dataType, "Currency");
   assert.equal(analysis.outputColumns[2].lineage.kind, "derived");
   const { addedOutputColumns } = await plan.rewrite(request);
-  assert.deepEqual(addedOutputColumns, [{ ordinal: 0, table: "Trend Date", name: "Month Start", role: "sortHelper" }]);
+  assert.deepEqual(addedOutputColumns, [
+    { ordinal: 0, table: "Trend Date", name: "Month Start", role: "sortHelper", dataType: "DateTime" },
+  ]);
   assert.equal((await plan.rewrite()).addedOutputColumns, undefined);
   plan.release();
   for (const [command, extra] of [["check", []], ["rewrite", ["--request", input]]]) {

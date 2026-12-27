@@ -455,7 +455,7 @@ fn pairing_reserves_only_sort_helpers_added_by_this_request() {
     assert!(has_diag(&fallback, "DAXR3012_HIGHLIGHT_FALLBACK"));
     assert_eq!(
         fallback["addedOutputColumns"],
-        json!([{"name":"__HL_Sales","table":"T","role":"sortHelper","ordinal":0}])
+        json!([{"name":"__HL_Sales","table":"T","role":"sortHelper","ordinal":0,"dataType":"Int64"}])
     );
     for output in ["dax", "highlightDax"] {
         let text = fallback[output].as_str().unwrap();
@@ -823,7 +823,7 @@ fn only_successful_shape_changes_report_added_columns_in_final_order() {
     assert_eq!(
         rewritten["addedOutputColumns"],
         json!([
-            {"ordinal":0,"name":"Month Start","table":"Trend Date","role":"sortHelper"},
+            {"ordinal":0,"name":"Month Start","table":"Trend Date","role":"sortHelper","dataType":"DateTime"},
             {"ordinal":3,"name":"__hl_Sales","role":"highlight","baseline":{"name":"Sales","ordinal":1}}
         ]),
         "{rewritten}"
@@ -848,4 +848,40 @@ fn only_successful_shape_changes_report_added_columns_in_final_order() {
     );
     let already_sorted = success(&fixture("03-round-1.dax"), &json!({"orderBy":sort}), None);
     assert!(already_sorted.get("addedOutputColumns").is_none());
+}
+
+#[test]
+fn grouping_sort_additions_omit_unknown_or_ambiguous_backing_types() {
+    let dax = r#"EVALUATE SUMMARIZECOLUMNS('T'[Label])"#;
+    let request = json!({"orderBy":[{"column":{"table":"T","column":"Label"}}]});
+    let unknown = json!({"table":"T","name":"Sort"});
+    let currency = json!({"table":"T","name":"Sort","dataType":"Currency"});
+    for (prefix, backing) in [
+        ("", vec![unknown]),
+        (
+            "",
+            vec![json!({"table":"T","name":"Sort","dataType":"Unsupported"})],
+        ),
+        (
+            "",
+            vec![
+                currency.clone(),
+                json!({"table":"T","name":"Sort","dataType":"Double"}),
+            ],
+        ),
+        ("DEFINE COLUMN 'T'[Sort] = 1 ", vec![currency]),
+    ] {
+        let mut columns =
+            vec![json!({"table":"T","name":"Label","dataType":"String","sortByColumn":"Sort"})];
+        columns.extend(backing);
+        let schema = json!({
+            "tables":[{"name":"T"}], "relationships":[], "measures":[],
+            "columns":columns
+        });
+        let result = success(&format!("{prefix}{dax}"), &request, Some(&schema));
+        assert_eq!(
+            result["addedOutputColumns"],
+            json!([{"ordinal":0,"name":"Sort","table":"T","role":"sortHelper"}])
+        );
+    }
 }

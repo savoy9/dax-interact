@@ -107,7 +107,8 @@ export interface OutputColumn extends OutputIdentity {
   lineage: OutputLineage; dataType?: string;
 }
 export type AddedOutputColumn = OutputIdentity & (
-  | { role: "sortHelper" }
+  /** A grouping addition carries the backing model type when known. */
+  | { role: "sortHelper"; dataType?: string }
   | { role: "highlight"; baseline: OutputIdentity }
 );
 export interface QueryAnalysis {

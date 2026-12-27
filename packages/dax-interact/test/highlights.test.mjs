@@ -400,6 +400,37 @@ test("a rewrite-added grouping column distinguishes subtotals in inferred and ex
   assert.throws(() => normalizeHighlightResult({ ...withoutAdditions, connectorMapping: "ordinal" }), error);
 });
 
+test("a generated grouping sort key retains Currency precision checks in both results", async t => {
+  const model = structuredClone(schema);
+  model.columns.find(c => c.table === "Trend Date" && c.name === "Month Start").dataType = "Currency";
+  const client = new DaxClient({ schema: model });
+  t.after(() => client.dispose());
+  const plan = await client.prepare(`EVALUATE SUMMARIZECOLUMNS(
+    ROLLUPADDISSUBTOTAL('Trend Date'[Year Month], "Total"),
+    "Label", 'Trend Date'[Year Month], "Sales", [Net sales EUR])`);
+  const highlightOutputs = [{ name: "Sales" }];
+  const { dax, highlightDax, appliedStrategy, addedOutputColumns } = await plan.rewrite({
+    highlights: request.filters, highlightOutputs, highlightMode: "dualQuery", orderBy: [{ alias: "Label" }],
+  });
+  for (const query of [dax, highlightDax]) assert.match(query, /SUMMARIZECOLUMNS\('Trend Date'\[Month Start\],/);
+  const columns = [...addedOutputColumns, ...plan.analysis.outputColumns].map(({ name }) => ({ name }));
+  const first = "900719925474.0981", second = "900719925474.0982";
+  for (const mapping of [{}, { connectorMapping: "ordinal", groupingKeys: [1, 0, 2] }]) {
+    const align = (a, b) => normalizeHighlightResult({
+      analysis: plan.analysis, appliedStrategy, addedOutputColumns, highlightOutputs, ...mapping,
+      table: { columns, rows: [[a, null, true, null, 10]] },
+      highlightTable: { columns, rows: [[b, null, true, null, 99]] },
+    });
+    assert.throws(() => align(Number(first), Number(second)), /Unsafe Currency.*baseline.*Month Start/);
+    assert.throws(() => align(first, Number(second)), /Unsafe Currency.*highlight.*Month Start/);
+    const distinct = align(first, second);
+    assert.deepEqual(distinct.highlighted.rows, [[first, null, true, null, null]]);
+    assert.deepEqual(distinct.extraSubsetRows, [0]);
+    for (const key of [first, second, 1.2345]) assert.deepEqual(align(key, key).matched, [true]);
+  }
+  assert.equal(addedOutputColumns[0].dataType, "Currency");
+});
+
 test("a rewrite-added SELECTCOLUMNS sort alias is not a required key", async t => {
   const client = new DaxClient({ schema });
   t.after(() => client.dispose());
