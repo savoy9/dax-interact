@@ -74,7 +74,7 @@ function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
     if (legacy && columns.has(name)) throw new Error(`Ambiguous ${role} column: ${name}.`);
     columns.set(name, columns.has(name) ? -1 : index);
   }
-  return (ref: Header | OutputIdentity) => {
+  return (ref: Header | OutputIdentity, optional = false) => {
     if (typeof ref === "number") {
       if (!Number.isInteger(ref) || ref < 0 || ref >= table.columns.length)
         throw new Error(`Invalid ${role} column position: ${ref}.`);
@@ -85,6 +85,7 @@ function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
     const names = typeof ref === "string" ? [ref] : [ref.name, `[${ref.name}]`];
     if (typeof ref !== "string" && ref.table) names.push(`${ref.table}[${ref.name}]`);
     const matches = names.map(name => columns.get(name)).filter(i => i !== undefined);
+    if (optional && (matches.length !== 1 || matches[0] < 0)) return -1;
     if (!matches.length) throw new Error(`Missing ${role} column: ${names[0]}.`);
     const index = matches[0];
     if (matches.length > 1 || index < 0) throw new Error(`Ambiguous ${role} column: ${names[0]}.`);
@@ -102,7 +103,7 @@ function validateMissing(missing: unknown) {
 function legacyMapping({ groupingKeys, measures }: HighlightOptions, column: ColumnLookup, source: ColumnLookup, mode: Mode) {
   if (!Array.isArray(groupingKeys) || !Array.isArray(measures) || !measures.length)
     throw new Error("Supply groupingKeys and at least one measure mapping.");
-  const keys = groupingKeys.map(column);
+  const keys = groupingKeys.map(key => column(key));
   const targets = measures.map(m => {
     if (typeof m?.name !== "string") throw new Error("Missing baseline column reference. Supply a measure name.");
     return column(m.name);
@@ -115,7 +116,7 @@ function legacyMapping({ groupingKeys, measures }: HighlightOptions, column: Col
     }
     return source(mode ? m.highlight ?? m.name : m.name);
   });
-  return { keys, sourceKeys: groupingKeys.map(source), targets, sources, measures };
+  return { keys, sourceKeys: groupingKeys.map(key => source(key)), targets, sources, measures, currencyKeys: undefined };
 }
 
 function connectorHeader({ analysis, addedOutputColumns: added = [], connectorMapping = "name" }: SelectedHighlightOptions,
@@ -195,18 +196,21 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   }
   const insufficient = "Insufficient groupingKeys. Include all grouping keys (even hidden IDs and sort keys) and rollup flags.";
   if (groupingKeys && keys.length < proven.length) throw new Error(insufficient);
-  const covered = new Set<number>();
+  // Key tuple positions are shared even when the connector reorders the subset.
+  const covered = new Set<number>(), currencyKeys = new Set<number>();
+  const currency = new Set<OutputIdentity>(outputs.filter(o => o.dataType?.toLowerCase() === "currency"));
   for (const key of proven) {
     const ref = header(key);
     const position = column(ref);
+    const index = groupingKeys ? keys.indexOf(position) : keys.length;
     if (groupingKeys) {
-      const index = keys.indexOf(position);
       if (index < 0 || covered.has(index) || (subset && sourceKeys[index] !== source(ref))) throw new Error(insufficient);
       covered.add(index);
     } else {
       keys.push(position);
       if (subset) sourceKeys.push(source(ref));
     }
+    if (currency.has(key)) currencyKeys.add(index);
   }
   function outputPosition(lookup: ColumnLookup, output: OutputIdentity, override?: Header) {
     const expected = header(output);
@@ -238,20 +242,45 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
       sources.push(outputPosition(source, output, ref.highlight));
     }
   }
-  return { keys, sourceKeys, targets, sources, measures };
+  // Explicit keys can also name projections. Only use unambiguous metadata for
+  // these extra keys; never let another output override a proven key's type.
+  if (currency.size && keys.length > proven.length) {
+    const projections = new Map<number, OutputIdentity | null>();
+    for (const output of outputs) {
+      if (selected.has(output)) continue;
+      const ref = header(output);
+      const matches = [keys.indexOf(column(ref, true))];
+      if (subset) matches.push(sourceKeys.indexOf(source(ref, true)));
+      const [k, other] = matches.filter(i => i >= 0 && !covered.has(i));
+      if (k === undefined || (other !== undefined && k !== other)) continue;
+      projections.set(k, projections.has(k) ? null : output);
+    }
+    for (const [k, output] of projections) if (output && currency.has(output)) currencyKeys.add(k);
+  }
+  return { keys, sourceKeys, targets, sources, measures, currencyKeys };
 }
 
-function indexRows(table: HighlightTable, role: string, keys: number[], measures: number[], legacy: boolean) {
+function safeCurrency(value: number) {
+  // Match Core's safe_js_currency: adjacent four-decimal ticks must remain distinct.
+  const scaled = value * 10_000;
+  return Math.abs(scaled) <= Number.MAX_SAFE_INTEGER &&
+    (scaled - 1) / 10_000 !== value && (scaled + 1) / 10_000 !== value;
+}
+
+function indexRows(table: HighlightTable, role: string, keys: number[], measures: number[], legacy: boolean,
+  currencyKeys?: ReadonlySet<number>) {
   const rows = new Map<string, readonly unknown[]>();
   for (const [index, row] of table.rows.entries()) {
     if (!Array.isArray(row) || row.length !== table.columns.length)
       throw new Error(`Expected ${table.columns.length} cells in ${role} row ${index}.`);
-    const tuple = keys.map(i => {
+    const tuple = keys.map((i, k) => {
       const value = row[i];
       if (value !== null && typeof value !== "string" && typeof value !== "boolean" && !Number.isFinite(value))
         throw new Error(`Expected a scalar key in ${role} row ${index}, column ${table.columns[i].name}.`);
       if (Number.isInteger(value) && !Number.isSafeInteger(value))
         throw new Error(`Unsafe integer grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact IDs as strings.`);
+      if (typeof value === "number" && currencyKeys?.has(k) && !safeCurrency(value))
+        throw new Error(`Unsafe Currency grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact values as strings.`);
       return value;
     });
     const key = JSON.stringify(tuple);
@@ -321,7 +350,7 @@ export function normalizeHighlightResult(options: HighlightOptions | SelectedHig
   const legacy = !("analysis" in options);
   const column = columnsOf(baseline, "baseline", legacy);
   const source = subset ? columnsOf(subset, "highlight", legacy) : column;
-  const { keys, sourceKeys, targets, sources, measures } = legacy
+  const { keys, sourceKeys, targets, sources, measures, currencyKeys } = legacy
     ? legacyMapping(options, column, source, mode)
     : selectedMapping(options, baseline, subset, column, source, mode);
   const baselineFields = [...keys, ...targets];
@@ -332,8 +361,8 @@ export function normalizeHighlightResult(options: HighlightOptions | SelectedHig
   if (pairedPresence !== undefined && (!paired || !Array.isArray(pairedPresence) || pairedPresence.length !== baseline.rows.length))
     throw new Error("pairedPresence requires one boolean per singleQuery row.");
 
-  const rows = indexRows(baseline, "baseline", keys, paired ? [...targets, ...sources] : targets, legacy);
-  const highlights = subset ? indexRows(subset, "highlight", sourceKeys, sources, legacy) : rows;
+  const rows = indexRows(baseline, "baseline", keys, paired ? [...targets, ...sources] : targets, legacy, currencyKeys);
+  const highlights = subset ? indexRows(subset, "highlight", sourceKeys, sources, legacy, currencyKeys) : rows;
   const aliases = new Set(paired ? sources : []);
   const keep = baseline.columns.map((_, i) => i).filter(i => !aliases.has(i));
   if (paired && legacy) {

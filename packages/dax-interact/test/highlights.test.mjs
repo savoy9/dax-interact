@@ -264,6 +264,72 @@ test("unsafe Int64 grouping keys throw on either side but exact strings distingu
   }
 });
 
+test("Currency grouping keys reject lossy ticks on either side but exact strings stay distinct", async t => {
+  const model = structuredClone(schema);
+  model.columns.find(c => c.table === "Account" && c.name === "Key").dataType = "Currency";
+  const client = new DaxClient({ schema: model });
+  t.after(() => client.dispose());
+  const plan = await client.prepare(`EVALUATE SUMMARIZECOLUMNS('Account'[Key], "Sales", [Net sales EUR])`);
+  const highlightOutputs = [{ name: "Sales" }];
+  const { appliedStrategy, addedOutputColumns } = await plan.rewrite({
+    highlights: request.filters, highlightOutputs, highlightMode: "dualQuery",
+  });
+  const key = { name: "Account[Key]" };
+  const align = (a, b, overrides = {}) => normalizeHighlightResult({
+    analysis: plan.analysis, appliedStrategy, addedOutputColumns, highlightOutputs,
+    table: { columns: [key, sales], rows: [[a, 10]] },
+    highlightTable: { columns: [sales, key], rows: [[99, b]] },
+    ...overrides,
+  });
+  const first = "900719925474.0981", second = "900719925474.0982";
+  assert.equal(Number(first), Number(second));
+  assert.throws(() => align(Number(first), Number(second)), /Unsafe Currency.*baseline.*exact.*strings/);
+  assert.throws(() => align(first, -Number(second), { groupingKeys: [{ baseline: 0, highlight: 1 }] }),
+    /Unsafe Currency.*highlight.*exact.*strings/);
+  for (const value of [549755813888.0003, 900719925474.0992, -900719925475])
+    assert.throws(() => align(value, first), /Unsafe Currency.*baseline/);
+  const distinct = align(first, second);
+  assert.deepEqual(distinct.matched, [false]);
+  assert.deepEqual(distinct.highlighted.rows, [[first, null]]);
+  assert.deepEqual(distinct.extraSubsetRows, [0]);
+  for (const value of [first, second, null, 0, 0.0003, 900719925474.0991, -900719925474.0991])
+    assert.deepEqual(align(value, value).highlighted.rows, [[value, 99]]);
+});
+
+test("Currency checks follow mapped key positions, not other fractions or selected values", () => {
+  const lossy = 900719925474.0981;
+  const columns = [id, id, id, id];
+  const align = (dataType, value) => normalizeHighlightResult({
+    ...selected, appliedStrategy: dual.appliedStrategy, connectorMapping: "ordinal",
+    analysis: { ...analysis, outputColumns: analysis.outputColumns.map((o, i) =>
+      ({ ...o, dataType: i === 0 ? "Double" : i === 3 ? dataType : "Currency" })) },
+    groupingKeys: [3, 0],
+    table: { columns, rows: [[lossy, 10, 0, value]] },
+    highlightTable: { columns, rows: [[lossy, lossy, 5, value]] },
+  });
+  assert.throws(() => align("currency", lossy), /Unsafe Currency.*baseline/);
+  for (const [type, value] of [["Currency", 1.5], ["Double", lossy], [undefined, lossy]])
+    assert.deepEqual(align(type, value).highlighted.rows, [[lossy, lossy, 5, value]]);
+});
+
+test("a projected Currency key can be mapped by one side without retyping a proven key", () => {
+  const lossy = 900719925474.0981;
+  const input = {
+    analysis: { outputColumnsComplete: true, groupingKeysComplete: true, outputColumns: [
+      { name: "ID", table: "A", ordinal: 0, role: "groupingKey", dataType: "Double" },
+      { name: "ID", table: "B", ordinal: 1, role: "column", dataType: "Currency" },
+      { name: "Sales", ordinal: 2, role: "measure" },
+    ] },
+    appliedStrategy: cached.appliedStrategy, highlightOutputs: [{ name: "Sales" }],
+    cachedBaseline: { id: "prices", table: { columns: [id, { name: "Price" }, sales], rows: [[lossy, 1, 10]] } },
+    expectedBaselineId: "prices",
+    table: { columns: [sales, { name: "A[ID]" }, { name: "B[ID]" }], rows: [[99, lossy, lossy]] },
+  };
+  assert.deepEqual(normalizeHighlightResult(input).highlighted.rows, [[lossy, 1, 99]]);
+  const groupingKeys = [{ baseline: "ID", highlight: "A[ID]" }, { baseline: "Price", highlight: "B[ID]" }];
+  assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys }), /Unsafe Currency.*highlight.*B\[ID\]/);
+});
+
 test("overrides must pair every proven key and rollup flag across reordered connector tables", () => {
   const total = { name: "Total" };
   const columns = [month, id, label, total, sales];
