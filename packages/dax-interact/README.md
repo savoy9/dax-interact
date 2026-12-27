@@ -406,7 +406,11 @@ const result = await client.rewrite(query, { parameters });
 
 The default export is an `InteractiveQuery` with the original `dax`, configured parameters, named bindings and expected outputs. The plugin runs a prepared rewrite with no interaction and includes `defaultDax` only for an `ok` result eligible for the SDK's fast path. Missing required values, degraded rewrites, named bindings and checked output contracts use normal preparation. Model snapshots are build inputs, not bundled schemas; supply the model to your runtime client as usual. Imports reject unsafe JavaScript integers rather than round them.
 
-Start Vite or run a build before type-checking and include `dax-interact.generated.d.ts` from the Vite root in your TypeScript project. This disposable file describes the imports and `Parameters` using declared fields, model types and defaults. Imports with duplicate basenames use the general SDK types. There are no generated result-row types. In development, edits to DAX, config or model snapshots refresh the imports; correct any errors shown in the Vite overlay to resume. Production builds fail on incompatible queries or strict warnings.
+Start Vite or run a build before type-checking and include `dax-interact.generated.d.ts` from the Vite root in your TypeScript project. This disposable file describes the imports and `Parameters` using declared fields, model types and defaults. Imports with duplicate basenames use the general SDK types. There are no generated result-row types.
+
+Optional parameters accept `null` to clear the input. A scalar with `onEmpty: "elide"` requires an explicit value even if it has a default. Single-column `filterValues` accepts both scalar cells and singleton rows. Unused bindings remain in the query configuration but are not valid rewrite inputs.
+
+In development, edits to DAX, config or model snapshots refresh the imports; correct any errors shown in the Vite overlay to resume. Production builds fail on incompatible queries or strict warnings.
 
 ### Explicit file checks
 

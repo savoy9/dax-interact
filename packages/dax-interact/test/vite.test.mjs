@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
-import { build, createServer, preview } from "vite";
+import { build, createLogger, createServer, preview } from "vite";
 import { installPacked } from "./packed.mjs";
 import { DaxClient } from "dax-interact";
 
@@ -33,7 +33,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
   mkdirSync(root);
   const file = join(root, "count.dax"), config = join(project, "dax-interact.config.json");
   const schema = join(project, "model.json");
-  const model = { tables: [{ name: "T" }], columns: [{ table: "T", name: "Id", dataType: "int64" }],
+  const model = { tables: [{ name: "T" }], columns: [{ table: "T", name: "Id", dataType: "int64" }, { table: "T", name: "Mixed" }],
     measures: [{ table: "T", name: "Sales" }], relationships: [] };
   const dax = 'EVALUATE ROW("N", @Count)';
   const settings = value => ({ parameters: { Count: { kind: "scalar", column: { table: "T", column: "Id" }, default: value } } });
@@ -44,6 +44,13 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       "app/*.dax": { model: "sales" },
       "app/count.dax": settings(value),
       "app/required.dax": { parameters: { Count: { kind: "scalar", onEmpty: "error" } } },
+      "app/filters.dax": { strict: false, parameters: {
+        Count: { kind: "scalar", default: 7, onEmpty: "elide" },
+        Unused: { kind: "scalar" },
+        Mixed: { kind: "filterValues", column: { table: "T", column: "Mixed" }, default: [1, "two"] },
+        Ids: { kind: "filterValues", columns: [{ table: "T", column: "Id" }], default: [[1], [2]] },
+        Keys: { kind: "filterValues", columns: [{ table: "t", column: "id" }] },
+      } },
       "app/bound.dax": { bindings, parameters: { Count: { kind: "scalar", default: 7 } } },
     },
   });
@@ -51,6 +58,8 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
   writeFileSync(schema, JSON.stringify(model));
   writeFileSync(file, dax);
   writeFileSync(join(root, "required.dax"), dax);
+  writeFileSync(join(root, "filters.dax"),
+    `EVALUATE CALCULATETABLE(ROW("N", @Count), TREATAS(@Mixed, 'T'[Mixed]), TREATAS(@Ids, 'T'[Id]), TREATAS(@Keys, 'T'[Id]))`);
   writeFileSync(join(root, "bound.dax"), 'EVALUATE ROW("N", [Sales]+@Count)');
   writeFileSync(join(root, "index.html"), `<script type="module">
     import query from "./count.dax?interact";
@@ -77,7 +86,10 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       code, { timeout: 10000 });
     return page.locator("vite-error-overlay").evaluate(el => el.shadowRoot.textContent);
   };
-  const dev = await (await createServer(options())).listen();
+  const warnings = [];
+  const logger = createLogger("silent");
+  logger.warn = message => warnings.push(message);
+  const dev = await (await createServer({ ...options(), customLogger: logger })).listen();
   try {
     await page.goto(dev.resolvedUrls.local[0]);
     assert.match(await overlay("unknownKey"), /dax-interact\.config\.json/);
@@ -93,9 +105,31 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
     writeFileSync(join(root, "consumer.ts"), `
       import { daxPlugin } from "dax-interact/build";
       import query, { type Parameters } from "./count.dax?interact";
+      import filters, { type Parameters as Filters } from "./filters.dax?interact";
+      import type { Parameters as RequiredInput } from "./required.dax?interact";
       import bound from "./bound.dax?interact";
       const plugin = daxPlugin();
       const input: Parameters = { Count: 42 };
+      const clear: Parameters = { Count: null };
+      const mixed: Filters = { Count: 1, Mixed: filters.parameters.Mixed.default };
+      const tuples: Filters = { Count: 1, Ids: filters.parameters.Ids.default };
+      const selections: Filters = { Count: 1, Ids: [1, [2], null, [null]], Mixed: null };
+      const singleton: Filters = { Count: 1, Mixed: [["two"], [1]] };
+      const configured: "scalar" = filters.parameters.Unused.kind;
+      // @ts-expect-error unused configuration isn't a valid rewrite input
+      const unused: Filters = { Count: 1, Unused: 2 };
+      // @ts-expect-error elide ignores the scalar default
+      const missing: Filters = {};
+      // @ts-expect-error a required scalar cannot be cleared
+      const empty: Filters = { Count: null };
+      // @ts-expect-error an untyped required scalar cannot be cleared either
+      const missingType: RequiredInput = { Count: null };
+      // @ts-expect-error model identifiers match regardless of case
+      const wrongCase: Filters = { Count: 1, Keys: [["2"]] };
+      // @ts-expect-error a single-column row must have width one
+      const wide: Filters = { Count: 1, Ids: [[1, 2]] };
+      // @ts-expect-error respect the field's numeric type inside rows
+      const text: Filters = { Count: 1, Ids: [["2"]] };
       const kind: "scalar" = query.parameters.Count.kind;
       const output: "N" = bound.bindings.sales.highlightOutputs[0].name;
       const ready: import("dax-interact").InteractiveQuery = bound;
@@ -113,6 +147,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
     syntaxOnly.strict = false;
     writeFileSync(config, JSON.stringify(syntaxOnly));
     await page.waitForFunction(() => window.queries && !("defaultDax" in window.queries.query), null, { timeout: 10000 });
+    assert.ok(warnings.some(message => message.includes("count.dax") && message.includes("DAXR3001_SCHEMA_UNAVAILABLE")));
     writeFileSync(config, projectConfig(8));
     await expectDax('EVALUATE ROW("N", 8)');
     writeFileSync(file, 'EVALUATE\n ROW("N", @Bad)');
