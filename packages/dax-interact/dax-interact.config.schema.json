@@ -25,9 +25,9 @@
       "description": "Group globs and exact files, relative to this configuration.",
       "type": "object", "propertyNames": { "$ref": "#/$defs/pattern" },
       "patternProperties": {
-        "[*?\\[]": { "$ref": "#/$defs/query", "not": { "anyOf": [{ "required": ["bindings"] }, { "required": ["expectedOutputs"] }] } }
+        "^(?:[^*?\\[]|\\[[\\[\\]*?]\\])*$": { "$ref": "#/$defs/query" }
       },
-      "additionalProperties": { "$ref": "#/$defs/query" }
+      "additionalProperties": { "$ref": "#/$defs/query", "not": { "anyOf": [{ "required": ["bindings"] }, { "required": ["expectedOutputs"] }] } }
     }
   },
   "$defs": {

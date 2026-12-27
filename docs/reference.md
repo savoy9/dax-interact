@@ -54,6 +54,8 @@ Settings apply in order: project defaults (`schema`, `strict`, `parameters`), ma
 
 Use `bindings` on an exact `queries` path to describe uses of the [prepared outputs](#prepared-output-columns), not `@` parameters. For example, `detail.dax` might project `ID` and `Type` from `Account`, a `Sales` measure and a calculated `Ratio` using `SELECTCOLUMNS`. `total.dax` returns a single row. Neither file needs annotations.
 
+For `bindings` and `expectedOutputs`, escape literal metacharacters as `[[]`, `[]]`, `[*]` or `[?]`. For example, `reports/[[]Sales].dax` names the file `reports/[Sales].dax`; the unescaped `[Sales]` matches a single character instead. Escaped patterns retain glob priority for `model`, `strict` and `parameters`.
+
 ```json
 {
   "schema": "models/sales.json",

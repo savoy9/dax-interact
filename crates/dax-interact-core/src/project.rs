@@ -203,6 +203,24 @@ impl Selector {
         self.pattern.as_str().contains(['*', '?', '['])
     }
 
+    // Pattern::escape quotes metacharacters as singleton classes. These name
+    // one file without changing the priority of existing glob settings.
+    fn is_literal(&self) -> bool {
+        let mut chars = self.pattern.as_str().chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '*' | '?' => return false,
+                '[' if !matches!(chars.next(), Some('[' | ']' | '*' | '?'))
+                    || chars.next() != Some(']') =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
     fn new(source: &str) -> Result<Self, String> {
         let path = source.strip_prefix("./").unwrap_or(source);
         if path.contains('\\')
@@ -263,6 +281,15 @@ impl<'a> Layer<'a> {
                 return Err(conflict(&format!("parameter @{name}")));
             }
         }
+        Ok(())
+    }
+
+    fn merge_outputs(
+        &mut self,
+        other: &'a Settings,
+        path: &str,
+        source: &str,
+    ) -> Result<(), String> {
         if let Some(bindings) = other.bindings.as_ref().and_then(Value::as_object) {
             self.bindings
                 .extend(bindings.iter().map(|(k, v)| (k.as_str(), v)));
@@ -273,7 +300,9 @@ impl<'a> Layer<'a> {
                 .replace(expected)
                 .is_some_and(|previous| previous != expected)
         {
-            return Err(conflict("expectedOutputs"));
+            return Err(format!(
+                "{path}: conflicting expectedOutputs declarations at '{source}'."
+            ));
         }
         Ok(())
     }
@@ -340,8 +369,8 @@ pub fn resolve_project(
         }
         validate_parameters(&source, &settings.parameters)?;
         let selector = Selector::new(&source)?;
-        if selector.is_glob()
-            && (settings.bindings.is_some() || settings.expected_outputs.is_some())
+        if (settings.bindings.is_some() || settings.expected_outputs.is_some())
+            && !selector.is_literal()
         {
             return Err(format!(
                 "{source}: bindings and expectedOutputs require an exact query path."
@@ -389,6 +418,7 @@ pub fn resolve_project(
                     &mut exact
                 };
                 layer.merge(settings, path, source)?;
+                exact.merge_outputs(settings, path, source)?;
             }
         }
         let schema = exact
@@ -464,6 +494,52 @@ mod tests {
             })
         );
         assert!(result[2].strict);
+    }
+
+    #[test]
+    fn escaped_literal_queries_bind_only_the_named_file() {
+        let settings = json!({
+            "bindings":{"sales":{"groupingKeys":[],"highlightOutputs":[{"name":"Sales"}]}},
+            "expectedOutputs":[{"ordinal":0,"name":"Sales","role":"unknown","lineage":{"kind":"unknown"}}]
+        });
+        for (selector, file) in [
+            ("reports/[[]Sales].dax", "reports/[Sales].dax"),
+            ("reports/[[]Sales[]].dax", "reports/[Sales].dax"),
+            ("reports/[?][*].dax", "reports/?*.dax"),
+        ] {
+            let project = json!({"queries":{(selector):settings}});
+            let queries = resolve_project(
+                &project.to_string(),
+                &[file.into(), "reports/S.dax".into()],
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(queries[0].config.as_deref().unwrap()).unwrap(),
+                settings
+            );
+            assert!(queries[1].config.is_none());
+        }
+        for pattern in [
+            "reports/[Sales].dax",
+            "reports/[[]*.dax",
+            "reports/[[]Sales]?.dax",
+            "reports/[!a].dax",
+        ] {
+            let project = json!({"queries":{(pattern):settings}});
+            let error = resolve_project(&project.to_string(), &[], true, false).unwrap_err();
+            assert!(error.contains("exact query path"), "{pattern}: {error}");
+        }
+        let project = json!({"queries":{"reports/*.dax":{"strict":true},"reports/[[]Sales].dax":{"strict":false}}});
+        let error = resolve_project(
+            &project.to_string(),
+            &["reports/[Sales].dax".into()],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("conflicting strict"));
     }
 
     #[test]
