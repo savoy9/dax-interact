@@ -75,7 +75,7 @@ export class SharedSchemaProvider {
   }
 
   [coolingDown](scope: string) {
-    return Date.now() < (this.retryAfter.get(scope) ?? 0);
+    return performance.now() < (this.retryAfter.get(scope) ?? 0);
   }
 
   [peek](scope: string) {
@@ -102,7 +102,7 @@ export class SharedSchemaProvider {
   private settled(scope: string, outcome: LoadOutcome) {
     this.retryAfter.delete(scope);
     if (outcome === "failed") {
-      this.retryAfter.set(scope, Date.now() + 30_000);
+      this.retryAfter.set(scope, performance.now() + 30_000);
       if (this.retryAfter.size > this.maxEntries) this.retryAfter.delete(this.retryAfter.keys().next().value!);
     } else if (outcome === "cold") {
       // A refresh already counted as a use on acquisition. Completion must not undo eviction.

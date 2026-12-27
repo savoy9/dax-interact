@@ -268,7 +268,8 @@ test("a queued clear cannot notify a failed reader twice", async t => {
 
 test("failed scopes cool down implicit reads only; explicit retries, expiry and invalidation bypass the pause", async t => {
   const provider = new SharedSchemaProvider(), source = connector("Date");
-  const clock = t.mock.method(Date, "now", () => 1000);
+  const clock = t.mock.method(performance, "now", () => 1000);
+  const wall = t.mock.method(Date, "now", () => 60_000);
   const first = visual(t, provider, "A", source);
   const peer = visual(t, provider, "A", source);
   const other = visual(t, provider, "B", source);
@@ -287,6 +288,7 @@ test("failed scopes cool down implicit reads only; explicit retries, expiry and 
   await peer.refreshSchema();
   assert.match((await plan.rewrite(request)).dax, dateLiteral);
   assert.equal(source.calls.length, 16);
+  wall.mock.mockImplementation(() => 30_000);
   clock.mock.mockImplementation(() => 31000);
   assert.match((await other.rewrite(dax, request)).dax, dateLiteral);
   assert.equal(source.calls.length, 20);
