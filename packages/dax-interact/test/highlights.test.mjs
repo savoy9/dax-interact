@@ -172,6 +172,8 @@ test("real rewrites align duplicate headers across strategies, keeping hidden ke
       appliedStrategy: result.appliedStrategy, addedOutputColumns: result.addedOutputColumns };
     const before = structuredClone(input);
     assert.deepEqual(normalizeHighlightResult({ ...input, connectorMapping: "ordinal" }), expected);
+    assert.deepEqual(normalizeHighlightResult({ ...input, connectorMapping: "ordinal",
+      groupingKeys: [{ ordinal: 0 }, { ordinal: 1 }] }), expected);
     assert.deepEqual(normalizeHighlightResult({ ...input, connectorMapping: "ordinal", groupingKeys: [2, 1, 0] }), expected);
     assert.throws(() => normalizeHighlightResult({ ...input, connectorMapping: "ordinal", groupingKeys: [2, 1] }),
       /Insufficient groupingKeys/);
@@ -383,6 +385,11 @@ test("a rewrite-added grouping column distinguishes subtotals in inferred and ex
   }
   assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: keys }), /Insufficient groupingKeys/);
   assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: [...keys, "Label"] }), /Insufficient groupingKeys/);
+  for (const groupingKeys of [[{ name: "Year Month" }], [{ ordinal: 1 }], [{ ordinal: 0 }, { name: "Label" }],
+    [{ ordinal: 0 }, "Total"],
+    [{ ordinal: 0 }, { baseline: "Total", highlight: "Total" }]]) {
+    assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys }), /Insufficient groupingKeys/);
+  }
 
   const { addedOutputColumns: omitted, ...withoutAdditions } = input;
   const error = /result\.addedOutputColumns/;
@@ -400,6 +407,36 @@ test("a rewrite-added grouping column distinguishes subtotals in inferred and ex
   assert.throws(() => normalizeHighlightResult({ ...withoutAdditions, connectorMapping: "ordinal" }), error);
 });
 
+test("prepared bindings distinguish subtotals by the rewrite-added grouping key", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const dax = `EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL('Trend Date'[Year Month], "Total"),
+    "Label", 'Trend Date'[Year Month], "Sales", [Net sales EUR])`;
+  const bindings = {
+    named: { groupingKeys: [{ name: "Year Month" }, { name: "Total" }], highlightOutputs: [{ name: "Sales" }] },
+    ordinal: { groupingKeys: [{ ordinal: 0 }, { ordinal: 1 }], highlightOutputs: [{ ordinal: 3 }] },
+  };
+  const plan = await client.prepare({ dax, bindings });
+  for (const binding of Object.values(bindings)) {
+    const { appliedStrategy, addedOutputColumns } = await plan.rewrite({
+      highlights: request.filters, highlightOutputs: binding.highlightOutputs, highlightMode: "dualQuery",
+      orderBy: [{ alias: "Label" }],
+    });
+    assert.equal(addedOutputColumns[0].name, "Month Start");
+    const columns = [...addedOutputColumns, ...plan.analysis.outputColumns];
+    const input = { analysis: plan.analysis, appliedStrategy, addedOutputColumns, ...binding,
+      table: { columns, rows: [["Jan", null, true, null, 10], ["Feb", null, true, null, 20]] },
+      highlightTable: { columns: [...columns.slice(1), columns[0]], rows: [[null, true, null, 99, "Feb"]] } };
+    const result = normalizeHighlightResult(input);
+    assert.deepEqual(result.matched, [false, true]);
+    assert.deepEqual(result.highlighted.rows, [["Jan", null, true, null, null], ["Feb", null, true, null, 99]]);
+    assert.deepEqual(result.extraSubsetRows, []);
+    assert.throws(() => normalizeHighlightResult({ ...input, addedOutputColumns: [] }), /result\.addedOutputColumns/);
+    const ambiguous = { ...input.table, columns: columns.map(c => c.name === "Label" ? columns[0] : c) };
+    assert.throws(() => normalizeHighlightResult({ ...input, table: ambiguous }), /Ambiguous baseline column/);
+  }
+});
+
 test("a generated grouping sort key retains Currency precision checks in both results", async t => {
   const model = structuredClone(schema);
   model.columns.find(c => c.table === "Trend Date" && c.name === "Month Start").dataType = "Currency";
@@ -415,7 +452,9 @@ test("a generated grouping sort key retains Currency precision checks in both re
   for (const query of [dax, highlightDax]) assert.match(query, /SUMMARIZECOLUMNS\('Trend Date'\[Month Start\],/);
   const columns = [...addedOutputColumns, ...plan.analysis.outputColumns].map(({ name }) => ({ name }));
   const first = "900719925474.0981", second = "900719925474.0982";
-  for (const mapping of [{}, { connectorMapping: "ordinal", groupingKeys: [1, 0, 2] }]) {
+  for (const mapping of [{}, { connectorMapping: "ordinal", groupingKeys: [1, 0, 2] },
+    { groupingKeys: [{ name: "Year Month" }, { name: "Total" }] },
+    { connectorMapping: "ordinal", groupingKeys: [{ ordinal: 0 }, { ordinal: 1 }] }]) {
     const align = (a, b) => normalizeHighlightResult({
       analysis: plan.analysis, appliedStrategy, addedOutputColumns, highlightOutputs, ...mapping,
       table: { columns, rows: [[a, null, true, null, 10]] },
@@ -448,6 +487,12 @@ test("a rewrite-added SELECTCOLUMNS sort alias is not a required key", async t =
     highlightTable: { columns, rows: [["Jan", 5, "2026-01-01"]] },
   });
   assert.deepEqual(result.highlighted.rows, [["Jan", 5, "2026-01-01"]]);
+  const prepared = normalizeHighlightResult({
+    analysis: plan.analysis, appliedStrategy, addedOutputColumns, highlightOutputs, groupingKeys: [{ name: "Label" }],
+    table: { columns, rows: [["Jan", 10, "2026-01-01"]] },
+    highlightTable: { columns, rows: [["Jan", 5, "2025-01-01"]] },
+  });
+  assert.deepEqual(prepared.highlighted.rows, result.highlighted.rows);
 });
 
 test("inferred highlight identity includes authored grouping keys reclassified as sort helpers", async t => {

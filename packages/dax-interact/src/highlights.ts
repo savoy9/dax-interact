@@ -51,7 +51,7 @@ export interface SelectedHighlightOptions<
   highlightOutputs?: readonly (HighlightSelection & { baseline?: Header; highlight?: Header })[];
   /** Use final DAX positions only if the connector preserves projection order. */
   connectorMapping?: "name" | "ordinal";
-  /** Include every proven key and flag, including rewrite-added grouping columns. Use [] only for a single-row KPI. */
+  /** Include every prepared key and flag. Only connector overrides must also list added keys. Use [] only for a single-row KPI. */
   groupingKeys?: readonly (OutputReference | Header | { baseline: Header; highlight: Header })[];
 }
 
@@ -186,32 +186,39 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
     return matches[0];
   }
   const keys: number[] = [], sourceKeys: number[] = [];
+  function addKey(ref: Header | OutputIdentity) {
+    keys.push(column(ref));
+    if (subset) sourceKeys.push(source(ref));
+  }
   // Older analysis lost the original role of sort helpers. Require those keys unless ruled out.
   const proven: OutputIdentity[] = outputs.filter(o => o.role === "groupingKey" || o.role === "rollupFlag" ||
     (o.role === "sortHelper" && o.isGroupingKey !== false));
   const currency = new Set<OutputIdentity>(outputs.filter(o => o.dataType?.toLowerCase() === "currency"));
-  // Core qualifies added grouping columns with a table, but not SELECTCOLUMNS sort aliases.
-  for (const output of added) {
-    if (output.role === "sortHelper" && output.table !== undefined) {
-      proven.push(output);
-      if (output.dataType?.toLowerCase() === "currency") currency.add(output);
-    }
-  }
+  let preparedOnly = false;
   if (groupingKeys !== undefined) {
     if (!Array.isArray(groupingKeys)) throw new Error("Supply groupingKeys as an array.");
+    preparedOnly = groupingKeys.length > 0;
     for (const key of groupingKeys) {
       const mapped = key !== null && typeof key === "object";
       const connectorKey = mapped && key.name === undefined && key.ordinal === undefined ? key.baseline : undefined;
+      if (!mapped || connectorKey !== undefined) preparedOnly = false;
       if (connectorKey !== undefined) {
         keys.push(column(connectorKey));
         if (subset) sourceKeys.push(source(key.highlight));
       } else {
-        const ref = mapped ? header(resolve(key, "grouping key")) : key;
-        keys.push(column(ref));
-        if (subset) sourceKeys.push(source(ref));
+        addKey(mapped ? header(resolve(key, "grouping key")) : key);
       }
     }
-  } else if (!complete || analysis.groupingKeysComplete !== true || !proven.length) {
+  }
+  // A prepared binding cannot name a later grouping addition. Connector overrides
+  // address the final tables, and unqualified SELECTCOLUMNS aliases are not keys.
+  for (const output of added) {
+    if (output.role !== "sortHelper" || output.table === undefined) continue;
+    proven.push(output);
+    if (output.dataType?.toLowerCase() === "currency") currency.add(output);
+    if (preparedOnly) addKey(header(output));
+  }
+  if (groupingKeys === undefined && (!complete || analysis.groupingKeysComplete !== true || !proven.length)) {
     throw new Error("Supply explicit groupingKeys when row identity is not proven.");
   }
   const insufficient = "Insufficient groupingKeys. Include all grouping keys (even hidden IDs and sort keys) and rollup flags.";
