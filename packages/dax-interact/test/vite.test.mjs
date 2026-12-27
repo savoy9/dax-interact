@@ -203,6 +203,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
   writeFileSync(config, '{"unknownKey":true}');
   writeFileSync(schema, JSON.stringify(model));
   writeFileSync(file, dax);
+  writeFileSync(join(root, "plain.dax"), 'EVALUATE ROW("N", 1)');
   writeFileSync(join(root, "required.dax"), dax);
   writeFileSync(join(root, "filters.dax"),
     `EVALUATE CALCULATETABLE(ROW("N", @Count), TREATAS(@Mixed, 'T'[Mixed]), TREATAS(@Ids, 'T'[Id]), TREATAS(@Keys, 'T'[Id]), @Slot, @Other)`);
@@ -251,10 +252,14 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
     writeFileSync(join(root, "consumer.ts"), `
       import { daxPlugin } from "dax-interact/build";
       import query, { type Parameters } from "./count.dax?interact";
+      import type { Parameters as Plain } from "./plain.dax?interact";
       import filters, { type Parameters as Filters } from "./filters.dax?interact";
       import type { Parameters as RequiredInput } from "./required.dax?interact";
       import bound from "./bound.dax?interact";
       const plugin = daxPlugin();
+      const noParameters: Plain = {};
+      // @ts-expect-error the parameterless query rejects every supplied key
+      const unknown: Plain = { Count: 7 };
       const input: Parameters = { Count: 42 };
       const fromModel: Parameters = { Count: query.parameters.Count.default };
       const clear: Parameters = { Count: null };

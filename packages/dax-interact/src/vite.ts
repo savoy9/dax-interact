@@ -168,11 +168,13 @@ function writeTypes(root: string, artifacts: Map<string, Artifact>) {
       const type = parameterType(binding, model);
       return `${JSON.stringify(name)}${required ? `: ${type}` : `?: ${type} | null`}`;
     });
+    const parameters = !artifact ? 'NonNullable<import("dax-interact").InteractionRequest["parameters"]>'
+      : fields.length ? `{ ${fields.join("; ")} }` : "Record<string, never>";
     text += `declare module ${JSON.stringify(`*/${name}?interact`)} {\n` +
       `  type Settings = ${JSON.stringify(config)};\n` +
       `  const query: Omit<import("dax-interact").InteractiveQuery, keyof Settings> & Settings;\n` +
       `  export default query;\n` +
-      `  export type Parameters = ${artifact ? `{ ${fields.join("; ")} }` : 'NonNullable<import("dax-interact").InteractionRequest["parameters"]>'};\n}\n`;
+      `  export type Parameters = ${parameters};\n}\n`;
   }
   const file = join(root, "dax-interact.generated.d.ts");
   if (existsSync(file)) {
