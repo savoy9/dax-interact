@@ -728,6 +728,24 @@ impl Plan {
         per_row.then_some((input.index(), true))
     }
 
+    // These operators retain the input columns and cannot add rows.
+    fn shadow_source(&self, input: Id) -> Id {
+        let mut source = self.resolve_input(input);
+        let mut seen = HashSet::new();
+        while seen.insert(source) {
+            let index = match self.ast.function(source) {
+                "FILTER" | "KEEPFILTERS" | "DISTINCT" | "ADDCOLUMNS" => 0,
+                "TOPN" => 1,
+                _ => break,
+            };
+            let Some(&inner) = self.ast.args(source).get(index) else {
+                break;
+            };
+            source = self.resolve_input(inner);
+        }
+        source
+    }
+
     // Walk from the innermost iterator out. Only the first shadow for each
     // column applies, even when it preserves the current selection.
     fn selection_role(
@@ -762,32 +780,19 @@ impl Plan {
             let Some((input, definite_iterator)) = self.iterator_input(call, reset) else {
                 continue;
             };
-            let mut source = self.resolve_input(input);
-            let mut seen = HashSet::new();
-            while seen.insert(source) {
-                let index = match ast.function(source) {
-                    "FILTER" | "KEEPFILTERS" | "DISTINCT" => 0,
-                    "TOPN" => 1,
-                    "TREATAS" => {
-                        let [values, target] = ast.args(source)[..] else {
-                            break;
-                        };
-                        let values = self.resolve_input(values);
-                        if matches!(ast.function(values), "VALUES" | "DISTINCT")
-                            && let [column] = ast.args(values)[..]
-                            && self.same_column(column, target)
-                        {
-                            source = values;
-                            continue;
-                        }
-                        break;
-                    }
-                    _ => break,
+            let mut source = self.shadow_source(input);
+            if ast.function(source) == "TREATAS"
+                && let [values, target] = ast.args(source)[..]
+            {
+                let values = self.shadow_source(values);
+                let column = match ast.function(values) {
+                    "VALUES" => ast.args(values).first().copied(),
+                    "" => Some(values),
+                    _ => None,
                 };
-                let Some(&inner) = ast.args(source).get(index) else {
-                    break;
-                };
-                source = self.resolve_input(inner);
+                if column.is_some_and(|c| self.same_column(c, target)) {
+                    source = values;
+                }
             }
             let args = ast.args(source);
             let (columns, inherits_filters) = match ast.function(source) {
@@ -802,9 +807,17 @@ impl Plan {
                 "ALL" | "ALLNOBLANKROW" => (args.as_slice(), false),
                 "TREATAS" if args.len() > 1 => (&args[1..], false),
                 "" if ast.kind(source) == TableConstructorExpression => continue,
-                // Without a known iterator, a table result alone is not evidence
-                // of a wider shadow (e.g. FIRSTDATE coerced to a scalar in DATEDIFF).
-                _ if !definite_iterator => continue,
+                // A direct projection can carry lineage. A table result alone
+                // isn't enough (e.g. FIRSTDATE coerced to a scalar in DATEDIFF).
+                _ if !definite_iterator
+                    && !(ast.function(source) == "SELECTCOLUMNS"
+                        && ast
+                            .projections(source)
+                            .iter()
+                            .any(|p| self.qualified(p.expression).is_some())) =>
+                {
+                    continue;
+                }
                 // Unclassified inputs may project a wider shadow with lineage.
                 _ => {
                     if selected.is_empty() {

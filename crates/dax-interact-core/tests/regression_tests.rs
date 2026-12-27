@@ -804,6 +804,14 @@ fn filter_reset_allselected_only_inherits_row_expressions() {
         (format!("XNPV({keys}, 1, TODAY(), {selected})"), false),
         (format!("CUSTOMX({keys}, {selected})"), true),
         (
+            format!(r#"CUSTOMX(ADDCOLUMNS({keys}, "Extra", 1), {selected})"#),
+            true,
+        ),
+        (
+            format!(r#"CUSTOMX(SELECTCOLUMNS({keys}, "K", 'Account'[Key]), {selected})"#),
+            true,
+        ),
+        (
             format!("CUSTOMX(VALUES('Account'[Key]), {selected})"),
             false,
         ),
@@ -847,6 +855,9 @@ fn filter_reset_allselected_identity_treatas_keeps_filtered_iterator_keys() {
     for (source, warn) in [
         ("VALUES('Account'[Key])", false),
         ("DISTINCT('Account'[Key])", false),
+        ("FILTER(VALUES('Account'[Key]), 'Account'[Key] > 0)", false),
+        ("TOPN(1, DISTINCT('Account'[Key]), 'Account'[Key])", false),
+        ("FILTER(VALUES('Regions'[Key]), 'Regions'[Key] > 0)", true),
         ("VALUES('Regions'[Key])", true),
     ] {
         let query = format!(
