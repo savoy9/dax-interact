@@ -127,6 +127,18 @@ test("rejects duplicate keys, missing or ambiguous columns and malformed rows be
     assert.throws(() => normalize({ ...dual, highlightTable: { ...subset, rows: [row] } }), error);
 });
 
+test("a legacy measure missing its name reports the baseline column error", () => {
+  assert.throws(() => normalize({ ...dual, measures: [{}] }), /Missing baseline column reference/);
+});
+
+test("a separate-query key missing its highlight reference reports the highlight column error", () => {
+  const input = { ...dual,
+    analysis: { outputColumnsComplete: false, outputColumns: [{ name: "Sales", role: "unknown", ordinal: null }] },
+    highlightOutputs: [{ name: "Sales", highlight: "Amount" }] };
+  for (const key of [{ baseline: "ID" }, { baseline: "ID", highlight: null }, { baseline: "ID", highlight: { name: 1 } }])
+    assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: ["Month", key] }), /Missing highlight column reference/);
+});
+
 test("real rewrites align duplicate headers across strategies, keeping hidden keys, sort helpers and authored __hl_ outputs", async t => {
   const client = new DaxClient({ schema });
   t.after(() => client.dispose());

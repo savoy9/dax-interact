@@ -80,6 +80,8 @@ function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
         throw new Error(`Invalid ${role} column position: ${ref}.`);
       return ref;
     }
+    if (typeof ref !== "string" && typeof ref?.name !== "string")
+      throw new Error(`Missing ${role} column reference. Supply a column name or position.`);
     const names = typeof ref === "string" ? [ref] : [ref.name, `[${ref.name}]`];
     if (typeof ref !== "string" && ref.table) names.push(`${ref.table}[${ref.name}]`);
     const matches = names.map(name => columns.get(name)).filter(i => i !== undefined);
