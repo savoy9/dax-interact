@@ -4,12 +4,45 @@ import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import { build, createLogger, createServer, preview } from "vite";
 import { installPacked } from "./packed.mjs";
 import { DaxClient } from "dax-interact";
 import { daxPlugin } from "dax-interact/build";
+
+test("adding sibling and nested queries refreshes declarations and imports without another edit", async t => {
+  const project = mkdtempSync(join(tmpdir(), "dax-watch-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const root = join(project, "app"), queries = join(project, "queries");
+  mkdirSync(root);
+  mkdirSync(queries);
+  writeFileSync(join(project, "dax-interact.config.json"), JSON.stringify({ include: ["queries/**/*.dax"] }));
+  writeFileSync(join(queries, "seed.dax"), 'EVALUATE ROW("N", 1)');
+  const dev = await (await createServer({ root, logLevel: "silent", plugins: [daxPlugin()],
+    server: { port: 0, fs: { allow: [project] } } })).listen();
+  try {
+    const types = () => readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
+    assert.match(types(), /seed\.dax\?interact/);
+    async function add(dir, name) {
+      const file = join(dir, `${name}.dax`), dax = `EVALUATE ROW("${name}", 2)`;
+      writeFileSync(file, dax);
+      const deadline = Date.now() + 5000;
+      while (!types().includes(`${name}.dax?interact`) && Date.now() < deadline) await delay(25);
+      assert.ok(types().includes(`${name}.dax?interact`), `missing declaration for ${name}`);
+      const result = await dev.transformRequest(`/@fs/${file.replaceAll("\\", "/")}?interact`);
+      const mod = await import(`data:text/javascript;base64,${Buffer.from(result.code).toString("base64")}`);
+      assert.equal(mod.default.dax, dax);
+    }
+    await add(queries, "sibling");
+    const nested = join(queries, "nested");
+    mkdirSync(nested);
+    await add(nested, "child");
+  } finally {
+    await dev.close();
+  }
+});
 
 function buildProject(t, config, entry) {
   const root = mkdtempSync(join(tmpdir(), "dax-project-"));

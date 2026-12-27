@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Plugin, ViteDevServer } from "vite";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 import type { Binding, Diagnostic, InteractiveQuery, ModelSchema, QueryAnalysis, QueryConfig, RewriteResult } from "./contracts.js";
@@ -32,6 +32,22 @@ export async function resolveProject(root = process.cwd(), options: Pick<Project
 
 function key(path: string) {
   return process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+}
+
+function watchQueryDirectories(server: ViteDevServer, project: string) {
+  const dir = dirname(project);
+  if (key(dir) === key(server.config.root)) return;
+  const { include }: { include?: string[] } = JSON.parse(read(project));
+  const external = new Set<string>();
+  for (const pattern of include ?? ["**/*.dax"]) {
+    // Exact files are tracked separately. Watch the directory before the first glob.
+    const glob = pattern.search(/[*?[]/);
+    if (glob < 0) continue;
+    const base = resolve(dir, pattern.slice(0, pattern.lastIndexOf("/", glob) + 1));
+    const fromRoot = relative(server.config.root, base);
+    if (fromRoot === ".." || fromRoot.startsWith(".." + sep) || isAbsolute(fromRoot)) external.add(base);
+  }
+  if (external.size) server.watcher.add([...external]);
 }
 
 function describe(file: string, d: Diagnostic) {
@@ -177,8 +193,10 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         dependencies.add(key(file));
         watch(file);
       }
-      track(discover(root) ?? join(root, configName));
+      const project = discover(root);
+      track(project ?? join(root, configName));
       const queries = settings(engine, root, options);
+      if (server && project) watchQueryDirectories(server, project);
       const overrides = new Map(Object.entries(options.configs ?? {}).map(([file, value]) => [key(resolve(root, file)), value]));
       const models = new Map<string, string>();
       const next = new Map<string, Artifact>();
