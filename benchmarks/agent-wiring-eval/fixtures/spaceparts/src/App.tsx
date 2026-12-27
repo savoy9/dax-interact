@@ -1,10 +1,16 @@
 import { useEffect, useState } from "react";
 import { loadReport, type Bar, type Controls } from "./report";
 
-const initial: Controls = { month: "", systems: [], productTypes: [] };
+export const initial: Controls = { month: "", systems: [], productTypes: [] };
 
 export function App() {
   const [controls, setControls] = useState(initial);
+  return <FilterReport controls={controls} setControls={setControls} />;
+}
+
+export function FilterReport({ controls, setControls }: {
+  controls: Controls; setControls: (next: Controls) => void;
+}) {
   const [report, setReport] = useState<Awaited<ReturnType<typeof loadReport>>>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(true);
