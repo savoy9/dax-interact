@@ -212,16 +212,32 @@ export class DaxClient {
     if (this.disposed) throw new Error("DaxClient is disposed.");
   }
 
+  private async untilDisposed(work: Promise<unknown>) {
+    const { signal } = this.lifetime;
+    let cancel: () => void;
+    const disposed = new Promise<never>((_, reject) => {
+      cancel = () => reject(new Error("DaxClient is disposed."));
+      if (signal.aborted) cancel();
+      else signal.addEventListener("abort", cancel, { once: true });
+    });
+    try {
+      await Promise.race([work, disposed]);
+    } finally {
+      signal.removeEventListener("abort", cancel!);
+    }
+  }
+
   async preload(): Promise<void> {
     this.checkOpen();
     if (this.bridge) return;
-    return this.loading ??= createEngine().then(engine => {
+    this.loading ??= createEngine().then(engine => {
       if (this.disposed) {
         engine.free();
         throw new Error("DaxClient is disposed.");
       }
       this.bridge = engine;
     }).finally(() => { this.loading = undefined; });
+    await this.untilDisposed(this.loading);
   }
 
   hydrateInBackground(): Promise<void> {
@@ -282,17 +298,11 @@ export class DaxClient {
 
   private async ready(timing: TimingMetrics, entry: SchemaEntry, wait: Promise<void> | undefined) {
     const start = now();
-    const lifetime = this.lifetime.signal;
     const signal = entry.controller.signal;
     let awaitingFlight = !!wait;
     const invalidated = () => {
       if (!awaitingFlight) this.reportSchemaError(wait ?? entry, signal.reason);
     };
-    let cancel: () => void;
-    const disposed = new Promise<never>((_, reject) => {
-      cancel = () => reject(new Error("DaxClient is disposed."));
-      lifetime.addEventListener("abort", cancel, { once: true });
-    });
     try {
       // Pending flights report their own rejection. Watch the rest of the boot wait directly.
       signal.addEventListener("abort", invalidated, { once: true });
@@ -302,10 +312,9 @@ export class DaxClient {
         awaitingFlight = false;
         if (signal.aborted) invalidated();
       });
-      await Promise.race([Promise.all([boot, schema]), disposed]);
+      await this.untilDisposed(Promise.all([boot, schema]));
     } finally {
       signal.removeEventListener("abort", invalidated);
-      lifetime.removeEventListener("abort", cancel!);
     }
   }
 

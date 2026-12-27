@@ -425,6 +425,15 @@ test("a peer clearing on hydration completion reaches a reader still waiting for
   assert.equal(source.calls.length, 4);
 });
 
+test("disposal rejects direct preload callers even when engine startup never settles", async () => {
+  const client = new DaxClient();
+  client.loading = new Promise(() => {});
+  const waiting = [client.preload(), client.preload()];
+  client.dispose();
+  await Promise.race([Promise.all(waiting.map(load => assert.rejects(load, /disposed/))),
+    new Promise((_, reject) => setImmediate(() => reject(new Error("preload still pending"))))]);
+});
+
 test("disposal interrupts stalled boot and releases the evicted snapshot", async t => {
   const provider = new SharedSchemaProvider(1), source = connector("Date");
   const client = visual(t, provider, "A", source);
