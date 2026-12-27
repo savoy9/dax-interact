@@ -12,6 +12,7 @@ export class SchemaEntry {
   private reason?: SchemaInvalidatedError;
   readers = 0;
   pending?: Promise<void>;
+  requireSnapshot = false;
   version?: symbol;
 
   constructor(public json: string | null = null, private readonly settled?: (outcome: LoadOutcome) => void) {
@@ -21,20 +22,24 @@ export class SchemaEntry {
   // Older AbortSignals do not retain the abort reason.
   get invalidation() { return this.reason ??= new SchemaInvalidatedError(); }
 
-  load(fetch: () => Promise<string>) {
+  load(fetch: () => Promise<string | (() => string)>) {
     // Publish the flight before invoking a possibly reentrant host connector.
     return this.pending ??= Promise.resolve().then(async () => {
       const { signal } = this.controller;
       let outcome: LoadOutcome = "failed";
       try {
         if (signal.aborted) throw this.invalidation;
-        const json = await fetch();
+        const result = await fetch();
+        if (signal.aborted) throw this.invalidation;
+        // A refresh can upgrade a pending local load right up to publication.
+        const json = typeof result === "string" ? result : result();
         if (signal.aborted) throw this.invalidation;
         outcome = this.json === null ? "cold" : "refresh";
         if (this.json !== json) this.version = Symbol();
         this.json = json;
       } finally {
         this.pending = undefined;
+        this.requireSnapshot = false;
         if (!signal.aborted) this.settled?.(outcome);
       }
     });

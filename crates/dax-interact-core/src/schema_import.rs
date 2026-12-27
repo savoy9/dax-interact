@@ -101,8 +101,10 @@ fn validate_references(schema: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn complete(payload: &Value, count: usize) -> Result<(), String> {
-    if payload.get("status").is_some_and(|v| v != "success")
+fn complete(payload: &Value, count: usize, source: Source) -> Result<(), String> {
+    if payload
+        .get("status")
+        .is_some_and(|v| v != "success" && !(source == Source::Connector && v == 200))
         || payload.get("ok").is_some_and(|v| v != true)
         || [
             "error",
@@ -143,9 +145,9 @@ fn view(name: &str, raw: &str, source: Source) -> Result<Value, String> {
             .unwrap_or(table)
             .as_array()
             .ok_or("Expected result rows.")?;
-        complete(&payload, rows.len())?;
+        complete(&payload, rows.len(), source)?;
         if payload.get("table").is_some() {
-            complete(table, rows.len())?;
+            complete(table, rows.len(), source)?;
         }
         if rows.is_empty() && matches!(name, "TABLES" | "COLUMNS") {
             return Err(format!("No {}.", name.to_ascii_lowercase()));
@@ -260,7 +262,7 @@ fn validate_row(view: &str, row: &mut Value, source: Source) -> Result<(), Strin
             for k in ["fromtable", "fromcolumn", "totable", "tocolumn"] {
                 text(k)?;
             }
-            if source == Source::File {
+            if source == Source::File || row.get("isactive").is_some() {
                 require("isactive")?;
             }
             for k in ["fromcardinality", "tocardinality"] {

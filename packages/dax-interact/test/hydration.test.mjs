@@ -216,6 +216,46 @@ test("shared loads and local refresh reject missing types without changing best-
   assert.match((await local.rewrite(dax, request)).dax, dateLiteral);
 });
 
+test("a local refresh upgrades an in-flight best-effort load before publication", async t => {
+  const source = connector(undefined), errors = [], gate = Promise.withResolvers();
+  const local = new DaxClient({ executeQuery: source.executeQuery, onSchemaError: e => errors.push(e) });
+  t.after(() => local.dispose());
+  source.gate = gate.promise;
+  const background = local.hydrateInBackground();
+  await Promise.resolve();
+  assert.equal(source.calls.length, 4);
+  const refresh = local.refreshSchema();
+  gate.resolve();
+  await Promise.all([background, refresh, local.refreshSchema()]);
+  assert.equal(source.calls.length, 4);
+  assert.equal(local.exportSchemaJson(), null);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /datatype/i);
+});
+
+test("connector success status and omitted activity are valid, but null activity and HTTP failures are not", async t => {
+  const source = connector("Date"), errors = [];
+  const relationship = { FromTable: "T", FromColumn: "D", ToTable: "T", ToColumn: "D" };
+  let status = 200;
+  const client = visual(t, new SharedSchemaProvider(), "A", {
+    async executeQuery(query) {
+      const { table } = await source.executeQuery(query);
+      return { status, table: query.includes("RELATIONSHIPS") ? [relationship] : table };
+    },
+  }, { onSchemaError: e => errors.push(e) });
+  await client.hydrateInBackground();
+  const before = client.exportSchemaJson();
+  assert.equal(JSON.parse(before).relationships[0].isActive, true);
+  relationship.IsActive = null;
+  await client.refreshSchema();
+  assert.match(errors.pop().message, /isactive/i);
+  relationship.IsActive = false;
+  status = 503;
+  await client.refreshSchema();
+  assert.match(errors.pop().message, /incomplete/i);
+  assert.equal(client.exportSchemaJson(), before);
+});
+
 test("non-shared cached hydration stays a no-op until explicit refresh", async t => {
   const source = connector("Date");
   const cached = DaxClient.fromCachedSchema(JSON.stringify({

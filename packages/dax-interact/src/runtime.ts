@@ -90,8 +90,7 @@ export interface ClientOptions {
 
 const missingConnector = () => new Error("Schema hydration requires executeQuery.");
 
-async function loadSchema(options: ClientOptions, entry: SchemaEntry, snapshot: boolean,
-  localEngine?: () => Promise<WasmEngine>) {
+async function loadSchema(options: ClientOptions, entry: SchemaEntry, localEngine?: () => Promise<WasmEngine>) {
   const { executeQuery, timeoutMs = 10000, caseSensitive = false, collation } = options;
   if (!executeQuery) throw missingConnector();
   const { signal } = entry.controller;
@@ -109,25 +108,32 @@ async function loadSchema(options: ClientOptions, entry: SchemaEntry, snapshot: 
       if (reason) throw reason;
       const result = await executeQuery(`EVALUATE INFO.VIEW.${view}()`);
       if (reason) throw reason;
-      if (snapshot) return JSON.stringify(result);
-      const rows = infoRows(result.table);
-      if (view === "TABLES" && !rows.length) throw new Error("INFO.VIEW returned no tables.");
-      return JSON.stringify(rows);
+      return result;
     });
     // A shared flight must outlive disposal of its initiating client's engine.
     const boot = reason ? undefined : localEngine?.();
-    const build = Promise.all([Promise.all(views), boot]).then(async ([data, local]) => {
+    const build = Promise.all([Promise.all(views), boot]).then(async ([results, local]) => {
       if (reason) throw reason;
-      const engine = local ?? await createEngine();
-      try {
-        if (reason) throw reason;
-        const json = snapshot
+      const assemble = (engine: WasmEngine) => {
+        const data = results.map((result, index) => {
+          if (entry.requireSnapshot) return JSON.stringify(result);
+          const rows = infoRows(result.table);
+          if (index === 0 && !rows.length) throw new Error("INFO.VIEW returned no tables.");
+          return JSON.stringify(rows);
+        });
+        const json = entry.requireSnapshot
           ? engine.buildSchemaSnapshot(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null)
           : engine.buildSchemaFromInfoViews(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null);
         decode<ModelSchema>(json);
         return json;
+      };
+      if (local) return () => assemble(local);
+      const engine = await createEngine();
+      try {
+        if (reason) throw reason;
+        return assemble(engine);
       } finally {
-        if (!local) engine.free();
+        engine.free();
       }
     });
     return await Promise.race([build, stopped]);
@@ -277,8 +283,8 @@ export class DaxClient {
     if (entry.json && mode !== "refresh") return;
     if (mode === "read" && !entry.pending &&
         (!this.shared || this.shared.provider[coolingDown](this.shared.scope))) return;
-    const snapshot = !!this.shared || mode === "refresh";
-    const load = () => loadSchema(this.options, entry, snapshot, this.shared ? undefined : async () => {
+    if (this.shared || mode === "refresh") entry.requireSnapshot = true;
+    const load = () => loadSchema(this.options, entry, this.shared ? undefined : async () => {
       await this.preload();
       return this.bridge!;
     });
