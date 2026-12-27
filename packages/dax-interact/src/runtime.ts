@@ -270,12 +270,13 @@ export class DaxClient {
         void flight.then(() => {
           if (entry.controller.signal.aborted) this.reportInvalidation(entry);
           finish();
-        }, error => {
+        }, async error => {
           const { signal } = entry.controller;
           if (signal.aborted && error === signal.reason) this.reportInvalidation(entry);
           else if (!this.disposed) {
-            // Another waiter's observer may have cleared the provider after this flight failed.
             notify(this.options.onSchemaError, error);
+            // Let all observers of this rejection clear the scope before resuming readers.
+            await Promise.resolve();
             if (signal.aborted) this.invalidated.add(entry);
           }
           finish();

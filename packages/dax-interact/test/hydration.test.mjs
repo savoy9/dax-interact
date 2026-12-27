@@ -221,14 +221,19 @@ test("invalidation notifies explicit and engine waiters promptly, even if a repl
 test("clearing a session from the failure observer does not report the same wait twice", async t => {
   const provider = new SharedSchemaProvider(), source = connector("Text"), errors = [], peerErrors = [];
   source.error = new Error("403");
+  const earlyErrors = [];
+  const early = visual(t, provider, "A", source, { onSchemaError: e => earlyErrors.push(e) });
   const client = visual(t, provider, "A", source, { onSchemaError(error) {
     errors.push(error);
     provider.clear();
   } });
   const peer = visual(t, provider, "A", source, { onSchemaError: e => peerErrors.push(e) });
-  const [, result] = await Promise.all([client.hydrateInBackground(), client.rewrite(dax, request),
+  const [first, , result] = await Promise.all([early.rewrite(dax, request),
+    client.hydrateInBackground(), client.rewrite(dax, request),
     peer.hydrateInBackground(), peer.rewrite(dax, request)]);
+  assert.equal(first.status, "degraded");
   assert.equal(result.status, "degraded");
+  assert.deepEqual(earlyErrors, [source.error]);
   assert.deepEqual(errors, [source.error]);
   assert.equal(peerErrors.length, 1);
   assert.equal(peerErrors[0], source.error);
