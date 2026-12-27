@@ -418,26 +418,33 @@ test("prepared date windows intersect keys before projection and preserve rollin
   const window = keys(`${field} >= AnchorDay - 6 && ${field} <= AnchorDay`);
   const anchor = "DEFINE VAR AnchorDay = DATE(2024, 1, 31)";
   const rolling = `ADDCOLUMNS(DayKeys, "Rolling", VAR CurrentDay = [AsOfDay] RETURN CALCULATE([Amount], DATESINPERIOD(${field}, CurrentDay, -3, DAY)))`;
+  const keyOnly = (projection, prefix = "") => [
+    `${prefix}EVALUATE ${projection}`,
+    `${prefix}EVALUATE ADDCOLUMNS(${projection}, "V", [Amount])`,
+    "V",
+  ];
   const selection = { kind: "range", column: day, lower: "2024-01-29", upper: "2024-02-02" };
   for (const schema of [model, undefined]) {
     const client = new DaxClient({ schema });
     try {
-      for (const dax of [
-        `EVALUATE ${keys(`${field} <= TODAY()`)}`,
-        `EVALUATE ${keys(`${field} > dt"2024-01-24" && ${field} < dt"2024-02-01"`)}`,
-        `${anchor}\nEVALUATE ${window}`,
-        `${anchor}\nVAR DayKeys = ${window}\nEVALUATE ${rolling}`,
-        `${anchor}\nVAR Bounded = FILTER(ALL(${field}), ${field} >= AnchorDay - 6 && ${field} <= AnchorDay)\nVAR DayKeys = SELECTCOLUMNS(Bounded, "AsOfDay", ${field})\nEVALUATE ${rolling}`,
+      for (const [dax, baseline = dax, name = "Rolling"] of [
+        keyOnly(keys(`${field} <= TODAY()`)),
+        keyOnly(keys(`${field} > dt"2024-01-24" && ${field} < dt"2024-02-01"`)),
+        keyOnly(window, `${anchor}\n`),
+        [`${anchor}\nVAR DayKeys = ${window}\nEVALUATE ${rolling}`],
+        [`${anchor}\nVAR Bounded = FILTER(ALL(${field}), ${field} >= AnchorDay - 6 && ${field} <= AnchorDay)\nVAR DayKeys = SELECTCOLUMNS(Bounded, "AsOfDay", ${field})\nEVALUATE ${rolling}`],
       ]) {
         const prepared = await client.prepare(dax);
         const filtered = await prepared.rewrite({ filters: [selection] });
-        const dual = await prepared.rewrite({ highlights: [selection], highlightMode: "dualQuery" });
+        const target = baseline === dax ? prepared : await client.prepare(baseline);
+        const dual = await target.rewrite({ highlights: [selection], highlightOutputs: [{ name }], highlightMode: "dualQuery" });
+        if (target !== prepared) target.release();
         assert.equal(filtered.status, schema ? "ok" : "degraded", JSON.stringify(filtered.diagnostics));
-        assert.equal(dual.dax, dax);
-        for (const output of [filtered.dax, dual.highlightDax]) {
+        assert.equal(dual.dax, baseline, JSON.stringify(dual.diagnostics));
+        for (const [output, template] of [[filtered.dax, dax], [dual.highlightDax, baseline]]) {
           const variable = output.match(/VAR (__ix_\w+) = FILTER/)[1];
           assert.ok(output.includes(`${field} >= dt"2024-01-29T00:00:00" && ${field} <= dt"2024-02-02T00:00:00"`));
-          assert.ok(output.endsWith(dax.replace(/^DEFINE /, "").replace(`ALL(${field})`, `INTERSECT(ALL(${field}), ${variable})`)), output);
+          assert.ok(output.endsWith(template.replace(/^DEFINE /, "").replace(`ALL(${field})`, `INTERSECT(ALL(${field}), ${variable})`)), output);
         }
         for (const filters of [[], [{ kind: "set", column: day, values: [] }]]) {
           assert.equal((await prepared.rewrite({ filters })).dax, dax);
