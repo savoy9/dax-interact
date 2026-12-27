@@ -349,14 +349,32 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
         let mut pairs = None;
         if !highlights.is_empty() {
             pairs = plan.select_highlights(&request["highlightOutputs"])?;
-            let single = pairs.is_some();
             let cached = request["baselineCached"] == true;
             let requested_mode = request
                 .get("highlightMode")
                 .map_or("auto", |v| v.as_str().unwrap_or_default());
+            let use_cached = cached && plan.tops.is_empty();
+            if let Some(selected) = &pairs
+                && (requested_mode == "singleQuery" || requested_mode == "auto" && !use_cached)
+                && !list(&request["orderBy"]).is_empty()
+                && plan
+                    .output
+                    .is_some_and(|o| ast.function(o) == "SUMMARIZECOLUMNS")
+            {
+                // Only the sort writer knows which backing columns need a new grouping key.
+                let mut sort = Writer::new(plan, request, None);
+                sort.sort()?;
+                if sort.added_output_columns.iter().any(|column| {
+                    selected
+                        .iter()
+                        .any(|pair| same(&column["name"], &pair.name))
+                }) {
+                    pairs = None;
+                }
+            }
             let mut m = requested_mode;
             if m == "auto" {
-                if cached && plan.tops.is_empty() {
+                if use_cached {
                     m = "highlightOnly";
                     if let Some(t) = trace.as_mut() {
                         t.strategy(
@@ -365,7 +383,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
                             "Unranked output has a cached baseline.",
                         );
                     }
-                } else if single {
+                } else if pairs.is_some() {
                     m = "singleQuery";
                     if let Some(t) = trace.as_mut() {
                         t.strategy("highlight.paired", m, "All selected outputs can be paired.");
@@ -394,7 +412,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
                 }
             }
             mode = Some(m);
-            if m == "singleQuery" && !single {
+            if m == "singleQuery" && pairs.is_none() {
                 if let Some(t) = trace.as_mut() {
                     t.add(
                         "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT",

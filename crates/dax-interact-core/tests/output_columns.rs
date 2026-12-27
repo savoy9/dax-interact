@@ -435,6 +435,54 @@ fn mixed_selection_falls_back_as_a_unit_and_separate_queries_keep_every_output()
 }
 
 #[test]
+fn pairing_reserves_only_sort_helpers_added_by_this_request() {
+    let schema = json!({
+        "tables":[{"name":"T"}], "relationships":[],
+        "columns":[
+            {"table":"T","name":"Label","dataType":"String","sortByColumn":"__HL_Sales"},
+            {"table":"T","name":"__HL_Sales","dataType":"Int64"}
+        ],
+        "measures":[{"table":"T","name":"Sales"}]
+    });
+    let dax = r#"EVALUATE SUMMARIZECOLUMNS('T'[Label], "Sales", [Sales])"#;
+    let label = json!({"table":"T","column":"Label"});
+    let mut request = json!({
+        "highlights":[{"kind":"set","column":label,"values":["x"]}],
+        "highlightOutputs":[{"name":"Sales"}], "orderBy":[{"column":label}]
+    });
+    let fallback = success(dax, &request, Some(&schema));
+    assert_eq!(fallback["appliedStrategy"]["highlightMode"], "dualQuery");
+    assert!(has_diag(&fallback, "DAXR3012_HIGHLIGHT_FALLBACK"));
+    assert_eq!(
+        fallback["addedOutputColumns"],
+        json!([{"name":"__HL_Sales","table":"T","role":"sortHelper","ordinal":0}])
+    );
+    for output in ["dax", "highlightDax"] {
+        let text = fallback[output].as_str().unwrap();
+        assert!(text.contains("SUMMARIZECOLUMNS('T'[__HL_Sales], 'T'[Label],"));
+        assert!(text.ends_with("ORDER BY 'T'[__HL_Sales] ASC"));
+        assert!(!text.contains(r#""__hl_Sales""#));
+    }
+    request["highlightMode"] = "singleQuery".into();
+    let refused = run_rewrite(dax, &request, Some(&schema));
+    assert!(has_diag(
+        &refused,
+        "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT"
+    ));
+    assert!(refused.get("dax").is_none() && refused.get("highlightDax").is_none());
+    assert!(refused.get("addedOutputColumns").is_none());
+
+    let select = r#"EVALUATE SELECTCOLUMNS('T', "Label", 'T'[Label], "Sales", [Sales])"#;
+    let renamed = success(select, &request, Some(&schema));
+    assert_eq!(renamed["addedOutputColumns"][0]["name"], "__hl_Sales");
+    assert_eq!(renamed["addedOutputColumns"][1]["name"], "__ix_sort0");
+    request["orderBy"] = json!([{"alias":"Sales"}]);
+    let paired = success(dax, &request, Some(&schema));
+    assert_eq!(paired["appliedStrategy"]["highlightMode"], "singleQuery");
+    assert_eq!(paired["addedOutputColumns"][0]["name"], "__hl_Sales");
+}
+
+#[test]
 fn unrelated_alias_collisions_do_not_change_the_selected_pair() {
     let request = json!({"highlights":account_filters(), "highlightOutputs":[{"name":"Sales"}]});
     for extra in ["", r#", "Units", [Net quantity], "__hl_Units", 0"#] {
