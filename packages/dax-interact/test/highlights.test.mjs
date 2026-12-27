@@ -353,17 +353,42 @@ test("a rewrite-added SELECTCOLUMNS sort alias is not a required key", async t =
   assert.deepEqual(result.highlighted.rows, [["Jan", 5, "2026-01-01"]]);
 });
 
+test("inferred highlight identity includes authored grouping keys reclassified as sort helpers", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const plan = await client.prepare(`EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month],
+    'Trend Date'[Month Start], "Sales", [Net sales EUR])`);
+  const highlightOutputs = [{ name: "Sales" }];
+  const { appliedStrategy, addedOutputColumns } = await plan.rewrite({
+    highlights: request.filters, highlightOutputs, highlightMode: "dualQuery",
+  });
+  const { analysis } = plan, columns = analysis.outputColumns;
+  assert.equal(columns[1].role, "sortHelper");
+  assert.equal(columns[1].isGroupingKey, true);
+  const input = {
+    analysis, appliedStrategy, addedOutputColumns, highlightOutputs,
+    table: { columns, rows: [["Jan", "2025-01-01", 10], ["Jan", "2026-01-01", 20]] },
+    highlightTable: { columns, rows: [["Jan", "2026-01-01", 7]] },
+  };
+  const result = normalizeHighlightResult(input);
+  assert.deepEqual(result.matched, [false, true]);
+  assert.deepEqual(result.highlighted.rows, [["Jan", "2025-01-01", null], ["Jan", "2026-01-01", 7]]);
+  assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: ["Year Month"] }), /Insufficient groupingKeys/);
+});
+
 test("rollup overrides must include authored grouping keys used for sorting", async t => {
   const client = new DaxClient({ schema });
   t.after(() => client.dispose());
-  for (const { query, partial, baselineKey, subsetKey } of [
+  for (const { query, partial, baselineKey, subsetKey, flagged } of [
     {
+      flagged: true,
       query: `SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL('Trend Date'[Month Start], "MSTotal",
         'Trend Date'[Year Month], "YMTotal"), "Sales", [Net sales EUR])`,
       partial: ["Year Month", "MSTotal", "YMTotal"],
       baselineKey: ["2026-01-01", null, false, true], subsetKey: ["2026-02-01", null, false, true],
     },
     {
+      flagged: false,
       query: `SUMMARIZE('Trend Date', ROLLUP('Trend Date'[Year Month], 'Trend Date'[Month Start]),
         "Sales", [Net sales EUR])`,
       partial: ["Year Month"],
@@ -383,6 +408,8 @@ test("rollup overrides must include authored grouping keys used for sorting", as
     assert.throws(() => normalizeHighlightResult({ ...input, analysis: older, groupingKeys: partial }),
       /Insufficient groupingKeys/);
     const result = normalizeHighlightResult({ ...input, groupingKeys: [...partial, "Month Start"] });
+    if (flagged) assert.deepEqual(normalizeHighlightResult(input), result);
+    else assert.throws(() => normalizeHighlightResult(input), /explicit groupingKeys/);
     assert.deepEqual(result.matched, [false]);
     assert.deepEqual(result.extraSubsetRows, [0]);
     assert.deepEqual(result.highlighted.rows, [[...baselineKey, null]]);
@@ -395,6 +422,8 @@ test("a projected sort helper that was not a grouping key is not required in ove
   const { analysis } = await client.prepare(`EVALUATE SELECTCOLUMNS('Trend Date',
     'Trend Date'[Year Month], "Sort", 'Trend Date'[Month Start], "Sales", [Net sales EUR])`);
   const columns = analysis.outputColumns;
+  assert.equal(columns[1].isGroupingKey, false);
+  assert.notEqual(analysis.groupingKeysComplete, true);
   const result = normalizeHighlightResult({
     analysis, appliedStrategy: dual.appliedStrategy, highlightOutputs: [{ name: "Sales" }],
     groupingKeys: ["Year Month"],

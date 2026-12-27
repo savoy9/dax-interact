@@ -689,6 +689,8 @@ fn rollup_groups_precede_flags_and_filters_are_not_outputs() {
         ])
     );
     assert_eq!(columns[0]["table"], "Trend Date");
+    assert_eq!(columns[1]["isGroupingKey"], true);
+    assert_eq!(analysis["groupingKeysComplete"], true);
     assert_eq!(columns[3]["lineage"]["kind"], "unknown");
     assert_eq!(columns[6]["lineage"]["dependencies"][0]["kind"], "measure");
 }
@@ -699,6 +701,7 @@ fn unknown_or_ambiguous_inputs_never_supply_direct_lineage() {
     let join = fixture("04-round-2.dax");
     let analysis = run_analyze(&join, None, Some(&schema));
     assert_eq!(analysis["outputColumnsComplete"], false);
+    assert_ne!(analysis["groupingKeysComplete"], true);
     let columns = analysis["outputColumns"].as_array().unwrap();
     assert_eq!(
         columns.iter().map(|c| &c["name"]).collect::<Vec<_>>(),

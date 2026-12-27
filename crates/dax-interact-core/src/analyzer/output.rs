@@ -128,7 +128,7 @@ impl Plan {
             }
         }
         let complete = shape.complete;
-        let mut grouping_keys_complete = complete && shape.grouping_keys_complete;
+        let grouping_keys_complete = complete && shape.grouping_keys_complete;
         let mut names: HashSet<_> = shape.columns.iter().map(|c| key(c.name)).collect();
         for table in shape.inherited_tables {
             for column in list(&self.model.schema["columns"]) {
@@ -152,9 +152,6 @@ impl Plan {
                     key(m.meta["name"].as_str().unwrap()),
                 ))
             {
-                if is_grouping_key {
-                    grouping_keys_complete = false;
-                }
                 c.role = "sortHelper";
             }
             let ordinal = complete.then_some(ordinal);
