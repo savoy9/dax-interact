@@ -196,7 +196,12 @@ export class DaxClient {
       this.shared = { provider, scope };
       this.options = { ...options };
     } else {
-      this.local = new SchemaEntry(options.schema ? project(() => schemaJson(options.schema!)) : null);
+      const { schema } = options;
+      this.local = new SchemaEntry(schema ? project(() => schemaJson(schema)) : null);
+      if (schema) {
+        this.options = { ...options, caseSensitive: options.caseSensitive ?? schema.caseSensitive,
+          collation: options.collation ?? schema.collation };
+      }
     }
   }
 

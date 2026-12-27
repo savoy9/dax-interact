@@ -150,6 +150,7 @@ test("refresh serves the last good schema, updates peer handles but not captured
 test("non-shared cached hydration stays a no-op until explicit refresh", async t => {
   const source = connector("Date");
   const cached = DaxClient.fromCachedSchema(JSON.stringify({
+    caseSensitive: true, collation: "Latin1_General_CS_AS",
     tables: [{ name: "T" }], columns: [{ table: "T", name: "D", dataType: "string" }], measures: [], relationships: [],
   }), { executeQuery: source.executeQuery });
   t.after(() => cached.dispose());
@@ -159,8 +160,18 @@ test("non-shared cached hydration stays a no-op until explicit refresh", async t
   assert.doesNotMatch((await plan.rewrite(request)).dax, dateLiteral);
   await cached.refreshSchema();
   assert.match((await plan.rewrite(request)).dax, dateLiteral);
+  const refreshed = JSON.parse(cached.exportSchemaJson());
+  assert.equal(refreshed.caseSensitive, true);
+  assert.equal(refreshed.collation, "Latin1_General_CS_AS");
   await cached.hydrateInBackground();
   assert.equal(source.calls.length, 4);
+  const overridden = new DaxClient({ schema: refreshed, executeQuery: source.executeQuery,
+    caseSensitive: false, collation: "Latin1_General_CI_AS" });
+  t.after(() => overridden.dispose());
+  await overridden.refreshSchema();
+  const updated = JSON.parse(overridden.exportSchemaJson());
+  assert.equal(updated.caseSensitive, false);
+  assert.equal(updated.collation, "Latin1_General_CI_AS");
 });
 
 test("timeout degrades once per waiting client and permits immediate retry from the observer", async t => {
