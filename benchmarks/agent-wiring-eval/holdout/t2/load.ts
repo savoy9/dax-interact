@@ -1,6 +1,6 @@
 import { InteractionManager } from "@microsoft/fabric-interaction-manager";
 import type { Charts } from "./chartModel";
-import { queries, type Bar } from "./report";
+import { queries, type Bar, type Controls } from "./report";
 import { loadChart } from "./rewrite";
 
 const manager = new InteractionManager({
@@ -16,7 +16,7 @@ const manager = new InteractionManager({
   },
 });
 
-export async function load(bar?: Bar): Promise<Charts> {
+export async function load(bar?: Bar, _slicers?: Controls): Promise<Charts> {
   manager.clearAll();
   if (bar) manager.replaceSourceSelection(bar.field === "Type" ? "types" : "accounts", [{
     predicates: [{ type: "set", fieldId: bar.field, values: [{ kind: "value", value: bar.value }] }],

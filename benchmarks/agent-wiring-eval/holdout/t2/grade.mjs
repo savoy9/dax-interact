@@ -23,7 +23,7 @@ function forms(spec, id) {
   return allowed;
 }
 
-function compare(arm, spec, id, step, indices, appliedStrategy) {
+function compare(arm, spec, id, step, indices, appliedStrategy, rows) {
   const series = step.charts?.[id === "product-types" ? "types" : id];
   const subset = spec.subset?.[id];
   if (!subset && series?.highlighted !== undefined) throw new Error("stale highlight");
@@ -32,7 +32,7 @@ function compare(arm, spec, id, step, indices, appliedStrategy) {
   const artifact = { artifactId, records: [] };
   for (const key of subset ? ["all", "highlighted"] : ["all"]) {
     const table = series?.[key];
-    const expected = baseline[id].map(([group, value]) =>
+    const expected = rows.map(([group, value]) =>
       ({ group, sales: key === "all" ? value : subset[group] ?? null }));
     manifest.cases.push({ id: key, keys: ["group"], measures: { sales: 0 }, ordered: true,
       control: "positive", requiredChecks: ["shape"], rows: expected });
@@ -47,19 +47,22 @@ function compare(arm, spec, id, step, indices, appliedStrategy) {
   verify(manifest, artifact);
 }
 
-export function gradeT2(steps, arm) {
+export function gradeT2(steps, arm, { scenarios = cases, tables = baseline, queryForms = forms, normalize = compact,
+  flexibleStrategy = false } = {}) {
   const errors = [];
-  if (steps.length !== cases.length) errors.push("Incomplete or unexpected T2 trace.");
+  if (steps.length !== scenarios.length) errors.push("Incomplete or unexpected T2 trace.");
   const trace = steps.map((step, i) => {
-    const spec = cases[i];
+    const spec = scenarios[i];
     if (!spec || spec.name !== step.name) errors.push(`T2 step ${i + 1}: missing or out of order`);
     const lookup = new Map();
     for (const id of targets) {
-      for (const [dax, role] of forms(spec ?? {}, id)) lookup.set(dax, { id, role });
+      for (const [dax, role] of queryForms(spec ?? {}, id)) lookup.set(dax, { id, role });
     }
     const matches = step.queries.map((query, n) => {
-      const match = typeof query === "string" && lookup.get(compact(query));
+      const match = typeof query === "string" && lookup.get(normalize(query, spec));
       if (!match) errors.push(`${step.name}: unexpected query ${n + 1}`);
+      else if (step.requestHighlights && step.requestHighlights[n] !== (match.role === "highlight"))
+        errors.push(`${step.name}: query ${n + 1} role mismatch: DAX is ${match.role}`);
       return match;
     });
     const fanOut = {};
@@ -69,12 +72,13 @@ export function gradeT2(steps, arm) {
       const appliedStrategy = { baseline: "baseline", "baseline+highlight": "dualQuery", paired: "singleQuery" }[roles];
       fanOut[id] = { requestCount: indices.length, appliedStrategy: appliedStrategy ?? null };
       if (!spec) continue;
-      const expected = !spec.subset?.[id] ? "baseline" : arm === "A" ? "dualQuery" : "singleQuery";
-      if (appliedStrategy !== expected)
-        errors.push(`${step.name}: ${id} expected ${expected}, got ${roles || "no requests"}`);
+      const expected = !spec.subset?.[id] ? ["baseline"] : flexibleStrategy ? ["dualQuery", "singleQuery"]
+        : [arm === "A" ? "dualQuery" : "singleQuery"];
+      if (!expected.includes(appliedStrategy))
+        errors.push(`${step.name}: ${id} expected ${expected.join(" or ")}, got ${roles || "no requests"}`);
       if (!appliedStrategy) continue;
       try {
-        compare(arm, spec, id, step, indices, appliedStrategy);
+        compare(arm, spec, id, step, indices, appliedStrategy, tables[id]);
       } catch (error) {
         errors.push(`${step.name}: ${id} ${error.message}`);
       }
