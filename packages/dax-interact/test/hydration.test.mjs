@@ -187,16 +187,53 @@ test("invalidation notifies explicit and engine waiters promptly, even if a repl
 });
 
 test("clearing a session from the failure observer does not report the same wait twice", async t => {
-  const provider = new SharedSchemaProvider(), source = connector("Text"), errors = [];
+  const provider = new SharedSchemaProvider(), source = connector("Text"), errors = [], peerErrors = [];
   source.error = new Error("403");
   const client = visual(t, provider, "A", source, { onSchemaError(error) {
     errors.push(error);
     provider.clear();
   } });
-  const [, result] = await Promise.all([client.hydrateInBackground(), client.rewrite(dax, request)]);
+  const peer = visual(t, provider, "A", source, { onSchemaError: e => peerErrors.push(e) });
+  const [, result] = await Promise.all([client.hydrateInBackground(), client.rewrite(dax, request),
+    peer.hydrateInBackground(), peer.rewrite(dax, request)]);
   assert.equal(result.status, "degraded");
   assert.deepEqual(errors, [source.error]);
+  assert.equal(peerErrors.length, 1);
+  assert.equal(peerErrors[0], source.error);
   assert.equal(source.calls.length, 4);
+});
+
+test("failed scopes cool down implicit reads only; explicit retries, expiry and invalidation bypass the pause", async t => {
+  const provider = new SharedSchemaProvider(), source = connector("Date");
+  const clock = t.mock.method(Date, "now", () => 1000);
+  const first = visual(t, provider, "A", source);
+  const peer = visual(t, provider, "A", source);
+  const other = visual(t, provider, "B", source);
+  source.error = new Error("offline");
+  const plan = await first.prepare(dax);
+  const degraded = await plan.rewrite(request);
+  assert.equal(degraded.status, "degraded");
+  assert.equal(degraded.metrics.prepareMs, 0);
+  assert.equal((await peer.rewrite(dax, request)).status, "degraded");
+  assert.equal(source.calls.length, 4);
+  await other.analyzeQuery(dax);
+  assert.equal(source.calls.length, 8);
+  await first.hydrateInBackground();
+  assert.equal(source.calls.length, 12);
+  source.error = undefined;
+  await peer.refreshSchema();
+  assert.match((await plan.rewrite(request)).dax, dateLiteral);
+  assert.equal(source.calls.length, 16);
+  clock.mock.mockImplementation(() => 31000);
+  assert.match((await other.rewrite(dax, request)).dax, dateLiteral);
+  assert.equal(source.calls.length, 20);
+  provider.clear();
+  source.error = new Error("offline again");
+  await peer.analyzeQuery(dax);
+  provider.invalidate("A");
+  source.error = undefined;
+  assert.match((await plan.rewrite(request)).dax, dateLiteral);
+  assert.equal(source.calls.length, 28);
 });
 
 test("reentrant hydration joins the flight and clear during dispatch stops the remaining views", async t => {
@@ -289,4 +326,71 @@ test("a warm reader paused at boot survives LRU eviction but not explicit invali
     assert.equal(text.calls.length, 4);
     assert.equal(date.calls.length, 4);
   }
+});
+
+test("warm invalidation notifies before a stalled boot fails, but not after an operation finishes", async t => {
+  const provider = new SharedSchemaProvider(), source = connector("Date"), errors = [];
+  const client = visual(t, provider, "A", source, { onSchemaError: e => errors.push(e) });
+  await client.hydrateInBackground();
+  const boot = Promise.withResolvers();
+  client.preload = () => boot.promise;
+  const reading = client.analyzeQuery(dax);
+  provider.clear();
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0] instanceof SchemaInvalidatedError);
+  boot.reject(new Error("boot failed"));
+  await assert.rejects(reading, /boot failed/);
+  const peer = visual(t, provider, "A", source, { onSchemaError: e => errors.push(e) });
+  await peer.analyzeQuery(dax);
+  provider.clear();
+  assert.equal(errors.length, 1);
+});
+
+test("disposal interrupts stalled boot and releases the evicted snapshot", async t => {
+  const provider = new SharedSchemaProvider(1), source = connector("Date");
+  const client = visual(t, provider, "A", source);
+  await client.hydrateInBackground();
+  client.preload = () => new Promise(() => {});
+  const reading = client.prepare(dax);
+  await visual(t, provider, "B", source).hydrateInBackground();
+  client.dispose();
+  await Promise.race([assert.rejects(reading, /disposed/), new Promise((_, reject) =>
+    setImmediate(() => reject(new Error("still waiting for boot"))))]);
+  await visual(t, provider, "A", source).hydrateInBackground();
+  assert.equal(source.calls.length, 12);
+});
+
+test("an evicted refresh cannot displace the newer snapshot", async t => {
+  const provider = new SharedSchemaProvider(1), source = connector("Text");
+  const first = visual(t, provider, "A", source);
+  const next = visual(t, provider, "B", connector("Date"));
+  await first.hydrateInBackground();
+  const gate = Promise.withResolvers();
+  source.gate = gate.promise;
+  const refreshing = first.refreshSchema();
+  await next.hydrateInBackground();
+  gate.resolve();
+  await refreshing;
+  assert.equal(first.exportSchemaJson(), null);
+  assert.ok(next.exportSchemaJson());
+  assert.match((await next.rewrite(dax, request)).dax, dateLiteral);
+});
+
+test("a new acquisition retains a pinned evicted snapshot without another request", async t => {
+  const provider = new SharedSchemaProvider(1), source = connector("Date");
+  const first = visual(t, provider, "A", source);
+  const peer = visual(t, provider, "A", source);
+  await first.hydrateInBackground();
+  const boot = Promise.withResolvers();
+  const preload = first.preload.bind(first);
+  first.preload = async () => { await boot.promise; await preload(); };
+  const reading = first.analyzeQuery(dax);
+  await visual(t, provider, "B", connector("Text")).hydrateInBackground();
+  assert.equal(peer.exportSchemaJson(), null);
+  await peer.hydrateInBackground();
+  boot.resolve();
+  await reading;
+  assert.ok(peer.exportSchemaJson());
+  assert.match((await peer.rewrite(dax, request)).dax, dateLiteral);
+  assert.equal(source.calls.length, 4);
 });

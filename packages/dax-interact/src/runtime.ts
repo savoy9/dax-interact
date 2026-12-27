@@ -2,7 +2,7 @@ import type { BindingSuggestions, InteractionRequest, InteractiveQuery, ModelSch
 import { canBypass } from "./bypass.js";
 import { configJson, refusedInput, requestJson, schemaJson, slicerJson } from "./json.js";
 import { createEngine } from "./engine.js";
-import { acquire, peek, release, SchemaEntry, SharedSchemaProvider } from "./schema-provider.js";
+import { acquire, coolingDown, peek, release, SchemaEntry, SharedSchemaProvider } from "./schema-provider.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 export { SchemaInvalidatedError, SharedSchemaProvider } from "./schema-provider.js";
 const now = () => performance.now();
@@ -244,7 +244,8 @@ export class DaxClient {
 
   private waitForSchema(entry: SchemaEntry, mode: "read" | "hydrate" | "refresh") {
     if (entry.json && mode !== "refresh") return;
-    if (!this.shared && mode === "read" && !entry.pending) return;
+    if (mode === "read" && !entry.pending &&
+        (!this.shared || this.shared.provider[coolingDown](this.shared.scope))) return;
     const flight = entry.load(signal => loadSchema(this.options, signal, this.shared ? undefined : async () => {
       await this.preload();
       return this.bridge!;
@@ -254,15 +255,19 @@ export class DaxClient {
       done = new Promise<void>(resolve => {
         const finish = () => {
           this.lifetime.signal.removeEventListener("abort", finish);
-          if (entry.controller.signal.aborted) this.reportInvalidation(entry);
           resolve();
         };
         this.lifetime.signal.addEventListener("abort", finish, { once: true });
-        void flight.then(finish, error => {
-          if (!this.disposed && !entry.controller.signal.aborted) {
+        void flight.then(() => {
+          if (entry.controller.signal.aborted) this.reportInvalidation(entry);
+          finish();
+        }, error => {
+          const { signal } = entry.controller;
+          if (signal.aborted && error === signal.reason) this.reportInvalidation(entry);
+          else if (!this.disposed) {
+            // Another waiter's observer may have cleared the provider after this flight failed.
             notify(this.options.onSchemaError, error);
-            // A host may clear the session in response to this very failure.
-            if (entry.controller.signal.aborted) this.invalidated.add(entry);
+            if (signal.aborted) this.invalidated.add(entry);
           }
           finish();
         });
@@ -274,9 +279,32 @@ export class DaxClient {
 
   private async ready(timing: TimingMetrics, entry: SchemaEntry) {
     const start = now();
-    const boot = this.bridge ? undefined : this.preload().then(() => { timing.wasmBootMs = now() - start; });
-    const wait = this.waitForSchema(entry, "read")?.then(() => { timing.schemaWaitMs = now() - start; });
-    await Promise.all([boot, wait]);
+    const lifetime = this.lifetime.signal;
+    const signal = entry.controller.signal;
+    let awaitingFlight = false;
+    const invalidated = () => {
+      if (!awaitingFlight) this.reportInvalidation(entry);
+    };
+    let cancel: () => void;
+    const disposed = new Promise<never>((_, reject) => {
+      cancel = () => reject(new Error("DaxClient is disposed."));
+      lifetime.addEventListener("abort", cancel, { once: true });
+    });
+    try {
+      const wait = this.waitForSchema(entry, "read");
+      // Pending flights report their own rejection. Watch the rest of the boot wait directly.
+      awaitingFlight = !!wait;
+      signal.addEventListener("abort", invalidated, { once: true });
+      const boot = this.bridge ? undefined : this.preload().then(() => { timing.wasmBootMs = now() - start; });
+      const schema = wait?.then(() => {
+        timing.schemaWaitMs = now() - start;
+        awaitingFlight = false;
+      });
+      await Promise.race([Promise.all([boot, schema]), disposed]);
+    } finally {
+      signal.removeEventListener("abort", invalidated);
+      lifetime.removeEventListener("abort", cancel!);
+    }
   }
 
   private async withEngine<T>(timing: TimingMetrics, use: (bridge: WasmEngine, schema: string | null) => T) {
