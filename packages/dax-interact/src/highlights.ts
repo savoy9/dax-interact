@@ -168,7 +168,9 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
     throw new Error("Expected exactly the selected highlight pairs in addedOutputColumns for singleQuery only.");
   const header = connectorHeader(options, baseline, subset);
   const keys: number[] = [], sourceKeys: number[] = [];
-  const proven = outputs.filter(o => o.role === "groupingKey" || o.role === "rollupFlag");
+  // Older analysis lost the original role of sort helpers. Require those keys unless ruled out.
+  const proven = outputs.filter(o => o.role === "groupingKey" || o.role === "rollupFlag" ||
+    (o.role === "sortHelper" && o.isGroupingKey !== false));
   if (groupingKeys !== undefined) {
     if (!Array.isArray(groupingKeys)) throw new Error("Supply groupingKeys as an array.");
     for (const key of groupingKeys) {
@@ -178,7 +180,7 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   } else if (!complete || analysis.groupingKeysComplete !== true || !proven.length) {
     throw new Error("Supply explicit groupingKeys when row identity is not proven.");
   }
-  const insufficient = "Insufficient groupingKeys. Include all grouping keys and rollup flags, even hidden identifiers.";
+  const insufficient = "Insufficient groupingKeys. Include all grouping keys (even hidden IDs and sort keys) and rollup flags.";
   if (groupingKeys && keys.length < proven.length) throw new Error(insufficient);
   const covered = new Set<number>();
   for (const key of proven) {

@@ -252,6 +252,57 @@ test("overrides must pair every proven key and rollup flag across reordered conn
     groupingKeys: keys }), /Insufficient groupingKeys/);
 });
 
+test("rollup overrides must include authored grouping keys used for sorting", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  for (const { query, partial, baselineKey, subsetKey } of [
+    {
+      query: `SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL('Trend Date'[Month Start], "MSTotal",
+        'Trend Date'[Year Month], "YMTotal"), "Sales", [Net sales EUR])`,
+      partial: ["Year Month", "MSTotal", "YMTotal"],
+      baselineKey: ["2026-01-01", null, false, true], subsetKey: ["2026-02-01", null, false, true],
+    },
+    {
+      query: `SUMMARIZE('Trend Date', ROLLUP('Trend Date'[Year Month], 'Trend Date'[Month Start]),
+        "Sales", [Net sales EUR])`,
+      partial: ["Year Month"],
+      baselineKey: ["Jan", null], subsetKey: ["Jan", "2026-01-01"],
+    },
+  ]) {
+    const { analysis } = await client.prepare(`EVALUATE ${query}`);
+    const columns = analysis.outputColumns;
+    assert.equal(columns.find(c => c.name === "Month Start").isGroupingKey, true);
+    const input = {
+      analysis, appliedStrategy: dual.appliedStrategy, highlightOutputs: [{ name: "Sales" }],
+      table: { columns, rows: [[...baselineKey, 10]] },
+      highlightTable: { columns, rows: [[...subsetKey, 99]] },
+    };
+    assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: partial }), /Insufficient groupingKeys/);
+    const older = { ...analysis, outputColumns: columns.map(({ isGroupingKey, ...column }) => column) };
+    assert.throws(() => normalizeHighlightResult({ ...input, analysis: older, groupingKeys: partial }),
+      /Insufficient groupingKeys/);
+    const result = normalizeHighlightResult({ ...input, groupingKeys: [...partial, "Month Start"] });
+    assert.deepEqual(result.matched, [false]);
+    assert.deepEqual(result.extraSubsetRows, [0]);
+    assert.deepEqual(result.highlighted.rows, [[...baselineKey, null]]);
+  }
+});
+
+test("a projected sort helper that was not a grouping key is not required in overrides", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const { analysis } = await client.prepare(`EVALUATE SELECTCOLUMNS('Trend Date',
+    'Trend Date'[Year Month], "Sort", 'Trend Date'[Month Start], "Sales", [Net sales EUR])`);
+  const columns = analysis.outputColumns;
+  const result = normalizeHighlightResult({
+    analysis, appliedStrategy: dual.appliedStrategy, highlightOutputs: [{ name: "Sales" }],
+    groupingKeys: ["Year Month"],
+    table: { columns, rows: [["Jan", "2026-01-01", 10]] },
+    highlightTable: { columns, rows: [["Jan", "2026-01-01", 5]] },
+  });
+  assert.deepEqual(result.highlighted.rows, [["Jan", "2026-01-01", 5]]);
+});
+
 test("a complete SELECTCOLUMNS shape cannot prove identity after dropping part or all of a ranked grouping", async t => {
   const client = new DaxClient({ schema });
   t.after(() => client.dispose());

@@ -143,6 +143,7 @@ impl Plan {
         let mut projections = Vec::with_capacity(shape.columns.len());
         let mut syntax_measures = HashSet::new();
         for (ordinal, mut c) in shape.columns.into_iter().enumerate() {
+            let is_grouping_key = c.role == "groupingKey";
             if !backing.is_empty()
                 && let Lineage::Direct(m) = c.lineage
                 && m.kind == "column"
@@ -151,13 +152,17 @@ impl Plan {
                     key(m.meta["name"].as_str().unwrap()),
                 ))
             {
-                if c.role == "groupingKey" {
+                if is_grouping_key {
                     grouping_keys_complete = false;
                 }
                 c.role = "sortHelper";
             }
             let ordinal = complete.then_some(ordinal);
-            columns.push(c.json(ordinal));
+            let mut output = c.json(ordinal);
+            if c.role == "sortHelper" {
+                output["isGroupingKey"] = is_grouping_key.into();
+            }
+            columns.push(output);
             // Output labels do not bind references in their own expressions.
             // Resolve this before filter placement, not just during selection.
             if self.model.schema.is_null() {

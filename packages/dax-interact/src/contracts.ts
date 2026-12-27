@@ -102,6 +102,8 @@ export interface OutputIdentity {
 }
 export interface OutputColumn extends OutputIdentity {
   role: "column" | "groupingKey" | "measure" | "expression" | "sortHelper" | "rollupFlag" | "unknown";
+  /** For sortHelper outputs, whether the original projection was a grouping key. */
+  isGroupingKey?: boolean;
   lineage: OutputLineage; dataType?: string;
 }
 export type AddedOutputColumn = OutputIdentity & (
