@@ -163,9 +163,39 @@ fn wrapped_group_by_intersects_before_discarding_the_finer_key() {
 }
 
 #[test]
+fn bare_group_by_allows_another_summary_reference() {
+    let query = GROUPED_SUMMARY.replace("EVALUATE", "VAR other = COUNTROWS(G)\nEVALUATE");
+    let result = success(
+        &query,
+        &json!({"filters":[since_january()]}),
+        Some(&date_model()),
+    );
+    let output = result["dax"].as_str().unwrap();
+    assert!(
+        output.contains(r#"SUMMARIZECOLUMNS('T'[D], 'T'[K], KEEPFILTERS(__ix_f1), "V","#),
+        "{output}"
+    );
+    assert_eq!(vec![("2024-01-01", 2)], positive_key_counts(output));
+}
+
+#[test]
 fn wrapped_group_by_requires_one_unambiguous_summary_consumer() {
     let query = wrapped_summary();
     for bad in [
+        query.replace(
+            "GROUPBY(G,",
+            "GROUPBY(/* @dax-interact: ignore-filters */ G,",
+        ),
+        query.replace(
+            "GROUPBY(G,",
+            "GROUPBY((/* @dax-interact: filter-target */ (G)),",
+        ),
+        query
+            .replace(
+                "EVALUATE",
+                "VAR H = (/* @dax-interact: ignore-filters */ G)\nEVALUATE",
+            )
+            .replace("GROUPBY(G,", "GROUPBY(H,"),
         query.replace("EVALUATE", "VAR other = COUNTROWS(G)\nEVALUATE"),
         query
             .replace("EVALUATE", "VAR H = G\nVAR other = COUNTROWS(G)\nEVALUATE")

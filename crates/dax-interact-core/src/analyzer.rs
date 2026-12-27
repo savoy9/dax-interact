@@ -2763,25 +2763,34 @@ impl Plan {
     }
 
     fn grouped_input(&self, input: Id) -> Option<(Id, Option<ResultScope>)> {
-        let mut value = self.ast.unwrap(input);
-        if self.ast.kind(value) != IdentifierName {
+        if self.ast.kind(self.ast.unwrap(input)) != IdentifierName {
             return None;
         }
         let resolved = self.resolve_input(input);
-        let bare = self.ast.function(resolved) == "SUMMARIZECOLUMNS";
-        while self.ast.kind(value) == IdentifierName {
-            let v = self.resolve_variable(value, true)?;
-            if self.visible_uses(v) != [value] || !bare && !self.variable_hint(v).is_empty() {
-                return None;
-            }
-            value = self.ast.unwrap(v.expression);
-        }
-        if bare {
+        if self.ast.function(resolved) == "SUMMARIZECOLUMNS" {
             return Some((resolved, None));
         }
-        let (summary, scope, _) = self.aggregate_scope(value)?;
-        if self.ast.args(value).len() != 2
-            || !self.hint(value).is_empty()
+        let (summary, scope, _) = self.aggregate_scope(resolved)?;
+        // Visiting the summary directly bypasses every reference up to the wrapper.
+        let mut value = input;
+        while value != resolved {
+            if !self.hint(value).is_empty() {
+                return None;
+            }
+            value = match self.ast.kind(value) {
+                ParenthesizedExpression => self.ast.expr(value)?,
+                IdentifierName => {
+                    let v = self.resolve_variable(value, true)?;
+                    if self.visible_uses(v) != [value] || !self.hint(v.declaration).is_empty() {
+                        return None;
+                    }
+                    v.expression
+                }
+                _ => return None,
+            };
+        }
+        if self.ast.args(resolved).len() != 2
+            || !self.hint(resolved).is_empty()
             || !self.hint(summary).is_empty()
             || scope.overridden.is_some()
             || self
