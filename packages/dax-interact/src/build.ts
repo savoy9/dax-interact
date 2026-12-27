@@ -1,35 +1,24 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { DaxClient, type CheckResult, type ModelSchema, type QueryConfig } from "./index.js";
+import { join } from "node:path";
+import { DaxClient, type CheckResult, type ModelSchema } from "./index.js";
 import { configJson } from "./json.js";
-import { createEngine } from "./engine.js";
-import { resolveQueries, type ProjectQuery } from "./project.js";
+import { projectPlugin, type ProjectOptions } from "./vite.js";
 
 export type { ProjectQuery } from "./project.js";
 
-/** Discover from a build root, returning absolute query and schema paths. */
-export async function resolveProject(root = process.cwd(), options: Pick<CheckOptions, "schema" | "strict"> = {}): Promise<ProjectQuery[]> {
-  const engine = await createEngine();
-  try {
-    return resolveQueries(engine, root).map(query => ({
-      ...query, strict: options.strict ?? query.strict,
-      schema: options.schema === undefined ? query.schema : resolve(root, options.schema),
-    }));
-  } finally {
-    engine.free();
-  }
-}
+export { resolveProject, type ProjectOptions } from "./vite.js";
 
-export interface CheckOptions {
+export interface CheckOptions extends ProjectOptions {
   cli?: string;
-  schema?: string;
-  strict?: boolean;
-  configs?: Record<string, QueryConfig | string>;
 }
 
-export function daxPlugin(files: string[], options: CheckOptions = {}) {
+export function daxPlugin(files: string[], options?: CheckOptions): { name: string; buildStart(): Promise<void> };
+export function daxPlugin(options?: ProjectOptions): ReturnType<typeof projectPlugin>;
+export function daxPlugin(files: undefined, options: ProjectOptions): ReturnType<typeof projectPlugin>;
+export function daxPlugin(files?: string[] | ProjectOptions, options: CheckOptions = {}) {
+  if (!Array.isArray(files)) return projectPlugin(files ?? options);
   return { name: "check-dax", async buildStart() { await checkFiles(files, options); } };
 }
 

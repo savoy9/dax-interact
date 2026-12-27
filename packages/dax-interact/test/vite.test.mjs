@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
 import { build, createServer, preview } from "vite";
 import { installPacked } from "./packed.mjs";
+import { DaxClient } from "dax-interact";
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "dax-vite-"));
@@ -23,6 +25,132 @@ function assertRewrite(result) {
   assert.equal(result.dax, 'EVALUATE ROW("Count", 7)', JSON.stringify(result));
   assert.deepEqual(result.appliedStrategy.boundParameters, ["Count"]);
 }
+
+test("configured Vite imports follow CLI settings, live diagnostics and safe defaults", { timeout: 120000 }, async t => {
+  const project = fixture(t);
+  const { daxPlugin } = await import(pathToFileURL(join(project, "node_modules", "dax-interact", "dist", "build.js")));
+  const root = join(project, "app");
+  mkdirSync(root);
+  const file = join(root, "count.dax"), config = join(project, "dax-interact.config.json");
+  const schema = join(project, "model.json");
+  const model = { tables: [{ name: "T" }], columns: [{ table: "T", name: "Id", dataType: "int64" }],
+    measures: [{ table: "T", name: "Sales" }], relationships: [] };
+  const dax = 'EVALUATE ROW("N", @Count)';
+  const settings = value => ({ parameters: { Count: { kind: "scalar", column: { table: "T", column: "Id" }, default: value } } });
+  const bindings = { sales: { groupingKeys: [], highlightOutputs: [{ name: "N" }] } };
+  const projectConfig = value => JSON.stringify({
+    strict: true, include: ["app/*.dax"], models: { sales: { schema: "model.json" } },
+    queries: {
+      "app/*.dax": { model: "sales" },
+      "app/count.dax": settings(value),
+      "app/required.dax": { parameters: { Count: { kind: "scalar", onEmpty: "error" } } },
+      "app/bound.dax": { bindings, parameters: { Count: { kind: "scalar", default: 7 } } },
+    },
+  });
+  writeFileSync(config, '{"unknownKey":true}');
+  writeFileSync(schema, JSON.stringify(model));
+  writeFileSync(file, dax);
+  writeFileSync(join(root, "required.dax"), dax);
+  writeFileSync(join(root, "bound.dax"), 'EVALUATE ROW("N", [Sales]+@Count)');
+  writeFileSync(join(root, "index.html"), `<script type="module">
+    import query from "./count.dax?interact";
+    import raw from "./count.dax?raw";
+    import required from "./required.dax?interact";
+    import bound from "./bound.dax?interact";
+    window.queries = { query, raw, required, bound };
+  </script>`);
+  // Keep consecutive error/fix writes outside the file watcher's 50 ms coalescing window.
+  const options = () => ({ root, logLevel: "silent", plugins: [daxPlugin()],
+    server: { port: 0, watch: { awaitWriteFinish: { stabilityThreshold: 100, pollInterval: 20 } } } });
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const client = new DaxClient({ schema: model });
+  t.after(() => client.dispose());
+  const expectDax = async expected => {
+    await page.waitForFunction(dax => window.queries?.query.defaultDax === dax, expected, { timeout: 10000 });
+    assert.equal(await page.locator("vite-error-overlay").count(), 0);
+    return page.evaluate(() => window.queries);
+  };
+  const overlay = async code => {
+    await page.waitForFunction(code => document.querySelector("vite-error-overlay")?.shadowRoot.textContent.includes(code),
+      code, { timeout: 10000 });
+    return page.locator("vite-error-overlay").evaluate(el => el.shadowRoot.textContent);
+  };
+  const dev = await (await createServer(options())).listen();
+  try {
+    await page.goto(dev.resolvedUrls.local[0]);
+    assert.match(await overlay("unknownKey"), /dax-interact\.config\.json/);
+    writeFileSync(config, projectConfig(7));
+    const { query, raw, required, bound } = await expectDax('EVALUATE ROW("N", 7)');
+    assert.equal(raw, dax);
+    assert.deepEqual(query, { dax, ...settings(7), defaultDax: (await client.rewrite({ dax, ...settings(7) })).dax });
+    assert.deepEqual(bound.bindings, bindings);
+    assert.ok(!("defaultDax" in bound));
+    assert.ok(!("defaultDax" in required));
+    assert.equal((await client.rewrite(required)).status, "refused");
+    assert.equal((await client.rewrite(required, { parameters: { Count: 9 } })).dax, 'EVALUATE ROW("N", 9)');
+    writeFileSync(join(root, "consumer.ts"), `
+      import { daxPlugin } from "dax-interact/build";
+      import query, { type Parameters } from "./count.dax?interact";
+      import bound from "./bound.dax?interact";
+      const plugin = daxPlugin();
+      const input: Parameters = { Count: 42 };
+      const kind: "scalar" = query.parameters.Count.kind;
+      const output: "N" = bound.bindings.sales.highlightOutputs[0].name;
+      const ready: import("dax-interact").InteractiveQuery = bound;
+      // @ts-expect-error the configured scalar is numeric
+      const wrong: Parameters = { Count: "42" };
+      // @ts-expect-error no result-row contract
+      type Row = import("./count.dax?interact").Row;
+    `);
+    execFileSync(process.execPath, [fileURLToPath(import.meta.resolve("typescript/bin/tsc")),
+      "--strict", "--noEmit", "--module", "nodenext", "consumer.ts", "dax-interact.generated.d.ts"], { cwd: root, stdio: "inherit" });
+
+    const syntaxOnly = JSON.parse(projectConfig(7));
+    delete syntaxOnly.queries["app/*.dax"];
+    syntaxOnly.queries["app/bound.dax"].model = "sales";
+    syntaxOnly.strict = false;
+    writeFileSync(config, JSON.stringify(syntaxOnly));
+    await page.waitForFunction(() => window.queries && !("defaultDax" in window.queries.query), null, { timeout: 10000 });
+    writeFileSync(config, projectConfig(8));
+    await expectDax('EVALUATE ROW("N", 8)');
+    writeFileSync(file, 'EVALUATE\n ROW("N", @Bad)');
+    const diagnostic = await overlay("DAXR2020_UNBOUND_REQUIRED_PARAMETER");
+    assert.match(diagnostic, /count\.dax:2:11/);
+    assert.match(diagnostic, /Add a matching parameters entry/);
+    writeFileSync(file, dax.replace('"N"', '"New"'));
+    await expectDax('EVALUATE ROW("New", 8)');
+    writeFileSync(schema, JSON.stringify({ ...model, columns: [] }));
+    assert.match(await overlay("DAXR2021_BINDING"), /Check the binding against the model/);
+    writeFileSync(schema, JSON.stringify(model));
+    await page.locator("vite-error-overlay").waitFor({ state: "detached", timeout: 10000 });
+    await expectDax('EVALUATE ROW("New", 8)');
+  } finally {
+    await dev.close();
+  }
+
+  const unused = join(root, "unused.dax");
+  writeFileSync(unused, "EVALUATE @Missing");
+  await assert.rejects(build(options()), /DAXR2020_UNBOUND_REQUIRED_PARAMETER/);
+  writeFileSync(unused, "EVALUATE ROW(\"N\", 1)");
+  const custom = { parameters: { ...settings(10).parameters, Extra: { kind: "scalar", default: 1 } } };
+  writeFileSync(join(root, "override.json"), JSON.stringify(model));
+  writeFileSync(schema, JSON.stringify({ ...model, columns: [] }));
+  const overrides = { configs: { "count.dax": custom }, schema: "override.json" };
+  await assert.rejects(build({ ...options(), plugins: [daxPlugin(overrides)] }), /DAXR2022_UNUSED_PARAMETER/);
+  await build({ ...options(), plugins: [daxPlugin({ ...overrides, strict: false })] });
+  const prod = await preview({ root, preview: { port: 0 }, logLevel: "silent" });
+  try {
+    await page.goto(prod.resolvedUrls.local[0]);
+    const { query, raw } = await expectDax('EVALUATE ROW("New", 10)');
+    assert.equal(query.dax, raw);
+    assert.equal(raw, readFileSync(file, "utf8"));
+    assert.equal(readFileSync(config, "utf8"), projectConfig(8));
+  } finally {
+    await prod.close();
+  }
+});
 
 test("packed ESM works in Node, Vite pages and module workers without a plugin", { timeout: 120000 }, async t => {
   const originalEnv = process.env.NODE_ENV;

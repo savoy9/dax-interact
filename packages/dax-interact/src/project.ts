@@ -4,7 +4,16 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node
 import { publish } from "./schema-import.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 
-const configName = "dax-interact.config.json";
+export const configName = "dax-interact.config.json";
+
+export function read(path: string) {
+  try { return readFileSync(path, "utf8").replace(/^\uFEFF/, ""); }
+  catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT")
+      throw new Error(`File not found: ${path}`, { cause: error });
+    throw error;
+  }
+}
 
 export function initProject(engine: WasmEngine, args: string[]) {
   if (args.length && (args.length !== 1 || args[0] !== "--force"))
@@ -49,7 +58,7 @@ export interface ProjectQuery {
   config?: string;
 }
 
-function discover(start: string) {
+export function discover(start: string) {
   for (let dir = resolve(start); ; dir = dirname(dir)) {
     const path = join(dir, configName);
     if (lstatSync(path, { throwIfNoEntry: false })) return path;
@@ -115,7 +124,7 @@ export function resolveQueries(engine: WasmEngine, start: string, path?: string,
     result = queryPaths(path, hasConfig).map(path => ({ path, strict: false }));
   } else {
     const root = dirname(project);
-    const raw = readFileSync(project, "utf8").replace(/^\uFEFF/, "");
+    const raw = read(project);
     const paths = (file ? [path] : inventory(root)).map(p => {
       const child = relative(root, p);
       const name = child === ".." || child.startsWith(".." + sep) || isAbsolute(child) ? resolve(p) : child;
