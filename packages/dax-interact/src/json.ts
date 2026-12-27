@@ -132,8 +132,8 @@ function binding(b: Binding, mode: ConfigMode) {
   return { ...common, default: bindingDefault(b, width) };
 }
 
-function projectConfig({ parameters }: QueryConfig, mode: ConfigMode): QueryConfig {
-  return { parameters: parameters &&
+function projectConfig({ parameters, bindings, expectedOutputs }: QueryConfig, mode: ConfigMode): QueryConfig {
+  return { bindings, expectedOutputs, parameters: parameters &&
     Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b, mode) as Binding])) };
 }
 
@@ -217,5 +217,6 @@ export function refusedInput(request: InteractionRequest, query: QueryConfig): {
     input = { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters: values, config };
     parameters = query.parameters;
   }
-  return structuredClone(plainData({ input, parameters })) as { input: InteractionRequest } & QueryConfig;
+  const snapshot = plainData({ input, parameters, bindings: query.bindings, expectedOutputs: query.expectedOutputs });
+  return structuredClone(snapshot) as { input: InteractionRequest } & QueryConfig;
 }

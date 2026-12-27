@@ -433,6 +433,8 @@ impl Plan {
                 "tables": self.tables(e)
             }));
         }
+        self.register_highlights(projections);
+        self.validate_outputs(config, &columns, complete);
         let valid = self
             .state
             .diagnostics
@@ -443,7 +445,6 @@ impl Plan {
             .bindings
             .values()
             .any(|b| !b.is_null() && b["kind"] != "scalar");
-        self.register_highlights(projections);
         let single = valid && self.highlight_outputs.iter().any(|o| o.pair.is_some());
         if !single && let Some(expr) = self.evaluate.and_then(|e| self.ast.expr(e)) {
             self.diagnostic(

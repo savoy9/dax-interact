@@ -104,6 +104,14 @@
     "escapeHatch": "For a column-based threshold, compare the placeholder directly with a qualified column and review the new suggestion."
   },
   {
+    "code": "DAXR2025_QUERY_BINDING",
+    "severity": "error",
+    "cause": "A named query binding or checked-in output contract disagrees with the prepared projection.",
+    "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", 1)","config":{"bindings":{"total":{"groupingKeys":[],"highlightOutputs":[{"name":"N"}]}}}},
+    "fix": "Use outputColumns to identify grouping keys and rollup flags. Select recalculable measures or expressions, not constants. Use ordinals for duplicate names.",
+    "escapeHatch": "Omit bindings for filter-only use. If the projection changed intentionally, review the new outputColumns before replacing expectedOutputs."
+  },
+  {
     "code": "DAXR2030_SORT",
     "severity": "error",
     "cause": "The requested sort does not resolve to a unique sortable result and keys valid at the required stages.",

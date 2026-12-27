@@ -1,4 +1,4 @@
-import type { AddedOutputColumn, AppliedStrategy, OutputIdentity, OutputReference, QueryAnalysis } from "./contracts.js";
+import type { AddedOutputColumn, AppliedStrategy, HighlightSelection, OutputIdentity, OutputReference, QueryAnalysis } from "./contracts.js";
 
 type Column = { name: string };
 export interface HighlightTable<C extends Column = Column> {
@@ -48,11 +48,11 @@ export interface SelectedHighlightOptions<
   /** Pass result.addedOutputColumns from the rewrite, including for separate queries. */
   addedOutputColumns?: readonly AddedOutputColumn[];
   /** Prepared references from the request, optionally annotated with exact connector headers or positions. */
-  highlightOutputs?: readonly (OutputReference & { baseline?: Header; highlight?: Header; missing?: 0 | null })[];
+  highlightOutputs?: readonly (HighlightSelection & { baseline?: Header; highlight?: Header })[];
   /** Use final DAX positions only if the connector preserves projection order. */
   connectorMapping?: "name" | "ordinal";
   /** Include every proven key and flag, including rewrite-added grouping columns. Use [] only for a single-row KPI. */
-  groupingKeys?: readonly (Header | { baseline: Header; highlight: Header })[];
+  groupingKeys?: readonly (OutputReference | Header | { baseline: Header; highlight: Header })[];
 }
 
 export interface SelectedHighlightResult<T extends HighlightTable = HighlightTable> {
@@ -176,6 +176,15 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   if (pairs.length !== (paired ? measures.length : 0))
     throw new Error("Expected exactly the selected highlight pairs in result.addedOutputColumns for singleQuery only.");
   const header = connectorHeader(options, baseline, subset);
+  function resolve(ref: OutputReference, role: string) {
+    const name = ref.name === undefined ? undefined : outputKey(ref.name);
+    const matches = outputs.filter(o =>
+      (name === undefined || name === outputKey(o.name)) &&
+      (ref.ordinal === undefined || (complete && ref.ordinal === o.ordinal)));
+    if ((ref.name === undefined && ref.ordinal === undefined) || matches.length !== 1)
+      throw new Error(`Missing or ambiguous prepared ${role}. Supply a unique name or prepared ordinal.`);
+    return matches[0];
+  }
   const keys: number[] = [], sourceKeys: number[] = [];
   // Older analysis lost the original role of sort helpers. Require those keys unless ruled out.
   const proven: OutputIdentity[] = outputs.filter(o => o.role === "groupingKey" || o.role === "rollupFlag" ||
@@ -192,8 +201,14 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
     if (!Array.isArray(groupingKeys)) throw new Error("Supply groupingKeys as an array.");
     for (const key of groupingKeys) {
       const mapped = key !== null && typeof key === "object";
-      keys.push(column(mapped ? key.baseline : key));
-      if (subset) sourceKeys.push(source(mapped ? key.highlight : key));
+      if (mapped && "baseline" in key) {
+        keys.push(column(key.baseline));
+        if (subset) sourceKeys.push(source(key.highlight));
+      } else {
+        const ref = mapped ? header(resolve(key, "grouping key")) : key;
+        keys.push(column(ref));
+        if (subset) sourceKeys.push(source(ref));
+      }
     }
   } else if (!complete || analysis.groupingKeysComplete !== true || !proven.length) {
     throw new Error("Supply explicit groupingKeys when row identity is not proven.");
@@ -226,13 +241,7 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   const selected = new Set<OutputIdentity>();
   for (const ref of measures) {
     validateMissing(ref.missing);
-    const name = ref.name === undefined ? undefined : outputKey(ref.name);
-    const matches = outputs.filter(o =>
-      (name === undefined || name === outputKey(o.name)) &&
-      (ref.ordinal === undefined || (complete && ref.ordinal === o.ordinal)));
-    if ((ref.name === undefined && ref.ordinal === undefined) || matches.length !== 1)
-      throw new Error("Missing or ambiguous prepared highlight output. Supply a unique name or prepared ordinal.");
-    const output = matches[0];
+    const output = resolve(ref, "highlight output");
     if (selected.has(output)) throw new Error(`Repeated highlight output: ${output.name}.`);
     selected.add(output);
     targets.push(outputPosition(column, output, ref.baseline));

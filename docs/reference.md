@@ -48,7 +48,47 @@ Use `/` in project-relative patterns. `*` and `?` match within a path segment, `
 
 Settings apply in order: project defaults (`schema`, `strict`, `parameters`), matching `queries` globs, exact file entries, then explicit options. Each named model selects **one** schema instead of the default; no model is inferred from DAX and no execution routing is performed. Omit the schema for syntax-only analysis. Ordinary queries need no entry. Parameter maps combine by case-insensitive name, replacing the entire typed binding for an overridden name. Same-priority declarations may agree or set different fields, but cannot disagree on a model, strictness or binding.
 
-`--schema` overrides all selected schemas, `--strict` forces strictness on, and `--config` replaces the entire parameter configuration for one explicit file. CLI paths are relative to the working directory. In Node build tools, `await resolveProject(root, { strict, schema })` from `dax-interact/build` discovers upward from the supplied root (for example, a Vite root). Both overrides are optional; an explicit schema path is relative to `root`. Each result has an absolute `path`, optional absolute `schema`, `strict` and optional `config` (query configuration JSON text, preserving large numeric defaults). Resolution does not run analysis or load the schemas.
+`--schema` overrides all selected schemas, `--strict` forces strictness on, and `--config` replaces the entire query configuration (`parameters`, `bindings`, `expectedOutputs`) for one explicit file. CLI paths are relative to the working directory. In Node build tools, `await resolveProject(root, { strict, schema })` from `dax-interact/build` discovers upward from the supplied root (for example, a Vite root). Both overrides are optional; an explicit schema path is relative to `root`. Each result has an absolute `path`, optional absolute `schema`, `strict` and optional `config` (query configuration JSON text, preserving large numeric defaults). Resolution does not run analysis or load the schemas.
+
+### Named query bindings
+
+Use `bindings` on an exact `queries` path to describe uses of the [prepared outputs](#prepared-output-columns), not `@` parameters. For example, `detail.dax` might project `ID` and `Type` from `Account`, a `Sales` measure and a calculated `Ratio` using `SELECTCOLUMNS`. `total.dax` returns a single row. Neither file needs annotations.
+
+```json
+{
+  "schema": "models/sales.json",
+  "queries": {
+    "detail.dax": {
+      "bindings": {
+        "amounts": {
+          "componentIds": ["summary", "details"],
+          "groupingKeys": [{ "name": "ID" }],
+          "highlightOutputs": [{ "name": "Sales", "missing": 0 }]
+        },
+        "rates": {
+          "groupingKeys": [{ "ordinal": 0 }, { "name": "Type" }],
+          "highlightOutputs": [{ "name": "Ratio", "ordinal": 3, "missing": null }]
+        }
+      }
+    },
+    "total.dax": {
+      "bindings": {
+        "grandTotal": {
+          "componentIds": ["summary"],
+          "groupingKeys": [],
+          "highlightOutputs": [{ "name": "Total" }]
+        }
+      }
+    }
+  }
+}
+```
+
+Binding IDs are case-sensitive and unique within a project. Optional `componentIds` record associations only: `summary` uses two queries, and `amounts` serves two components. Matching names never imply an association. Interaction Manager owns routing. Filter-only queries need no binding.
+
+Use explicit prepared references, not connector headers, strings or `all` shorthand. Names match case-insensitively; use a zero-based ordinal to disambiguate, and supply both to check both. Include all known grouping keys (even sort helpers marked `isGroupingKey`) and rollup flags. Direct columns can supply additional identity; `[]` asserts a single row. The host must still check uniqueness in actual results. Select at least one distinct recalculable measure or expression. `missing` is `null` (default) or `0` for absent groups only. A binding never implicitly activates or selects highlights.
+
+**Pin a projection (optional).** Run `dax-interact check detail.dax --json` with the intended schema. When `analysis.outputColumnsComplete` is true, copy the first result's `analysis.outputColumns` array into `queries["detail.dax"].expectedOutputs`, alongside `bindings`. This exact snapshot also works without bindings. It guards order, names, qualifiers, roles, known types and lineage, including a different source measure behind an unchanged alias. It cannot detect changes that leave the metadata identical. `check` reports `DAXR2025_QUERY_BINDING` for drift, incomplete projections with expectations, or incompatible bindings, and never rewrites the contract. Review intentional changes before replacing the array.
 
 ### Explain a diagnostic
 

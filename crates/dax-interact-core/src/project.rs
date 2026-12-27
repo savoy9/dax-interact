@@ -49,6 +49,10 @@ struct Settings {
     strict: Option<bool>,
     #[serde(default)]
     parameters: Parameters,
+    #[serde(default, deserialize_with = "present")]
+    bindings: Option<Value>,
+    #[serde(rename = "expectedOutputs", default, deserialize_with = "present")]
+    expected_outputs: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -195,6 +199,10 @@ struct Selector {
 }
 
 impl Selector {
+    fn is_glob(&self) -> bool {
+        self.pattern.as_str().contains(['*', '?', '['])
+    }
+
     fn new(source: &str) -> Result<Self, String> {
         let path = source.strip_prefix("./").unwrap_or(source);
         if path.contains('\\')
@@ -222,6 +230,8 @@ struct Layer<'a> {
     model: Option<&'a str>,
     strict: Option<bool>,
     parameters: BTreeMap<String, (&'a str, &'a Value)>,
+    bindings: BTreeMap<&'a str, &'a Value>,
+    expected_outputs: Option<&'a Value>,
 }
 
 impl<'a> Layer<'a> {
@@ -252,6 +262,18 @@ impl<'a> Layer<'a> {
             {
                 return Err(conflict(&format!("parameter @{name}")));
             }
+        }
+        if let Some(bindings) = other.bindings.as_ref().and_then(Value::as_object) {
+            self.bindings
+                .extend(bindings.iter().map(|(k, v)| (k.as_str(), v)));
+        }
+        if let Some(expected) = &other.expected_outputs
+            && self
+                .expected_outputs
+                .replace(expected)
+                .is_some_and(|previous| previous != expected)
+        {
+            return Err(conflict("expectedOutputs"));
         }
         Ok(())
     }
@@ -309,6 +331,7 @@ pub fn resolve_project(
         .map(|(k, v)| (key(k), (k.as_str(), v)))
         .collect();
     let mut rules = Vec::new();
+    let mut binding_ids = BTreeSet::new();
     for (source, settings) in project.queries {
         if let Some(name) = &settings.model
             && !project.models.contains_key(name)
@@ -316,7 +339,28 @@ pub fn resolve_project(
             return Err(format!("{source}: unknown model '{name}'."));
         }
         validate_parameters(&source, &settings.parameters)?;
-        rules.push((Selector::new(&source)?, settings));
+        let selector = Selector::new(&source)?;
+        if selector.is_glob()
+            && (settings.bindings.is_some() || settings.expected_outputs.is_some())
+        {
+            return Err(format!(
+                "{source}: bindings and expectedOutputs require an exact query path."
+            ));
+        }
+        if let Some(bindings) = &settings.bindings {
+            contracts::validate_contract(bindings, "queryBindings")
+                .map_err(|e| format!("{source}: {e}"))?;
+            for id in bindings.as_object().unwrap().keys() {
+                if !binding_ids.insert(id.clone()) {
+                    return Err(format!("{source}: duplicate query binding ID '{id}'."));
+                }
+            }
+        }
+        if let Some(expected) = &settings.expected_outputs {
+            contracts::validate_contract(expected, "[]expectedOutput")
+                .map_err(|e| format!("{source}: {e}"))?;
+        }
+        rules.push((selector, settings));
     }
     let options = MatchOptions {
         case_sensitive: !windows,
@@ -339,7 +383,7 @@ pub fn resolve_project(
         for (selector, settings) in &mut rules {
             if selector.matches(path, options) {
                 let source = selector.pattern.as_str();
-                let layer = if source.contains(['*', '?', '[']) {
+                let layer = if selector.is_glob() {
                     &mut group
                 } else {
                     &mut exact
@@ -355,14 +399,22 @@ pub fn resolve_project(
         let mut parameters = defaults.clone();
         parameters.extend(group.parameters);
         parameters.extend(exact.parameters);
+        let mut config = json!({});
+        if !parameters.is_empty() {
+            let bindings: BTreeMap<_, _> = parameters.into_values().collect();
+            config["parameters"] = json!(bindings);
+        }
+        if !exact.bindings.is_empty() {
+            config["bindings"] = json!(exact.bindings);
+        }
+        if let Some(expected) = exact.expected_outputs {
+            config["expectedOutputs"] = expected.clone();
+        }
         result.push(ProjectQuery {
             path: path.clone(),
             schema: schema.cloned(),
             strict: exact.strict.or(group.strict).unwrap_or(project.strict),
-            config: (!parameters.is_empty()).then(|| {
-                let bindings: BTreeMap<_, _> = parameters.into_values().collect();
-                json!({ "parameters": bindings }).to_string()
-            }),
+            config: (!config.as_object().unwrap().is_empty()).then(|| config.to_string()),
         });
     }
     if !explicit_file {
@@ -412,6 +464,32 @@ mod tests {
             })
         );
         assert!(result[2].strict);
+    }
+
+    #[test]
+    fn named_uses_are_explicit_and_specific_to_one_template() {
+        let binding = json!({"groupingKeys":[],"highlightOutputs":[{"name":"Sales"}]});
+        let check = |queries: Value| {
+            resolve_project(
+                &json!({"queries":queries}).to_string(),
+                &["a.dax".into(), "b.dax".into()],
+                false,
+                false,
+            )
+        };
+        for invalid in [
+            json!({"*.dax":{"bindings":{"detail":binding}}}),
+            json!({"a.dax":{"bindings":{"same":binding}},"b.dax":{"bindings":{"same":binding}}}),
+            json!({"a.dax":{"bindings":{" ":binding}}}),
+            json!({"a.dax":{"bindings":{"detail":{"groupingKeys":[]}}}}),
+            json!({"a.dax":{"bindings":{"detail":{"groupingKeys":[],"highlightOutputs":[]}}}}),
+            json!({"a.dax":{"bindings":{"detail":{"groupingKeys":[],"highlightOutputs":"all"}}}}),
+            json!({"a.dax":{"bindings":{"detail":{"groupingKeys":[],"highlightOutputs":[{"name":"*"}]}}}}),
+            json!({"a.dax":{"bindings":{"detail":{"groupingKeys":[],"highlightOutputs":[{"name":"Sales","missing":1}]}}}}),
+            json!({"a.dax":{"bindings":{"detail":{"groupingKeys":[],"highlightOutputs":[{"name":"Sales"}],"route":"other"}}}}),
+        ] {
+            assert!(check(invalid.clone()).is_err(), "{invalid}");
+        }
     }
 
     #[test]

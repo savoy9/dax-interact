@@ -224,6 +224,24 @@ EVALUATE ROW("N", @N)
 
 **Escape hatch:** For a column-based threshold, compare the placeholder directly with a qualified column and review the new suggestion.
 
+## DAXR2025_QUERY_BINDING
+
+**Severity:** error
+
+A named query binding or checked-in output contract disagrees with the prepared projection.
+
+**Example** (`check`)
+
+```dax
+EVALUATE ROW("N", 1)
+```
+
+`config`: `{"bindings":{"total":{"groupingKeys":[],"highlightOutputs":[{"name":"N"}]}}}`
+
+**Fix:** Use outputColumns to identify grouping keys and rollup flags. Select recalculable measures or expressions, not constants. Use ordinals for duplicate names.
+
+**Escape hatch:** Omit bindings for filter-only use. If the projection changed intentionally, review the new outputColumns before replacing expectedOutputs.
+
 ## DAXR2030_SORT
 
 **Severity:** error

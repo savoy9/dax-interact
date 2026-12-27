@@ -287,6 +287,15 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
     if kind == "json" {
         return Ok(());
     }
+    if kind == "queryBindings" {
+        for (id, binding) in v.as_object().ok_or("Expected a bindings object.")? {
+            if id.trim().is_empty() {
+                return Err("Expected a nonempty query binding ID.".into());
+            }
+            validate_query_binding(binding).map_err(|e| format!("Binding '{id}': {e}"))?;
+        }
+        return Ok(());
+    }
     if let Some(item) = kind.strip_prefix("[]") {
         for x in v.as_array().ok_or_else(|| format!("Expected {kind}."))? {
             if !x.is_null() {
@@ -311,10 +320,19 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
             "explain:bool filters:[]predicate highlights:[]predicate highlightOutputs:[]outputRef highlightMode:str baselineCached:bool orderBy:[]sort startAt:cursor parameters:map config:config"
         }
         "outputRef" => "name:str ordinal:int",
+        "selectedOutput" => "name:str ordinal:int missing:json",
+        "queryBinding" => {
+            "componentIds:[]str groupingKeys:[]outputRef highlightOutputs:[]selectedOutput"
+        }
+        "expectedOutput" => {
+            "name:str table:str ordinal:int role:str isGroupingKey:bool dataType:str lineage:lineage"
+        }
+        "lineage" => "kind:str source:source dependencies:[]source",
+        "source" => "kind:str table:str name:str",
         "slicer" => {
             "field:field key:field filters:[]predicate includeSelf:bool nonEmptyMeasure:measure search:str includeBlank:bool pageSize:int after:cursor"
         }
-        "config" => "parameters:bindings",
+        "config" => "parameters:bindings bindings:queryBindings expectedOutputs:[]expectedOutput",
         "field" => "table:str column:str dataType:str",
         "binding" => "kind:str column:field default:json onEmpty:str columns:[]field",
         "sort" => "alias:str column:field direction:str",
@@ -351,8 +369,44 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
                     .1
             }
         };
-        if !item.is_null() || matches!(ty, "bool" | "int") {
+        if !item.is_null() || matches!(ty, "bool" | "int" | "queryBindings" | "[]expectedOutput") {
             validate_contract(item, ty)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_query_binding(binding: &Value) -> Result<(), String> {
+    validate_contract(binding, "queryBinding")?;
+    if let Some(ids) = binding.get("componentIds") {
+        let mut seen = std::collections::HashSet::new();
+        for id in ids.as_array().ok_or("Expected a componentIds array.")? {
+            if !id.as_str().is_some_and(|s| !s.trim().is_empty()) || !seen.insert(id) {
+                return Err("Expected distinct nonempty component IDs.".into());
+            }
+        }
+    }
+    for field in ["groupingKeys", "highlightOutputs"] {
+        let refs = binding[field]
+            .as_array()
+            .ok_or_else(|| format!("Expected a {field} array."))?;
+        if field == "highlightOutputs" && refs.is_empty() {
+            return Err("Expected nonempty highlightOutputs.".into());
+        }
+        for reference in refs {
+            if reference.get("name").is_none() && reference.get("ordinal").is_none()
+                || reference
+                    .get("name")
+                    .is_some_and(|n| !n.as_str().is_some_and(|s| !s.trim().is_empty() && s != "*"))
+                || reference.get("ordinal").is_some_and(|n| !n.is_u64())
+            {
+                return Err(format!(
+                    "Expected an explicit name or zero-based ordinal in {field}."
+                ));
+            }
+            if !reference["missing"].is_null() && reference["missing"] != 0 {
+                return Err("Expected missing to be null or 0.".into());
+            }
         }
     }
     Ok(())
