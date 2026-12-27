@@ -197,6 +197,14 @@ fn view(name: &str, raw: &str, source: Source) -> Result<Value, String> {
                             return Err(format!("Duplicate field '{k}'."));
                         }
                     }
+                    if source == Source::Connector
+                        && let Some(missing) = headers.iter().find(|k| !fields.contains_key(*k))
+                    {
+                        return Err(format!(
+                            "Row {}: missing advertised field '{missing}'.",
+                            index + 1
+                        ));
+                    }
                 }
                 _ => return Err("Expected an object or a full row matching result columns.".into()),
             }

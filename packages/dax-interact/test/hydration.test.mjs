@@ -237,16 +237,22 @@ test("a local refresh upgrades an in-flight best-effort load before publication"
 test("connector success status and omitted relationship flags are valid, but null flags and HTTP failures are not", async t => {
   const source = connector("Date"), errors = [];
   const relationship = { FromTable: "T", FromColumn: "D", ToTable: "T", ToColumn: "D" };
+  const columns = Object.keys(relationship).map(name => ({ name: `[${name}]` }));
   let status = 200;
   const client = visual(t, new SharedSchemaProvider(), "A", {
     async executeQuery(query) {
       const { table } = await source.executeQuery(query);
-      return { status, table: query.includes("RELATIONSHIPS") ? [relationship] : table };
+      return { status, table: query.includes("RELATIONSHIPS") ? { columns, rows: [relationship] } : table };
     },
   }, { onSchemaError: e => errors.push(e) });
   await client.hydrateInBackground();
   const before = client.exportSchemaJson();
   assert.equal(JSON.parse(before).relationships[0].isActive, true);
+  columns.push({ name: "[IsActive]" });
+  await client.refreshSchema();
+  assert.match(errors.pop().message, /missing advertised field 'isactive'/i);
+  assert.equal(client.exportSchemaJson(), before);
+  columns.pop();
   for (const key of ["IsActive", "FromCardinality", "ToCardinality", "CrossFilteringBehavior", "CrossFilterBehavior"]) {
     relationship[key] = null;
     await client.refreshSchema();
