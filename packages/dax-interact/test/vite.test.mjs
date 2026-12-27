@@ -9,6 +9,43 @@ import { chromium } from "playwright-core";
 import { build, createLogger, createServer, preview } from "vite";
 import { installPacked } from "./packed.mjs";
 import { DaxClient } from "dax-interact";
+import { daxPlugin } from "dax-interact/build";
+
+function buildProject(t, config, entry) {
+  const root = mkdtempSync(join(tmpdir(), "dax-project-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "dax-interact.config.json"), config);
+  writeFileSync(join(root, "entry.js"), entry);
+  return { root, async load() {
+    await build({ root, logLevel: "silent", plugins: [daxPlugin()],
+      build: { lib: { entry: join(root, "entry.js"), formats: ["es"], fileName: () => "entry.mjs" } } });
+    return import(pathToFileURL(join(root, "dist", "entry.mjs")));
+  } };
+}
+
+test("interactive imports reject overflowing defaults instead of emitting null", async t => {
+  const { root, load } = buildProject(t,
+    '{"queries":{"count.dax":{"parameters":{"Count":{"kind":"scalar","default":1e400}}}}}',
+    'export { default } from "./count.dax?interact";');
+  writeFileSync(join(root, "count.dax"), 'EVALUATE ROW("N", @Count)');
+  await assert.rejects(load(), /count\.dax.*non-finite/);
+});
+
+test("selected aliases of an excluded query retain distinct configurations", async t => {
+  const settings = value => ({ parameters: { Count: { kind: "scalar", default: value } } });
+  const { root, load } = buildProject(t, JSON.stringify({
+    include: ["first/*.dax", "second/*.dax"],
+    queries: { "first/count.dax": settings(7), "second/count.dax": settings(9) },
+  }), `export { default as first } from "./first/count.dax?interact";
+       export { default as second } from "./second/count.dax?interact";`);
+  const target = join(root, "target");
+  mkdirSync(target);
+  writeFileSync(join(target, "count.dax"), 'EVALUATE ROW("N", @Count)');
+  for (const name of ["first", "second"]) symlinkSync(target, join(root, name), "junction");
+  const { first, second } = await load();
+  assert.equal(first.parameters.Count.default, 7);
+  assert.equal(second.parameters.Count.default, 9);
+});
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "dax-vite-"));
@@ -36,7 +73,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
   const model = { tables: [{ name: "T" }], columns: [{ table: "T", name: "Id", dataType: "int64" }, { table: "T", name: "Mixed" }],
     measures: [{ table: "T", name: "Sales" }], relationships: [] };
   const dax = 'EVALUATE ROW("N", @Count)';
-  const settings = value => ({ parameters: { Count: { kind: "scalar", column: { table: "T", column: "Id" }, default: value } } });
+  const settings = value => ({ parameters: { Count: { kind: "scalar", column: { table: "T", column: "Id", dataType: "string" }, default: value } } });
   const bindings = { sales: { groupingKeys: [], highlightOutputs: [{ name: "N" }] } };
   const projectConfig = value => JSON.stringify({
     strict: true, include: ["app/*.dax"], models: { sales: { schema: "model.json" } },
@@ -69,7 +106,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
     window.queries = { query, raw, required, bound };
   </script>`);
   // Keep consecutive error/fix writes outside the file watcher's 50 ms coalescing window.
-  const options = () => ({ root, logLevel: "silent", plugins: [daxPlugin()],
+  const options = () => ({ root, logLevel: "silent", assetsInclude: ["**/*.dax"], plugins: [daxPlugin()],
     server: { port: 0, watch: { awaitWriteFinish: { stabilityThreshold: 100, pollInterval: 20 } } } });
   const browser = await chromium.launch({ channel: "chrome" });
   t.after(() => browser.close());
@@ -110,6 +147,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       import bound from "./bound.dax?interact";
       const plugin = daxPlugin();
       const input: Parameters = { Count: 42 };
+      const fromModel: Parameters = { Count: query.parameters.Count.default };
       const clear: Parameters = { Count: null };
       const mixed: Filters = { Count: 1, Mixed: filters.parameters.Mixed.default };
       const tuples: Filters = { Count: 1, Ids: filters.parameters.Ids.default };
