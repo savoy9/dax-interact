@@ -49,8 +49,8 @@ function buildProject(t, config, entry) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, "dax-interact.config.json"), config);
   writeFileSync(join(root, "entry.js"), entry);
-  return { root, async load() {
-    await build({ root, logLevel: "silent", plugins: [daxPlugin()],
+  return { root, async load(alias) {
+    await build({ root, logLevel: "silent", plugins: [daxPlugin()], resolve: { alias },
       build: { lib: { entry: join(root, "entry.js"), formats: ["es"], fileName: () => "entry.mjs" } } });
     return import(pathToFileURL(join(root, "dist", "entry.mjs")));
   } };
@@ -83,6 +83,31 @@ test("selected aliases of an excluded query retain distinct configurations", asy
   assert.equal(first.parameters.Count.default, 7);
   assert.equal(second.parameters.Count.default, 9);
 });
+
+for (const selected of [true, false]) {
+  test(`Vite alias keeps the symlink settings with a ${selected ? "selected" : "non-selected"} target`, async t => {
+    const settings = value => ({ parameters: { Count: { kind: "scalar", default: value } } });
+    const { root, load } = buildProject(t, JSON.stringify({
+      include: selected ? ["first/*.dax", "target/*.dax"] : ["first/*.dax"],
+      queries: { "first/count.dax": settings(7), ...(selected ? { "target/count.dax": settings(9) } : {}) },
+    }), `export { default as alias } from "@q/count.dax?interact";
+         export { default as relative } from "./first/count.dax?interact";
+         export { default as rooted } from "/first/count.dax?interact";
+         export { default as raw } from "@q/count.dax?raw";
+         ${selected ? 'export { default as target } from "./target/count.dax?interact";' : ""}`);
+    const target = join(root, "target"), link = join(root, "first");
+    const dax = 'EVALUATE ROW("N", @Count)';
+    mkdirSync(target);
+    writeFileSync(join(target, "count.dax"), dax);
+    symlinkSync(target, link, "junction");
+    const result = await load({ "@q": link });
+    assert.equal(result.alias.parameters.Count.default, 7);
+    assert.deepEqual(result.relative, result.alias);
+    assert.deepEqual(result.rooted, result.alias);
+    assert.equal(result.raw, dax);
+    if (selected) assert.equal(result.target.parameters.Count.default, 9);
+  });
+}
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), "dax-vite-"));

@@ -248,7 +248,8 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       const file = interactiveImport.exec(source)?.[1];
       if (!file) return;
       // Vite normally resolves symlinks to their target, but each selected path has its own settings.
-      const path = file.startsWith("/") ? resolve(root, "." + file)
+      const path = isAbsolute(file) && artifacts.has(key(file)) ? file
+        : file.startsWith("/") ? resolve(root, "." + file)
         : importer && /^\.\.?\//.test(file) ? resolve(dirname(importer), file) : undefined;
       const selected = path && artifacts.get(key(path));
       if (selected) return selected.input.path.replaceAll(sep, "/") + "?interact";
