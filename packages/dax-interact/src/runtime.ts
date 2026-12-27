@@ -180,7 +180,8 @@ export class DaxClient {
   private readonly local?: SchemaEntry;
   private readonly shared?: ClientOptions["sharedSchema"];
   private readonly observed = new WeakMap<Promise<void>, Promise<void>>();
-  private readonly reported = new WeakSet<Promise<void> | SchemaEntry>();
+  private readonly failed = new WeakSet<Promise<void>>();
+  private readonly invalidated = new WeakSet<SchemaEntry>();
   private readonly lifetime = new AbortController();
   private planVersion?: symbol;
   private disposed = false;
@@ -257,11 +258,11 @@ export class DaxClient {
     return done;
   }
 
-  private reportSchemaError(wait: Promise<void> | SchemaEntry, error: unknown) {
-    if (!this.disposed && !this.reported.has(wait)) {
-      this.reported.add(wait);
-      notify(this.options.onSchemaError, error);
-    }
+  private reportInvalidation(entry: SchemaEntry, wait?: Promise<void>) {
+    // A refresh and warm reads can observe the same abort. A failed wait already reported its own error.
+    if (this.disposed || this.invalidated.has(entry) || (wait && this.failed.has(wait))) return;
+    this.invalidated.add(entry);
+    notify(this.options.onSchemaError, entry.controller.signal.reason);
   }
 
   private waitForSchema(entry: SchemaEntry, mode: "read" | "hydrate" | "refresh") {
@@ -285,10 +286,15 @@ export class DaxClient {
       this.lifetime.signal.addEventListener("abort", finish, { once: true });
       void flight.then(() => {
         const { signal } = entry.controller;
-        if (signal.aborted) this.reportSchemaError(done, signal.reason);
+        if (signal.aborted) this.reportInvalidation(entry, done);
         finish();
       }, error => {
-        this.reportSchemaError(done, error);
+        const { signal } = entry.controller;
+        if (signal.aborted && error === signal.reason) this.reportInvalidation(entry, done);
+        else if (!this.disposed) {
+          this.failed.add(done);
+          notify(this.options.onSchemaError, error);
+        }
         finish();
       });
     });
@@ -301,7 +307,7 @@ export class DaxClient {
     const signal = entry.controller.signal;
     let awaitingFlight = !!wait;
     const invalidated = () => {
-      if (!awaitingFlight) this.reportSchemaError(wait ?? entry, signal.reason);
+      if (!awaitingFlight) this.reportInvalidation(entry, wait);
     };
     try {
       // Pending flights report their own rejection. Watch the rest of the boot wait directly.
@@ -328,7 +334,7 @@ export class DaxClient {
       await this.ready(timing, entry, wait);
       this.checkOpen();
       if (entry.controller.signal.aborted) {
-        this.reportSchemaError(wait ?? entry, entry.controller.signal.reason);
+        this.reportInvalidation(entry, wait);
         this.checkOpen();
       }
       if (this.planVersion !== entry.version) {
