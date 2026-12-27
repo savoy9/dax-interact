@@ -411,6 +411,30 @@ fn date_keys(query: &str) -> Vec<NaiveDate> {
 const ROLLING: &str = "VAR CurrentDay = [AsOfDay] RETURN CALCULATE([Amount], DATESINPERIOD('T'[D], CurrentDay, -3, DAY))";
 
 #[test]
+fn rolling_window_respects_ignored_projection_inside_parentheses() {
+    let projection = r#"SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= TODAY()), "AsOfDay", 'T'[D])"#;
+    let query = format!(
+        "DEFINE VAR DayKeys = (/* @dax-interact: ignore-filters */ {projection})\nEVALUATE ADDCOLUMNS(DayKeys, \"Rolling\", {ROLLING})"
+    );
+    for request in [
+        json!({"filters":[since_january()]}),
+        json!({"highlights":[since_january()], "highlightMode":"dualQuery"}),
+    ] {
+        let result = run_rewrite(&query, &request, None);
+        let output = if request["highlights"].is_array() {
+            assert_eq!(query, result["dax"]);
+            &result["highlightDax"]
+        } else {
+            &result["dax"]
+        };
+        assert!(
+            output.as_str().is_some_and(|dax| dax.contains(projection)),
+            "{result}"
+        );
+    }
+}
+
+#[test]
 fn rolling_window_restricts_only_the_enumerated_dates() {
     let mut model = date_model();
     model["measures"] = json!([{ "table": "T", "name": "Amount" }]);

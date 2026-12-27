@@ -1028,8 +1028,11 @@ impl Plan {
             return Some(id);
         }
         let v = self.resolve_variable(id, true)?;
-        (self.variable_hint(v).is_empty() && self.visible_uses(v) == [id])
-            .then(|| self.ast.unwrap(v.expression))
+        let projection = self.ast.unwrap(v.expression);
+        (self.variable_hint(v).is_empty()
+            && self.hint(projection).is_empty()
+            && self.visible_uses(v) == [id])
+        .then_some(projection)
     }
 
     fn only_filter_uses(&self, v: Variable) -> bool {
