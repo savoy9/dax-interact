@@ -88,9 +88,11 @@ export interface ClientOptions {
   onSchemaError?: (error: unknown) => void;
 }
 
+const missingConnector = () => new Error("Schema hydration requires executeQuery.");
+
 async function loadSchema(options: ClientOptions, invalidated: AbortSignal, localEngine?: () => Promise<WasmEngine>) {
   const { executeQuery, timeoutMs = 10000, caseSensitive = false, collation } = options;
-  if (!executeQuery) throw new Error("Schema hydration requires executeQuery.");
+  if (!executeQuery) throw missingConnector();
   const timeout = new AbortController();
   const signal = AbortSignal.any([invalidated, timeout.signal]);
   const timer = setTimeout(() => timeout.abort(new Error("INFO.VIEW timed out.")), timeoutMs);
@@ -246,10 +248,13 @@ export class DaxClient {
     if (entry.json && mode !== "refresh") return;
     if (mode === "read" && !entry.pending &&
         (!this.shared || this.shared.provider[coolingDown](this.shared.scope))) return;
-    const flight = entry.load(signal => loadSchema(this.options, signal, this.shared ? undefined : async () => {
+    const load = (signal: AbortSignal) => loadSchema(this.options, signal, this.shared ? undefined : async () => {
       await this.preload();
       return this.bridge!;
-    }));
+    });
+    // A missing connector is a client configuration error, not a failure of the scope.
+    const flight = entry.pending ?? (this.shared && !this.options.executeQuery
+      ? Promise.reject(missingConnector()) : entry.load(load));
     let done = this.observed.get(flight);
     if (!done) {
       done = new Promise<void>(resolve => {

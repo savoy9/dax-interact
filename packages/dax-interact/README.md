@@ -129,7 +129,7 @@ grid.dispose();
 provider.invalidate(scope);
 ```
 
-Construction, `preload()` and eligible no-interaction rewrites never fetch metadata. With `sharedSchema`, the first engine operation or `hydrateInBackground()` loads the four views. Concurrent consumers join that load. The initiator supplies the connector, timeout and model settings, so keep them consistent within a scope. Only validated schema JSON is shared, never engines, prepared queries, analysis or query results. `schema` and `fromCachedSchema` are local alternatives, not ways to seed the provider.
+Construction, `preload()` and eligible no-interaction rewrites never fetch metadata. With `sharedSchema`, the first engine operation or `hydrateInBackground()` loads the four views. Concurrent consumers join that load. The initiator supplies the connector, timeout and model settings, so keep them consistent within a scope. Clients without `executeQuery` can join an existing load or use a snapshot; trying to start a load reports a local configuration error without delaying peers. Only validated schema JSON is shared, never engines, prepared queries, analysis or query results. `schema` and `fromCachedSchema` are local alternatives, not ways to seed the provider.
 
 The provider retains at most `maxEntries` successful snapshots in memory (default 16, least recently used first for eviction). `size` counts retained snapshots; active calls can finish with an evicted snapshot. `exportSchemaJson()` reads the retained snapshot without fetching and returns `null` on a miss. Disposing a client releases its plans and stops its waits, not the provider's load or other clients. No persistent storage or prefetch is involved.
 

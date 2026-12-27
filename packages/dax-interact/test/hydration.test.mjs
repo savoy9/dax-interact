@@ -59,6 +59,23 @@ test("only engine use loads metadata, coalescing concurrent clients and reusing 
   assert.equal(other.calls.length, 0);
 });
 
+test("a missing connector cannot fail a configured peer but can join its load or read its snapshot", async t => {
+  const provider = new SharedSchemaProvider(), source = connector("Date"), errors = [], peerErrors = [];
+  const reader = visual(t, provider, "A", {}, { onSchemaError: e => errors.push(e) });
+  const peer = visual(t, provider, "A", source, { onSchemaError: e => peerErrors.push(e) });
+  const [, configured, joined] = await Promise.all([
+    reader.hydrateInBackground(), peer.rewrite(dax, request), reader.rewrite(dax, request),
+  ]);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /requires executeQuery/);
+  assert.deepEqual(peerErrors, []);
+  assert.match(configured.dax, dateLiteral);
+  assert.match(joined.dax, dateLiteral);
+  assert.match((await reader.rewrite(dax, request)).dax, dateLiteral);
+  assert.equal(source.calls.length, 4);
+  assert.equal(errors.length, 1);
+});
+
 test("opaque scopes isolate model, permission, version and provider changes, even if options are mutated", async t => {
   const provider = new SharedSchemaProvider();
   const source = connector("Date"), other = connector("Text");
