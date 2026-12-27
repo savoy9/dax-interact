@@ -16,7 +16,9 @@ npx dax-interact bench query.dax --request request.json --iterations 1000
 
 Exit codes are 0 for success, 1 for incompatibility, strict warnings or refusal, and 2 for usage or input errors. `bench` measures prepared rewrites after 50 warm-ups. Node timings include the WASM JSON bridge and result decoding, not file I/O or query execution.
 
-For [project checks](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#project-configuration), put `dax-interact.config.json` at the project root and run `npx dax-interact check --json` from there or a subdirectory. The package ships `dax-interact/dax-interact.config.schema.json` for editors. Build scripts can `import { resolveProject } from "dax-interact/build"` and call `await resolveProject(root)` to get the same file selection and settings.
+Run [`npx dax-interact init`](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#initialize-a-project) at the project root to write `dax-interact.config.json` from local inputs. It lists queries, snapshots and Rayfin catalogs without assigning models or choosing highlight outputs. Existing settings are preserved unless you pass `--force`, which replaces the entire file.
+
+For [project checks](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#project-configuration), set the schema or per-query model, then run `npx dax-interact check --json` from the root or a subdirectory. The package ships `dax-interact/dax-interact.config.schema.json` for editors. Build scripts can `import { resolveProject } from "dax-interact/build"` and call `await resolveProject(root)` to get the same file selection and settings.
 
 Use `explain CODE --json` for the [diagnostic reference](https://github.com/savoy9/dax-interact/blob/main/docs/diagnostics.md) entry matching a diagnostic's `code`. A leftover `/*__FILTER_ARGUMENTS__*/` comment produces an informational notice, not a strict warning.
 

@@ -1,4 +1,4 @@
-# SpaceParts agent wiring: T1 Overview and Detail, T4 advanced interactions
+# SpaceParts agent wiring: T1 Overview and Detail, T2 highlights, T3 query churn, T4 advanced interactions
 
 Run from the repository root with Git, Node 22.18+, npm and the
 [Rust WASM build tools](../../packages/dax-interact/README.md#browser-worker-and-node-setup).
@@ -22,6 +22,92 @@ at seven requests each and four Detail steps at two each), with six `.dax`
 files changed in A and zero in B. These are smoke results, not agent pass rates.
 Dry-run also checks the reference manager's handling of overlapping batches;
 agent trials are not required to use its private modules or scheduling.
+
+## T2: cross-highlighting
+
+```powershell
+node benchmarks\agent-wiring-eval\run.mjs --task T2 --dry-run --out benchmarks\agent-wiring-eval\scorecard\T2
+node --test benchmarks\agent-wiring-eval\holdout\t2\grade.test.mjs
+```
+
+Both arms get the [same task](task-t2.md), an unwired Highlights view over
+the three original chart templates and the Rust test schema augmented with
+the three missing budget measures. The extra metadata matters: without a
+schema the SDK falls back to dual queries. This is a separate slice, not
+a requirement to redo T1 slicers, KPIs or Detail. Use `--driver PATH` in
+place of `--dry-run` for an agent trial.
+
+The hidden test clicks both bar sources, switches within and between them,
+toggles off each source and resets. It intercepts `chartModel.executeQuery`
+and checks the rendered series against the loader tables. The [offline
+verifier](verifier/README.md) checks the tables in baseline order against
+synthetic Group/Sales rows, including reordered, sparse and empty subsets.
+Only absent groups may use either zero or blank. The grader also matches
+the full DAX templates, including Trend bounds and all paired measures.
+
+With caching disabled, expect **42 vs 30 requests** over ten steps. Each
+active step has one baseline-only source and two recipients. A uses
+`createHighlightData` with two requests per recipient; B uses the packaged
+SDK's `auto` and `normalizeHighlightResult` with one paired request each.
+Initial and clear steps have three baseline requests in both arms. The
+Markdown card compares per-target counts. JSON retains `steps[].queries`
+in dispatch order with parallel `queryTargets`, `queryRoles` (`baseline`,
+`highlight` or `paired`), `requestHighlights` (whether the mock returned
+a subset only, checked against each DAX role) and `clientTtqMs` (action to mock dispatch), plus
+`charts` and per-target `fanOut`. Strategy labels describe observed DAX
+shapes, not a claim about API usage. Paired DAX carries both series; no
+extra replay query is synthesized. These are offline captures, not Fabric
+execution, performance measurements or live numerical parity.
+
+## T3: post-optimization query churn
+
+```powershell
+node benchmarks\agent-wiring-eval\run.mjs --task T3 --dry-run --out benchmarks\agent-wiring-eval\scorecard\T3
+node --test benchmarks\agent-wiring-eval\holdout\t3\grade.test.mjs
+```
+
+Each arm starts with a pre-wired app using its T1 and T2 stacks and one
+shared set of templates. Filter opens Overview and Detail. Highlight
+(`Highlight` checkbox or `#highlight`) shows the three charts with
+the retained slicers; the offline schema adds the Date dimension for Month.
+The holdout runs the 41 T1 steps, ten T2 steps and a separate 15-step
+sequence switching both ways with all slicers and a bar selected. It checks
+that selections and overlays clear, slicers persist and Month still skips
+Trend. Product Type highlights must intersect the retained slicer without
+changing the baseline, including an empty intersection. Highlight Reset
+must clear all slicers on dispatch and on return to Filter.
+T3 accepts either paired measures or aligned dual queries in either
+arm; standalone T2 continues to check its arm-specific strategies.
+
+1. **Baseline:** verify the fixtures and wired behavior. An invalid setup
+   is `INVALID` (`invalid: true`, `pass: null`), not a scored arm failure.
+2. **Untouched:** replace only `src/queries/trend.dax` with the same
+   [markerless Round-2 query](../../crates/dax-interact-core/tests/fixtures/04-round-2.dax)
+   in both arms, snapshot it, and measure survival without edits.
+3. **Repair:** give the clean post-swap checkout and [task](task-t3.md)
+   to the driver or deterministic dry-run, then repeat the checks. Only final edits
+   relative to that snapshot count. `filesModified`, `daxFilesModified`,
+   `locAdded`, `locRemoved` and `locDiff` (added plus removed) use Git
+   numstat with renames disabled, including new and deleted files. Binary
+   files count as files, not lines.
+
+Assume stable first-of-month bounds (August 2020 through July 2022
+inclusive), a complete Trend Date dimension and one Year Month per Month
+Start. The grader independently pins the 0..23 offsets, end bound, both
+groupings, natural left join, Sales/Budget/ReturnsPct/OTD projections and
+ascending Month Start. It matches whole dispatched queries, not just file
+contents or keywords. It allows interaction arguments on the measure
+table, join or individual measures, not the month grain. Synthetic display
+rows cover all 24 months. This checks the fixture contract, not arbitrary
+DAX equivalence, live numerical parity or performance.
+
+JSON keeps `baseline`, `untouched` and `repair` separately. Each has
+`filter`, `highlight` and `switch` results with `pass`, `errors` and
+`steps`, including partial traces on failures. The trial's `steps` also
+exposes the repair trace for replay, tagged by scenario and mode with
+interaction state, page, count, raw `queries`, `queryTargets`, `queryRoles`
+and `clientTtqMs` in dispatch order. An untouched failure does not fail a
+successful repair. Dry-run results describe the supplied wiring only.
 
 ## T4: advanced interactions and safety rails
 
@@ -62,8 +148,9 @@ worktree with dependencies installed. Have the script run the same agent with
 equal budgets in its working directory, supplying only `task.md` and
 `quickstart.md`. Leave edits there and exit zero when done. Use a fresh agent
 context restricted to that directory: worktrees isolate files and history,
-not processes or permissions. The hidden tests are copied in only after the
-driver and ordinary checks finish. Temporary worktrees are removed on exit.
+not processes or permissions. Hidden tests and captures are absent during
+the driver and ordinary checks; T3 removes them after each pre-driver
+scenario. Temporary worktrees are removed on exit.
 
 Arm B installs the packed ESM package with its Node CLI on `PATH`. The runner
 checks that Vite emitted the packaged WASM asset unchanged, runs the original app commands
