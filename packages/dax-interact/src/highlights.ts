@@ -237,6 +237,8 @@ function indexRows(table: HighlightTable, role: string, keys: number[], measures
       const value = row[i];
       if (value !== null && typeof value !== "string" && typeof value !== "boolean" && !Number.isFinite(value))
         throw new Error(`Expected a scalar key in ${role} row ${index}, column ${table.columns[i].name}.`);
+      if (Number.isInteger(value) && !Number.isSafeInteger(value))
+        throw new Error(`Unsafe integer grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact IDs as strings.`);
       return value;
     });
     const key = JSON.stringify(tuple);

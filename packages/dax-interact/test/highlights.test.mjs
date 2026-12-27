@@ -225,6 +225,29 @@ test("non-BLANK pairs cannot establish membership, even when all selected values
   assert.deepEqual(absent.highlighted.rows, [[1, 0, null, 4]]);
 });
 
+test("unsafe Int64 grouping keys throw on either side but exact strings distinguish adjacent IDs", () => {
+  const first = "9007199254740992", second = "9007199254740993";
+  const align = (baselineId, subsetId) => normalizeHighlightResult({
+    ...selected, appliedStrategy: dual.appliedStrategy,
+    table: { ...selected.table, rows: [[baselineId, 12, 3, 4]] },
+    highlightTable: { ...selected.table, rows: [[subsetId, 99, 5, 6]] },
+  });
+  assert.equal(Number(first), Number(second));
+  assert.throws(() => align(Number(first), Number(second)), /Unsafe integer.*baseline.*exact IDs as strings/);
+  assert.throws(() => align(first, Number(second)), /Unsafe integer.*highlight.*exact IDs as strings/);
+  assert.throws(() => align(-Number(first), second), /Unsafe integer.*baseline/);
+
+  const distinct = align(first, second);
+  assert.deepEqual(distinct.matched, [false]);
+  assert.deepEqual(distinct.highlighted.rows, [[first, 0, null, 4]]);
+  assert.deepEqual(distinct.extraSubsetRows, [0]);
+  for (const key of [first, second, Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, 1.5]) {
+    const match = align(key, key);
+    assert.deepEqual(match.matched, [true]);
+    assert.deepEqual(match.highlighted.rows, [[key, 99, 5, 4]]);
+  }
+});
+
 test("overrides must pair every proven key and rollup flag across reordered connector tables", () => {
   const total = { name: "Total" };
   const columns = [month, id, label, total, sales];
