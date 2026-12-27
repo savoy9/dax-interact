@@ -602,6 +602,11 @@ fn filter_reset_allexcept_checks_reversed_lookup_relationships() {
             "{result}"
         );
     }
+    schema["relationships"][0]["isActive"] = json!(false);
+    let activated = r#"EVALUATE ROW("N", CALCULATE(CALCULATE(COUNTROWS('Sales'), ALLEXCEPT('Sales', 'Sales'[Product Key], 'Sales'[Amount])), USERELATIONSHIP('Sales'[Product Key], 'Product'[Key])))"#;
+    let result = run_analyze(activated, None, Some(&schema));
+    assert!(!has_diag(&result, "DAXR1000_PARSE"), "{result}");
+    assert!(has_diag(&result, "DAXR3010_FILTER_RESET"), "{result}");
 }
 
 #[test]
@@ -750,6 +755,75 @@ fn filter_reset_allselected_in_an_ignored_filter_var_can_replace_selected_keys()
         assert!(!has_diag(&result, "DAXR1000_PARSE"), "{result}");
         assert_eq!(has_diag(&result, "DAXR3010_FILTER_RESET"), warn, "{result}");
     }
+}
+
+#[test]
+fn filter_reset_selected_nested_local_var_checks_its_own_placement() {
+    let local = "\n-- @dax-interact: ignore-filters\nVAR ks = ALLSELECTED('Account'[Key])";
+    let count = "CALCULATE(COUNTROWS('Account'), ks)";
+    let outside =
+        format!("DEFINE VAR n = VAR a = 1 {local} RETURN ROW(\"N\", {count})\nEVALUATE n");
+    let inside = format!("DEFINE VAR n = ROW(\"N\", {local} RETURN {count})\nEVALUATE n");
+    assert_selected_reset(&outside, Some(&schema_value()), true);
+    assert_selected_reset(&inside, Some(&schema_value()), false);
+}
+
+fn assert_selected_reset(query: &str, schema: Option<&Value>, warn: bool) {
+    let result = run_analyze(query, None, schema);
+    assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+    let selected = diagnostics(&result)
+        .iter()
+        .filter(|d| {
+            d["code"] == "DAXR3010_FILTER_RESET"
+                && span_slice(query, &d["span"]).starts_with("ALLSELECTED(")
+        })
+        .count();
+    let expected = if warn {
+        query.matches("ALLSELECTED(").count()
+    } else {
+        0
+    };
+    assert_eq!(selected, expected, "{query}: {result}");
+}
+
+#[test]
+fn filter_reset_selected_keepfilters_only_intersects_the_destination() {
+    for (table, warn) in [("Regions", true), ("Account", false)] {
+        let query = format!(
+            r#"EVALUATE ROW("N", CALCULATE(COUNTROWS('{table}'), KEEPFILTERS(TREATAS(ALLSELECTED('Account'[Key]), '{table}'[Key]))))"#
+        );
+        assert_selected_reset(&query, Some(&schema_value()), warn);
+    }
+}
+
+#[test]
+fn filter_reset_selected_iterators_still_see_a_wider_outer_shadow() {
+    let schema = schema_value();
+    for value in [
+        "SUMX(ALLSELECTED('Account'), COUNTROWS(ALLSELECTED('Account')))",
+        "SUMX(GENERATESERIES(1, 2), CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key])))",
+        "RANKX(ALLEXCEPT('Account', 'Account'[Key]), CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key])), [Net sales EUR])",
+    ] {
+        let direct = format!(r#"EVALUATE ROW("N", {value})"#);
+        let wider = format!(r#"EVALUATE ROW("N", SUMX(TREATAS({{1}}, 'Account'[Key]), {value}))"#);
+        assert_selected_reset(&direct, Some(&schema), false);
+        assert_selected_reset(&wider, Some(&schema), true);
+    }
+    let retained = r#"EVALUATE ROW("N", RANKX(ALLEXCEPT('Account', 'Account'[Account Type]), CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key])), [Net sales EUR]))"#;
+    assert_selected_reset(retained, Some(&schema), true);
+}
+
+#[test]
+fn filter_reset_selected_table_requires_every_column_to_be_covered() {
+    let query = "DEFINE\n-- @dax-interact: ignore-filters\nVAR accounts = 'Account'\nEVALUATE ROW(\"N\", SUMX(accounts, SUMX(VALUES('Account'[Key]), SUMX(VALUES('Account'[Account Type]), COUNTROWS(ALLSELECTED('Account'))))))";
+    let mut schema = schema_value();
+    assert_selected_reset(query, Some(&schema), false);
+    assert_selected_reset(query, None, true);
+    schema["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"table":"Account","name":"Other"}));
+    assert_selected_reset(query, Some(&schema), true);
 }
 
 #[test]
