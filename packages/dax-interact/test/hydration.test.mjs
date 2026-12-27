@@ -163,6 +163,25 @@ test("refresh serves the last good schema, updates peer handles but not captured
   await assert.rejects(plan.rewrite(request), /released/);
 });
 
+test("a truncated positional refresh cannot replace the last good schema", async t => {
+  const provider = new SharedSchemaProvider(), source = connector("Date", true), errors = [];
+  const reader = visual(t, provider, "A", source);
+  await reader.hydrateInBackground();
+  const before = reader.exportSchemaJson();
+  const refreshing = visual(t, provider, "A", {
+    async executeQuery(query) {
+      const result = await source.executeQuery(query);
+      if (query.includes("COLUMNS")) result.table.rows[0].pop();
+      return result;
+    },
+  }, { onSchemaError: error => errors.push(error) });
+  await refreshing.refreshSchema();
+  assert.equal(reader.exportSchemaJson(), before);
+  assert.match((await reader.rewrite(dax, request)).dax, dateLiteral);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /one cell per column/);
+});
+
 test("non-shared cached hydration stays a no-op until explicit refresh", async t => {
   const source = connector("Date");
   const cached = DaxClient.fromCachedSchema(JSON.stringify({

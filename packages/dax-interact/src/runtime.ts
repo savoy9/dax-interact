@@ -64,6 +64,8 @@ function infoRows(table: InfoTable) {
   return table.rows.map(row => {
     if (!Array.isArray(row)) return row;
     if (!table.columns) throw new Error("Row arrays require column metadata.");
+    if (row.length !== table.columns.length)
+      throw new Error("INFO.VIEW positional rows require one cell per column.");
     return Object.fromEntries(table.columns.map(({ name }, index) => [name, row[index]]));
   });
 }
