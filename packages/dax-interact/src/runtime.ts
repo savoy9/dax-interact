@@ -190,6 +190,7 @@ export class DaxClient {
     if (options.sharedSchema) {
       const { provider, scope } = options.sharedSchema;
       if (typeof scope !== "string" || !scope.trim()) throw new TypeError("A non-empty shared schema scope is required.");
+      if (!(provider instanceof SharedSchemaProvider)) throw new TypeError("sharedSchema.provider must be a SharedSchemaProvider.");
       if (options.schema) throw new TypeError("Specify either sharedSchema or schema, not both.");
       this.shared = { provider, scope };
       this.options = { ...options };

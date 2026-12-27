@@ -121,6 +121,9 @@ test("opaque scopes isolate model, permission, version and provider changes, eve
   assert.equal(source.calls.length, 4);
   assert.equal(other.calls.length, 16);
   assert.throws(() => new DaxClient({ sharedSchema: { provider, scope: " " } }), /scope/);
+  for (const invalid of [{ scope: "A" }, { scope: "A", provider: {} }]) {
+    assert.throws(() => new DaxClient({ sharedSchema: invalid }), /provider must be a SharedSchemaProvider/);
+  }
   assert.throws(() => DaxClient.fromCachedSchema(first.exportSchemaJson(), { sharedSchema }), /either/);
   assert.throws(() => new SharedSchemaProvider(0), /positive/);
 });
