@@ -429,6 +429,24 @@ test("an evicted refresh cannot displace the newer snapshot", async t => {
   assert.match((await next.rewrite(dax, request)).dax, dateLiteral);
 });
 
+test("a failed refresh still cools down implicit reads after snapshot eviction", async t => {
+  const provider = new SharedSchemaProvider(1), source = connector("Date");
+  const first = visual(t, provider, "A", source);
+  const next = visual(t, provider, "B", connector("Text"));
+  await first.hydrateInBackground();
+  source.error = new Error("offline");
+  await first.refreshSchema();
+  assert.match((await first.rewrite(dax, request)).dax, dateLiteral);
+  await next.hydrateInBackground();
+  assert.equal(first.exportSchemaJson(), null);
+  assert.equal((await first.rewrite(dax, request)).status, "degraded");
+  assert.equal(source.calls.length, 8);
+  source.error = undefined;
+  await first.hydrateInBackground();
+  assert.match((await first.rewrite(dax, request)).dax, dateLiteral);
+  assert.equal(source.calls.length, 12);
+});
+
 test("a new acquisition retains a pinned evicted snapshot without another request", async t => {
   const provider = new SharedSchemaProvider(1), source = connector("Date");
   const first = visual(t, provider, "A", source);

@@ -5,13 +5,15 @@ export class SchemaInvalidatedError extends Error {
   }
 }
 
+type LoadOutcome = "cold" | "refresh" | "failed";
+
 export class SchemaEntry {
   readonly controller = new AbortController();
   readers = 0;
   pending?: Promise<void>;
   version?: symbol;
 
-  constructor(public json: string | null = null, private readonly settled?: (cold: boolean) => void) {
+  constructor(public json: string | null = null, private readonly settled?: (outcome: LoadOutcome) => void) {
     if (json !== null) this.version = Symbol();
   }
 
@@ -19,16 +21,17 @@ export class SchemaEntry {
     // Publish the flight before invoking a possibly reentrant host connector.
     return this.pending ??= Promise.resolve().then(async () => {
       const { signal } = this.controller;
-      const cold = this.json === null;
+      let outcome: LoadOutcome = "failed";
       try {
         signal.throwIfAborted();
         const json = await fetch(signal);
         signal.throwIfAborted();
+        outcome = this.json === null ? "cold" : "refresh";
         if (this.json !== json) this.version = Symbol();
         this.json = json;
       } finally {
         this.pending = undefined;
-        if (!signal.aborted) this.settled?.(cold);
+        if (!signal.aborted) this.settled?.(outcome);
       }
     });
   }
@@ -82,7 +85,7 @@ export class SharedSchemaProvider {
   [acquire](scope: string) {
     let entry = this.entries.get(scope);
     if (!entry) {
-      entry = new SchemaEntry(null, cold => this.settled(scope, cold));
+      entry = new SchemaEntry(null, outcome => this.settled(scope, outcome));
       this.entries.set(scope, entry);
     } else if (entry.json !== null) {
       this.retain(scope);
@@ -96,16 +99,14 @@ export class SharedSchemaProvider {
     if (this.entries.get(scope) === entry) this.dropIdle(scope);
   }
 
-  private settled(scope: string, cold: boolean) {
-    // A refresh already counted as a use on acquisition. Completion must not undo eviction.
-    if (cold) {
-      this.retryAfter.delete(scope);
-      if (this.entries.get(scope)!.json !== null) {
-        this.retain(scope);
-      } else {
-        this.retryAfter.set(scope, Date.now() + 30_000);
-        if (this.retryAfter.size > this.maxEntries) this.retryAfter.delete(this.retryAfter.keys().next().value!);
-      }
+  private settled(scope: string, outcome: LoadOutcome) {
+    this.retryAfter.delete(scope);
+    if (outcome === "failed") {
+      this.retryAfter.set(scope, Date.now() + 30_000);
+      if (this.retryAfter.size > this.maxEntries) this.retryAfter.delete(this.retryAfter.keys().next().value!);
+    } else if (outcome === "cold") {
+      // A refresh already counted as a use on acquisition. Completion must not undo eviction.
+      this.retain(scope);
     }
     this.dropIdle(scope);
   }
