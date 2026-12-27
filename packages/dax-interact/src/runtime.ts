@@ -93,9 +93,12 @@ const missingConnector = () => new Error("Schema hydration requires executeQuery
 async function loadSchema(options: ClientOptions, invalidated: AbortSignal, localEngine?: () => Promise<WasmEngine>) {
   const { executeQuery, timeoutMs = 10000, caseSensitive = false, collation } = options;
   if (!executeQuery) throw missingConnector();
-  const timeout = new AbortController();
-  const signal = AbortSignal.any([invalidated, timeout.signal]);
-  const timer = setTimeout(() => timeout.abort(new Error("INFO.VIEW timed out.")), timeoutMs);
+  invalidated.throwIfAborted();
+  const controller = new AbortController();
+  const { signal } = controller;
+  const invalidate = () => controller.abort(invalidated.reason);
+  invalidated.addEventListener("abort", invalidate, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error("INFO.VIEW timed out.")), timeoutMs);
   let cancel: () => void;
   const stopped = new Promise<never>((_, reject) => {
     cancel = () => reject(signal.reason);
@@ -127,6 +130,7 @@ async function loadSchema(options: ClientOptions, invalidated: AbortSignal, loca
     return await Promise.race([build, stopped]);
   } finally {
     clearTimeout(timer);
+    invalidated.removeEventListener("abort", invalidate);
     signal.removeEventListener("abort", cancel!);
   }
 }

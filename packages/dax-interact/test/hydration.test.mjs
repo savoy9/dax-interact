@@ -59,6 +59,21 @@ test("only engine use loads metadata, coalescing concurrent clients and reusing 
   assert.equal(other.calls.length, 0);
 });
 
+test("local and shared hydration work without AbortSignal.any", async t => {
+  const any = AbortSignal.any;
+  t.after(() => { AbortSignal.any = any; });
+  AbortSignal.any = undefined;
+  const source = connector("Date");
+  const local = new DaxClient({ executeQuery: source.executeQuery });
+  t.after(() => local.dispose());
+  const shared = visual(t, new SharedSchemaProvider(), "A", source);
+  await local.hydrateInBackground();
+  for (const client of [local, shared]) {
+    assert.match((await client.rewrite(dax, request)).dax, dateLiteral);
+  }
+  assert.equal(source.calls.length, 8);
+});
+
 test("a missing connector cannot fail a configured peer but can join its load or read its snapshot", async t => {
   const provider = new SharedSchemaProvider(), source = connector("Date"), errors = [], peerErrors = [];
   const reader = visual(t, provider, "A", {}, { onSchemaError: e => errors.push(e) });
