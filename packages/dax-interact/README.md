@@ -277,7 +277,9 @@ const result = await prepared.rewrite({ ...fromFabric(fields, state), highlightO
 // Pass groupingKeys and highlightOutputs to normalizeHighlightResult after execution.
 ```
 
-Preparation checks every binding. Choose one explicitly per use; the SDK maps prepared key references through added columns when using `connectorMapping: "ordinal"`. To pin the full ordered projection, review and save `analysis.outputColumns` from a complete analysis as `expectedOutputs`. Compare it on subsequent preparations, not by regenerating it on each load. Inspect `analysis.diagnostics` for `DAXR2025_QUERY_BINDING`; incompatible plans refuse rewrites.
+Preparation checks every binding. Choose one explicitly per use; the SDK maps prepared key references through added columns when using `connectorMapping: "ordinal"`. For grouping keys, `name` or `ordinal` takes precedence over any `baseline` and `highlight` metadata. Use `{ baseline, highlight }` alone for an explicit connector mapping.
+
+To pin the full ordered projection, review and save `analysis.outputColumns` from a complete analysis as `expectedOutputs`. Compare it on subsequent preparations, not by regenerating it on each load. Inspect `analysis.diagnostics` for `DAXR2025_QUERY_BINDING`; incompatible plans refuse rewrites.
 
 ## Cross-highlight results
 

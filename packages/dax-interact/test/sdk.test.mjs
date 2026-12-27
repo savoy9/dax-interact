@@ -1024,6 +1024,63 @@ test("inspection keeps malformed declarations without copying valid siblings' me
   assert.deepEqual(events[0].query, { dax: kpi, bindings: { sales, invalid }, expectedOutputs: [...outputColumns, {}] });
 });
 
+test("inspection isolates malformed nested entries from host metadata", async t => {
+  const events = [];
+  const client = new DaxClient({ schema, onInspect: event => events.push(event) });
+  t.after(() => client.dispose());
+  const extra = value => ({ ...value, label: "UI only" });
+  const binding = { groupingKeys: [{ name: "ID" }], highlightOutputs: [{ name: "Sales" }, {}] };
+  const dependency = { kind: "measure", table: "Account", name: "Sales" };
+  const output = { name: "Ratio", ordinal: 1, role: "expression",
+    lineage: { kind: "derived", dependencies: [dependency, null] } };
+  const config = {
+    bindings: { sales: extra({ groupingKeys: binding.groupingKeys.map(extra),
+      highlightOutputs: [extra(binding.highlightOutputs[0]), extra({})] }) },
+    expectedOutputs: [extra({ ...output, lineage: extra({ ...output.lineage, dependencies: [extra(dependency), null] }) })],
+  };
+  assert.equal((await client.rewrite(kpi, { config })).status, "refused");
+  assert.deepEqual(events[0].request.config, { bindings: { sales: binding }, expectedOutputs: [output] });
+});
+
+test("binding primitives cannot be erased or substituted by toJSON", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const erased = { toJSON() { return undefined; } };
+  const zero = { toJSON() { return 0; } };
+  const { outputColumns: [output] } = await client.analyzeQuery(kpi);
+  const sales = { groupingKeys: [], highlightOutputs: [{ ordinal: 0 }] };
+  for (const config of [
+    ...[{ name: erased, ordinal: 0 }, { name: "Sales", ordinal: zero }, { ordinal: 0, missing: zero }]
+      .map(selection => ({ bindings: { sales: { ...sales, highlightOutputs: [selection] } } })),
+    { bindings: { sales: { ...sales, componentIds: [{ toJSON() { return "chart"; } }] } } },
+    { expectedOutputs: [{ ...output, ordinal: zero }] },
+    { expectedOutputs: [{ ...output, name: { toJSON() { return output.name; } } }] },
+  ]) {
+    const result = await client.rewrite({ dax: kpi, ...config });
+    assert.equal(result.status, "refused");
+    assert.equal(result.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+  }
+});
+
+test("inspection strips metadata from malformed scalar slots and valid parameter fields", async t => {
+  const events = [];
+  const client = new DaxClient({ schema, onInspect: event => events.push(event) });
+  t.after(() => client.dispose());
+  const host = { label: "UI only", toJSON() { return "Sales"; } };
+  const column = { table: "Account", column: "Key" };
+  const parameters = { Types: { kind: "filterTable", columns: [{ ...column, label: "UI only" }, null],
+    default: { kind: "unknown" } } };
+  const sales = { componentIds: [host], groupingKeys: [{ name: host, ordinal: 0 }],
+    highlightOutputs: [{ name: "Sales", missing: host }] };
+  const result = await client.rewrite({ dax: kpi, bindings: { sales }, parameters });
+  assert.equal(result.status, "refused");
+  assert.deepEqual(events[0].query, { dax: kpi,
+    bindings: { sales: { componentIds: [{}], groupingKeys: [{ name: {}, ordinal: 0 }],
+      highlightOutputs: [{ name: "Sales", missing: {} }] } },
+    parameters: { Types: { kind: "filterTable", columns: [column, null], default: { kind: "unknown" } } },
+  });
+});
+
 test("malformed declaration containers cannot project to absent or empty contracts", async t => {
   const client = new DaxClient({ schema });
   t.after(() => client.dispose());

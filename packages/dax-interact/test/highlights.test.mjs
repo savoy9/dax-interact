@@ -530,6 +530,24 @@ test("a projected sort helper that was not a grouping key is not required in ove
   assert.deepEqual(result.highlighted.rows, [["Jan", "2026-01-01", 5]]);
 });
 
+test("prepared grouping references take precedence over connector metadata", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const dax = `EVALUATE SELECTCOLUMNS('Account', "ID", 'Account'[Key],
+    "Type", 'Account'[Account Type], "Sales", [Net sales EUR])`;
+  const mapping = { baseline: "Type", highlight: "Type" };
+  const virtual = ref => new Proxy(mapping, { get: (target, key) => ref[key] ?? target[key] });
+  for (const key of [{ ...mapping, name: "ID" }, { ...mapping, ordinal: 0 }, virtual({ name: "ID" }), virtual({ ordinal: 0 })]) {
+    const binding = { groupingKeys: [key], highlightOutputs: [{ name: "Sales" }] };
+    const { analysis } = await client.prepare({ dax, bindings: { sales: binding } });
+    const columns = analysis.outputColumns;
+    const result = normalizeHighlightResult({ analysis, ...binding, appliedStrategy: dual.appliedStrategy,
+      table: { columns, rows: [[1, "A", 10]] }, highlightTable: { columns, rows: [[2, "A", 99]] } });
+    assert.deepEqual(result.highlighted.rows, [[1, "A", null]]);
+    assert.deepEqual(result.extraSubsetRows, [0]);
+  }
+});
+
 test("a complete SELECTCOLUMNS shape cannot prove identity after dropping part or all of a ranked grouping", async t => {
   const client = new DaxClient({ schema });
   t.after(() => client.dispose());
@@ -610,6 +628,8 @@ test("unproven shapes need explicit connector keys; both tables must have unique
   const mapped = { ...input, groupingKeys: [{ baseline: "Month", highlight: 2 }, { baseline: 2, highlight: "ID" }] };
   assert.deepEqual(normalizeHighlightResult(mapped).highlighted.rows,
     [["Jan", "Bolt", 2, null, 4], ["Jan", "Bolt", 1, 0, 5], ["Feb", "Bolt", 1, null, 6]]);
+  const keys = mapped.groupingKeys.map(key => ({ ...key, name: undefined, ordinal: undefined }));
+  assert.deepEqual(normalizeHighlightResult({ ...mapped, groupingKeys: keys }), normalizeHighlightResult(mapped));
   assert.throws(() => normalizeHighlightResult({ ...mapped, connectorMapping: "ordinal" }), /complete analysis/);
   assert.throws(() => normalizeHighlightResult({ ...mapped, groupingKeys: ["Month"] }), /Duplicate baseline/);
   assert.throws(() => normalizeHighlightResult({ ...mapped, highlightTable: { ...subset, rows: [...subset.rows, subset.rows[0]] } }),
