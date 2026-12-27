@@ -10,6 +10,133 @@ use serde_json::{Value, json};
 use std::thread;
 
 #[test]
+fn invalid_define_targets_are_parse_errors() {
+    for definition in [
+        "MEASURE [Local] = 1",
+        "COLUMN [Local] = 1",
+        "TABLE [Local] = {1}",
+        "FUNCTION [Local] = () => 1",
+        "FUNCTION 'Local' = () => 1",
+    ] {
+        let query = format!("DEFINE {definition}\n{KPI}");
+        let analysis = run_analyze(&query, None, None);
+        assert_eq!(analysis["tier"], "Incompatible", "{query}: {analysis}");
+        assert!(has_diag(&analysis, "DAXR1000_PARSE"));
+
+        let result = run_rewrite(&query, &account_request(), None);
+        assert_eq!(result["status"], "refused", "{query}: {result}");
+        assert!(has_diag(&result, "DAXR1000_PARSE"));
+        assert!(result.get("dax").is_none());
+    }
+    for definition in [
+        "MEASURE 'Invoices'[Local] = 1",
+        "COLUMN 'Invoices'[Local] = 1",
+        "TABLE 'Local' = {1}",
+        "FUNCTION Local.Fn = () => 1",
+    ] {
+        let query = format!("DEFINE {definition}\n{KPI}");
+        let result = run_rewrite(&query, &account_request(), None);
+        assert_eq!(result["status"], "degraded", "{query}: {result}");
+        assert!(
+            result["dax"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("DEFINE {definition}\n"))
+        );
+    }
+}
+
+#[test]
+fn define_var_dependencies_only_follow_completed_declarations() {
+    let schema = schema_value();
+    for query in [
+        "DEFINE VAR x = x EVALUATE x",
+        "DEFINE VAR x = y VAR y = x EVALUATE x",
+        "DEFINE VAR x = y VAR y = VALUES('Account'[Key]) EVALUATE x",
+    ] {
+        let result = run_rewrite(query, &account_request(), Some(&schema));
+        assert_eq!(result["status"], "refused", "{query}: {result}");
+        assert!(has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+    }
+}
+
+#[test]
+fn duplicate_define_vars_are_ambiguous_not_unknown_tables() {
+    let query = "DEFINE VAR items = VALUES('Account'[Key])
+        VAR items = VALUES('Invoices'[Billing Date]) EVALUATE items";
+    let analysis = run_analyze(query, None, Some(&schema_value()));
+    assert_eq!(analysis["tier"], "Incompatible");
+    assert!(has_diag(&analysis, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+    assert!(!has_diag(&analysis, "DAXR1002_UNKNOWN_REFERENCE"));
+    assert_eq!(analysis["outputColumnsComplete"], false);
+    assert_eq!(analysis["outputColumns"], json!([]));
+}
+
+#[test]
+fn var_operands_keep_their_local_scope_under_filters() {
+    for operand in [
+        "1 + VAR n = [Net sales EUR] RETURN n",
+        "- VAR n = [Net sales EUR] RETURN n",
+        "+ VAR n = [Net sales EUR] RETURN n",
+        "NOT VAR n = [Net sales EUR] RETURN ISBLANK(n)",
+    ] {
+        let row = format!(r#"ROW("V", {operand})"#);
+        let result = success(&format!("EVALUATE {row}"), &account_request(), None);
+        assert_eq!(
+            result["dax"],
+            format!(
+                r#"EVALUATE CALCULATETABLE({row}, KEEPFILTERS(TREATAS({{ "Key Account" }}, 'Account'[Account Type])))"#
+            )
+        );
+    }
+}
+
+#[test]
+fn variation_groups_keep_the_suffix_and_filter_only_the_base_column() {
+    let schema = date_model();
+    let query = "EVALUATE SUMMARIZECOLUMNS('T'[D].[Date])";
+    let result = success(query, &json!({"filters":[since_january()]}), Some(&schema));
+    assert_eq!(
+        result["dax"],
+        r#"DEFINE
+VAR __ix_f1 = FILTER(ALL('T'[D]), NOT(ISBLANK('T'[D])) && 'T'[D] >= dt"2024-01-01T00:00:00")
+EVALUATE SUMMARIZECOLUMNS('T'[D].[Date], KEEPFILTERS(__ix_f1))"#
+    );
+    let analysis = run_analyze(query, None, Some(&schema));
+    assert_eq!(analysis["outputColumnsComplete"], false);
+    let sort = json!({"orderBy":[{"column":{"table":"T","column":"D"}}]});
+    let refused = run_rewrite(query, &sort, Some(&schema));
+    assert_eq!(refused["status"], "refused");
+    assert!(has_diag(&refused, "DAXR2030_SORT"));
+}
+
+#[test]
+fn variation_names_are_not_model_references() {
+    let mut schema = date_model();
+    schema["measures"] = json!([{"table":"T","name":"Date"}]);
+    let query = r#"EVALUATE ROW("Latest", MAX('T'[D].[Date]))"#;
+    let analysis = run_analyze(query, None, Some(&schema));
+    assert_eq!(
+        analysis["outputColumns"][0]["lineage"],
+        json!({"kind":"derived","dependencies":[{"kind":"column","table":"T","name":"D"}]})
+    );
+    let missing = run_analyze("EVALUATE VALUES('T'[Missing].[Date])", None, Some(&schema));
+    assert!(has_diag(&missing, "DAXR1002_UNKNOWN_REFERENCE"));
+    let measure = run_analyze("EVALUATE VALUES('T'[Date].[Date])", None, Some(&schema));
+    assert!(has_diag(&measure, "DAXR1002_UNKNOWN_REFERENCE"));
+}
+
+#[test]
+fn sort_cannot_move_a_variation_into_an_unproven_topn_scope() {
+    let mut schema = date_model();
+    schema["measures"] = json!([{"table":"T","name":"Date"}]);
+    let query = r#"EVALUATE SELECTCOLUMNS(TOPN(5, 'T', 'T'[K], ASC), "Day", 'T'[D].[Date])"#;
+    let result = run_rewrite(query, &json!({"orderBy":[{"alias":"Day"}]}), Some(&schema));
+    assert_eq!(result["status"], "refused");
+    assert!(has_diag(&result, "DAXR2030_SORT"));
+}
+
+#[test]
 fn unknown_references_only_suggest_a_unique_close_model_match() {
     let schema = json!({
         "tables": [{"name":"Item"}, {"name":"Other"}],

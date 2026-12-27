@@ -1,0 +1,18 @@
+DEFINE
+    MEASURE 'Sales'[Caption] = IF(ISBLANK([Amount]), "Empty", "Countries")
+    VAR PeriodRows = TREATAS({"Nov"}, 'Dates'[Month])
+    VAR Totals = SUMMARIZECOLUMNS('Geo'[Country], PeriodRows, "Revenue", 'Sales'[Amount])
+    VAR Ranked = TOPN(2, Totals, [Revenue], 0, 'Geo'[Country], 1)
+EVALUATE
+UNION(
+    SELECTCOLUMNS(
+        SUMMARIZECOLUMNS(PeriodRows, "Caption", IGNORE('Sales'[Caption])),
+        "__slot", "map", "__part", 0, "Name", BLANK(), "Value", BLANK(),
+        "Title", [Caption], "Count", COALESCE(COUNTROWS(Ranked), 0)
+    ),
+    SELECTCOLUMNS(
+        Ranked, "__slot", "map", "__part", 1, "Name", 'Geo'[Country], "Value", [Revenue],
+        "Title", BLANK(), "Count", BLANK()
+    )
+)
+ORDER BY [__slot], [__part], [Value] DESC, [Name]

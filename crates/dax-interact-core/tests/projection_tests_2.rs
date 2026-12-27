@@ -578,6 +578,480 @@ fn filter_input_uses_lexical_declaration_not_spelling() {
 const RESET_GROUPS: &str =
     "SUMMARIZECOLUMNS('Account'[Key], 'Trend Date'[Year Month], \"S\", [Net sales EUR])";
 
+const LOCAL_ROW: &str = r#"VAR n = [Net sales EUR] RETURN ROW("N", n)"#;
+
+#[test]
+fn inline_reset_applies_before_local_and_direct_scalar_evaluation() {
+    let schema = schema_value();
+    let account = r#"KEEPFILTERS(TREATAS({ "Key Account" }, 'Account'[Account Type]))"#;
+    let nested = format!("CALCULATETABLE({LOCAL_ROW}, REMOVEFILTERS('Trend Date'))");
+    for input in [LOCAL_ROW, r#"ROW("N", [Net sales EUR])"#, &nested] {
+        for reset in [
+            "REMOVEFILTERS('Account')",
+            "ALL('Account'[Account Type])",
+            "REMOVEFILTERS()",
+        ] {
+            let calculation = format!("CALCULATETABLE({input}, {reset})");
+            let result = success(
+                &format!("EVALUATE {calculation}"),
+                &account_request(),
+                Some(&schema),
+            );
+            assert_eq!(
+                format!("EVALUATE CALCULATETABLE({calculation}, {account})"),
+                result["dax"]
+            );
+        }
+    }
+}
+
+fn assert_external_account_filter(calculation: &str) {
+    let result = success(
+        &format!("EVALUATE {calculation}"),
+        &account_request(),
+        Some(&schema_value()),
+    );
+    assert_eq!(
+        format!(
+            r#"EVALUATE CALCULATETABLE({calculation}, KEEPFILTERS(TREATAS({{ "Key Account" }}, 'Account'[Account Type])))"#
+        ),
+        result["dax"]
+    );
+}
+
+#[test]
+fn inline_reset_keeps_grouping_for_constant_locals() {
+    for (inline, local) in [
+        (
+            r#"SUMMARIZECOLUMNS('Account'[Key], "N", 1)"#,
+            r#"VAR n = 1 RETURN SUMMARIZECOLUMNS('Account'[Key], "N", n)"#,
+        ),
+        (
+            "TOPN(1, SUMMARIZECOLUMNS('Account'[Key]), 'Account'[Key], ASC)",
+            "VAR n = 1 RETURN TOPN(n, SUMMARIZECOLUMNS('Account'[Key]), 'Account'[Key], ASC)",
+        ),
+        (
+            "TOPN(MIN(1, 2), SUMMARIZECOLUMNS('Account'[Key]), 'Account'[Key], ASC)",
+            r#"VAR n = MAX(1, 2) RETURN SUMMARIZECOLUMNS('Account'[Key], "N", n)"#,
+        ),
+        (
+            r#"SUMMARIZECOLUMNS('Account'[Key], "N", COUNTROWS({1, 2}))"#,
+            r#"VAR n = COUNTROWS({1, 2}) RETURN SUMMARIZECOLUMNS('Account'[Key], "N", n)"#,
+        ),
+    ] {
+        for input in [inline, local] {
+            let query = format!("EVALUATE CALCULATETABLE({input}, REMOVEFILTERS('Account'))");
+            assert_placement(
+                &query,
+                &account_request(),
+                "SUMMARIZECOLUMNS('Account'[Key], KEEPFILTERS(",
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_reset_covers_inline_topn_counts_and_ranks() {
+    for (binding, count, rank) in [
+        (
+            "",
+            "COUNTROWS(VALUES('Account'[Account Type]))",
+            "'Account'[Key]",
+        ),
+        ("", "5", "[Net sales EUR]"),
+        ("VAR n = [Net sales EUR] RETURN ", "5", "n"),
+        ("", "5", "ISFILTERED('Account'[Account Type])"),
+    ] {
+        assert_external_account_filter(&format!(
+            "CALCULATETABLE({binding}TOPN({count}, VALUES('Account'[Key]), {rank}, ASC), REMOVEFILTERS('Account'))"
+        ));
+    }
+}
+
+#[test]
+fn inline_reset_distinguishes_input_alias_from_output_label() {
+    let renamed = r#"EVALUATE CALCULATETABLE(SELECTCOLUMNS(SUMMARIZECOLUMNS('Account'[Key], "Net sales EUR", [Net sales EUR]), "Sales", [Net sales EUR]), REMOVEFILTERS('Account'))"#;
+    let row = r#"CALCULATETABLE(ROW("Net sales EUR", [Net sales EUR]), REMOVEFILTERS('Account'))"#;
+    for schema in [Some(&schema_value()), None] {
+        let result = run_rewrite(renamed, &account_request(), schema);
+        assert!(
+            result["dax"]
+                .as_str()
+                .unwrap()
+                .contains("SUMMARIZECOLUMNS('Account'[Key], KEEPFILTERS("),
+            "{result}"
+        );
+        let result = run_rewrite(&format!("EVALUATE {row}"), &account_request(), schema);
+        assert!(
+            result["dax"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("EVALUATE CALCULATETABLE({row}, KEEPFILTERS(")),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn inline_reset_preserves_earlier_measures_and_iterator_columns_without_schema() {
+    let query = r#"EVALUATE VAR earlier = [Net sales EUR] RETURN CALCULATETABLE(ROW("Net sales EUR", [Net sales EUR], "Before", earlier), REMOVEFILTERS('Account'))"#;
+    let result = run_rewrite(query, &account_request(), None);
+    assert!(
+        result["dax"]
+            .as_str()
+            .unwrap()
+            .contains("VAR earlier = CALCULATE([Net sales EUR], KEEPFILTERS("),
+        "{result}"
+    );
+    for input in [
+        r#"GENERATE(VALUES('Account'[Key]), SELECTCOLUMNS({(1, 2)}, "Y", [Value2]))"#,
+        r#"SELECTCOLUMNS(SUMMARIZECOLUMNS('Account'[Key]), "K", [Key])"#,
+        r#"GENERATE(SUMMARIZECOLUMNS('Account'[Key], "S", 1), ROW("Copy", [S]))"#,
+        r#"GENERATE(VALUES('Account'[Key]), ADDCOLUMNS(GENERATESERIES(1, 3), "Twice", [Value] * 2))"#,
+        r#"GENERATE(VALUES('Account'[Key]), TOPN(2, GENERATESERIES(1, 5), [Value], DESC))"#,
+    ] {
+        let query = format!("EVALUATE CALCULATETABLE({input}, REMOVEFILTERS('Account'))");
+        let result = run_rewrite(&query, &account_request(), None);
+        assert!(
+            result["dax"]
+                .as_str()
+                .unwrap()
+                .contains("REMOVEFILTERS('Account'), KEEPFILTERS("),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn inline_reset_uses_lexical_measure_names_in_bound_calculations() {
+    for (query, expected) in [
+        (
+            r#"EVALUATE VAR result = CALCULATETABLE(ROW("Net sales EUR", [Net sales EUR]), REMOVEFILTERS('Account')) RETURN result"#,
+            "REMOVEFILTERS('Account')), KEEPFILTERS(",
+        ),
+        (
+            r#"EVALUATE VAR result = VAR n = [Invoice line count] RETURN CALCULATETABLE(TOPN(n, SUMMARIZECOLUMNS('Account'[Key], "Invoice line count", 1), 'Account'[Key], ASC), REMOVEFILTERS('Account')) RETURN result"#,
+            "VAR n = CALCULATE([Invoice line count], KEEPFILTERS(",
+        ),
+    ] {
+        let result = run_rewrite(query, &account_request(), None);
+        assert!(
+            result["dax"]
+                .as_str()
+                .is_some_and(|dax| dax.contains(expected)),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn inline_reset_scopes_filter_predicate_like_its_local_form() {
+    for (binding, predicate) in [
+        ("", "ISFILTERED('Account'[Account Type])"),
+        ("VAR n = ISFILTERED('Account'[Account Type]) RETURN ", "n"),
+    ] {
+        assert_external_account_filter(&format!(
+            r#"CALCULATETABLE({binding}ADDCOLUMNS(FILTER(VALUES('Account'[Key]), {predicate}), "N", 1), REMOVEFILTERS('Account'))"#
+        ));
+    }
+}
+
+#[test]
+fn inline_reset_expands_only_table_targets_along_lookup_paths() {
+    assert_external_account_filter(&format!(
+        "CALCULATETABLE({LOCAL_ROW}, REMOVEFILTERS('Invoices'))"
+    ));
+    for reset in [
+        "REMOVEFILTERS('Invoices'[Customer Key])",
+        "ALLEXCEPT('Invoices', 'Account'[Account Type])",
+    ] {
+        let query = format!("EVALUATE CALCULATETABLE({LOCAL_ROW}, {reset})");
+        assert_placement(
+            &query,
+            &account_request(),
+            "VAR n = CALCULATE([Net sales EUR], KEEPFILTERS(",
+        );
+    }
+    let mut schema = schema_value();
+    let relationship = schema["relationships"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["toTable"] == "Account")
+        .unwrap();
+    relationship["isActive"] = json!(false);
+    let query = format!("EVALUATE CALCULATETABLE({LOCAL_ROW}, REMOVEFILTERS('Invoices'))");
+    let result = success(&query, &account_request(), Some(&schema));
+    assert!(
+        result["dax"]
+            .as_str()
+            .unwrap()
+            .contains("VAR n = CALCULATE([Net sales EUR], KEEPFILTERS("),
+        "{result}"
+    );
+}
+
+#[test]
+fn inline_reset_scopes_rank_synthesized_from_outer_projection() {
+    let query = r#"EVALUATE ADDCOLUMNS(CALCULATETABLE(TOPN(5, VALUES('Account'[Key]), 'Account'[Key], ASC), REMOVEFILTERS('Account')), "Sales", [Net sales EUR])"#;
+    let mut request = account_request();
+    request["orderBy"] = json!([{ "alias": "Sales", "direction": "desc" }]);
+    assert_placement(
+        query,
+        &request,
+        "CALCULATETABLE(CALCULATETABLE(TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC), REMOVEFILTERS('Account')), KEEPFILTERS(",
+    );
+    assert_placement(
+        query,
+        &account_request(),
+        "REMOVEFILTERS('Account'), KEEPFILTERS(",
+    );
+    let replaced = query.replace("'Account'[Key], ASC", "[Net sales EUR], DESC");
+    request["orderBy"] = json!([{ "column": { "table": "Account", "column": "Key" } }]);
+    let local = "EVALUATE CALCULATETABLE(VAR n = [Net sales EUR] RETURN TOPN(5, SUMMARIZECOLUMNS('Account'[Key]), n, DESC), REMOVEFILTERS('Account'))";
+    assert_placement(
+        local,
+        &request,
+        "SUMMARIZECOLUMNS('Account'[Key], KEEPFILTERS(",
+    );
+    assert_placement(
+        &replaced,
+        &request,
+        "REMOVEFILTERS('Account'), KEEPFILTERS(",
+    );
+}
+
+#[test]
+fn inline_reset_covers_local_topn_counts() {
+    let count = "COUNTROWS(VALUES('Account'[Account Type]))";
+    let top = "TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)";
+    assert_external_account_filter(&format!(
+        "CALCULATETABLE(VAR n = {count} RETURN {top}, REMOVEFILTERS('Account'))"
+    ));
+
+    let query = format!(
+        "EVALUATE VAR result = VAR n = {count} RETURN CALCULATETABLE({top}, REMOVEFILTERS('Account')) RETURN result"
+    );
+    let result = success(&query, &account_request(), Some(&schema_value()));
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains(&format!("VAR n = CALCULATE({count}, KEEPFILTERS(__ix_f1))")),
+        "{dax}"
+    );
+    assert!(
+        dax.contains("REMOVEFILTERS('Account'), KEEPFILTERS(__ix_f1))"),
+        "{dax}"
+    );
+}
+
+#[test]
+fn inline_reset_covers_scalar_projections_in_either_operand() {
+    assert_external_account_filter(
+        r#"CALCULATETABLE(NATURALINNERJOIN(ROW("K", 1), ROW("K", 1, "N", [Net sales EUR])), REMOVEFILTERS('Account'))"#,
+    );
+    let keys = "VALUES('Account'[Key])";
+    for (operator, projection) in [
+        (
+            "NATURALINNERJOIN",
+            r#"ADDCOLUMNS(VALUES('Account'[Key]), "N", [Net sales EUR])"#,
+        ),
+        (
+            "NATURALLEFTOUTERJOIN",
+            r#"ADDCOLUMNS(VALUES('Account'[Key]), "N", [Net sales EUR])"#,
+        ),
+        ("GENERATE", r#"ROW("N", [Net sales EUR])"#),
+        ("GENERATEALL", r#"ROW("N", [Net sales EUR])"#),
+    ] {
+        let local = format!(
+            "VAR n = [Net sales EUR] RETURN {}",
+            projection.replace("[Net sales EUR]", "n")
+        );
+        for operand in [projection, &local] {
+            for (left, right) in [(keys, operand), (operand, keys)] {
+                assert_external_account_filter(&format!(
+                    "CALCULATETABLE({operator}({left}, {right}), REMOVEFILTERS('Account'))"
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn inline_reset_stops_at_earlier_operands_and_direct_groups() {
+    let query = r#"EVALUATE VAR earlier = ROW("N", [Net sales EUR]) RETURN CALCULATETABLE(GENERATE(SUMMARIZECOLUMNS('Account'[Key]), earlier), REMOVEFILTERS('Account'))"#;
+    let result = success(query, &account_request(), Some(&schema_value()));
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains(
+            r#"VAR earlier = CALCULATETABLE(ROW("N", [Net sales EUR]), KEEPFILTERS(__ix_f1))"#
+        ),
+        "{dax}"
+    );
+    assert!(
+        dax.ends_with("REMOVEFILTERS('Account'), KEEPFILTERS(__ix_f1))"),
+        "{dax}"
+    );
+}
+
+#[test]
+fn inline_reset_keeps_dynamic_topn_filters_scoped_to_the_rank() {
+    let query = r#"EVALUATE CALCULATETABLE(ADDCOLUMNS(TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC), "Sales", [Net sales EUR]), REMOVEFILTERS('Account'))"#;
+    let mut request = account_request();
+    request["orderBy"] = json!([{ "alias": "Sales", "direction": "desc" }]);
+    let result = success(query, &request, None);
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains("TOPN(5, VALUES('Account'[Key]), [Net sales EUR], DESC)"),
+        "{dax}"
+    );
+    assert_eq!(1, dax.matches("KEEPFILTERS(").count(), "{dax}");
+
+    request["filters"] = json!([account_filters()[0], date_filter()]);
+    let result = success(query, &request, None);
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains("VAR __ix_f1 = TREATAS({ \"2026-01\" }, 'Trend Date'[Year Month])"),
+        "{dax}"
+    );
+    assert!(
+        dax.contains("CALCULATE([Net sales EUR], KEEPFILTERS(__ix_f1)), DESC"),
+        "{dax}"
+    );
+}
+
+#[test]
+fn inline_reset_preserves_grouping_through_a_rename() {
+    let query = format!(
+        r#"EVALUATE CALCULATETABLE(SELECTCOLUMNS({RESET_GROUPS}, "K", 'Account'[Key], "S", [S]), REMOVEFILTERS('Account'))"#
+    );
+    for result in [
+        success(&query, &account_request(), None),
+        run_rewrite(&query, &account_request(), None),
+    ] {
+        let dax = result["dax"].as_str().unwrap();
+        assert!(
+            dax.contains(r#"KEEPFILTERS(__ix_f1), "S", [Net sales EUR]"#),
+            "{dax}"
+        );
+        assert!(
+            dax.ends_with("REMOVEFILTERS('Account'), KEEPFILTERS(__ix_f1))"),
+            "{dax}"
+        );
+    }
+}
+
+#[test]
+fn inline_reset_follows_scalar_projections_beneath_group_only_summarize() {
+    let scalar = "ISFILTERED('Account'[Account Type])";
+    for (binding, value) in [
+        (format!("VAR n = {scalar} RETURN "), "n"),
+        (String::new(), scalar),
+    ] {
+        assert_external_account_filter(&format!(
+            r#"CALCULATETABLE({binding}SUMMARIZE(FILTER(ADDCOLUMNS(VALUES('Account'[Key]), "N", {value}), [N]), 'Account'[Key]), REMOVEFILTERS('Account'))"#
+        ));
+    }
+}
+
+#[test]
+fn inline_reset_excludes_only_matching_selections_from_local_scalar_sites() {
+    let schema = schema_value();
+    for modifier in ["", ", REMOVEFILTERS('Trend Date')", ", ALL('Account'[Key])"] {
+        let query = format!("EVALUATE CALCULATETABLE({LOCAL_ROW}{modifier})");
+        let result = success(&query, &account_request(), Some(&schema));
+        let dax = result["dax"].as_str().unwrap();
+        assert!(
+            dax.contains("VAR n = CALCULATE([Net sales EUR], KEEPFILTERS(__ix_f1))"),
+            "{dax}"
+        );
+        assert!(
+            dax.ends_with(&format!(
+                "RETURN ROW(\"N\", n){modifier}, KEEPFILTERS(__ix_f1))"
+            )),
+            "{dax}"
+        );
+    }
+    let query = format!("EVALUATE CALCULATETABLE({LOCAL_ROW}, REMOVEFILTERS('Account'))");
+    let mixed = json!({"filters": [account_filters()[0], date_filter()]});
+    let result = success(&query, &mixed, Some(&schema));
+    assert_eq!(
+        concat!(
+            "DEFINE\nVAR __ix_f1 = TREATAS({ \"2026-01\" }, 'Trend Date'[Year Month])\n",
+            "EVALUATE CALCULATETABLE(CALCULATETABLE(VAR n = CALCULATE([Net sales EUR], KEEPFILTERS(__ix_f1)) ",
+            "RETURN ROW(\"N\", n), REMOVEFILTERS('Account'), KEEPFILTERS(__ix_f1)), ",
+            "KEEPFILTERS(TREATAS({ \"Key Account\" }, 'Account'[Account Type])))"
+        ),
+        result["dax"]
+    );
+}
+
+#[test]
+fn inline_reset_does_not_clear_an_earlier_scalar_binding() {
+    let calculation = r#"CALCULATETABLE(VAR n = [Net sales EUR] RETURN ROW("N", n, "Before", earlier), REMOVEFILTERS('Account'))"#;
+    let query = format!("EVALUATE VAR earlier = [Net sales EUR] RETURN {calculation}");
+    let result = success(&query, &account_request(), None);
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.ends_with(&format!(
+            "VAR earlier = CALCULATE([Net sales EUR], KEEPFILTERS(__ix_f1)) RETURN CALCULATETABLE({calculation}, KEEPFILTERS(__ix_f1))"
+        )),
+        "{dax}"
+    );
+}
+
+#[test]
+fn inline_scalar_reset_keeps_nonvisual_at_the_grouping_site() {
+    let query = r#"EVALUATE CALCULATETABLE(VAR n = [Net sales EUR] RETURN SUMMARIZECOLUMNS('Account'[Key], "N", n), REMOVEFILTERS('Account'))"#;
+    let mut request = account_request();
+    let result = success(query, &request, None);
+    let calculation = query.strip_prefix("EVALUATE ").unwrap();
+    assert_eq!(
+        format!(
+            r#"EVALUATE CALCULATETABLE({calculation}, KEEPFILTERS(TREATAS({{ "Key Account" }}, 'Account'[Account Type])))"#
+        ),
+        result["dax"]
+    );
+    request["filters"][0]["mode"] = json!("nonVisual");
+    let result = success(query, &request, None);
+    assert_eq!(
+        query.replace(
+            "\"N\", n",
+            r#"NONVISUAL(TREATAS({ "Key Account" }, 'Account'[Account Type])), "N", n"#
+        ),
+        result["dax"]
+    );
+}
+
+#[test]
+fn paired_and_dual_highlights_keep_the_baseline_selection_outside_the_reset() {
+    let query = r#"EVALUATE CALCULATETABLE(ROW("N", [Net sales EUR]), REMOVEFILTERS('Account'))"#;
+    let mut request = account_request();
+    request["highlights"] = json!([date_filter()]);
+    for (mode, key, projection) in [
+        (
+            "singleQuery",
+            "dax",
+            r#""__hl_N", CALCULATE([Net sales EUR], KEEPFILTERS(__ix_hl1))"#,
+        ),
+        (
+            "dualQuery",
+            "highlightDax",
+            "REMOVEFILTERS('Account'), KEEPFILTERS(__ix_hl1))",
+        ),
+    ] {
+        request["highlightMode"] = json!(mode);
+        let result = success(query, &request, None);
+        let dax = result[key].as_str().unwrap();
+        assert!(dax.contains(projection), "{dax}");
+        assert!(
+            dax.ends_with(
+                r#"), KEEPFILTERS(TREATAS({ "Key Account" }, 'Account'[Account Type])))"#
+            ),
+            "{dax}"
+        );
+    }
+}
+
 #[test]
 fn inline_resets_preserve_grouping_and_intersection_sites() {
     let schema = schema_value();

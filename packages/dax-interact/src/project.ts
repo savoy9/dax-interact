@@ -1,8 +1,45 @@
-import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { isUtf8 } from "node:buffer";
+import { lstatSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { publish } from "./schema-import.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 
 const configName = "dax-interact.config.json";
+
+export function initProject(engine: WasmEngine, args: string[]) {
+  if (args.length && (args.length !== 1 || args[0] !== "--force"))
+    throw new Error("Usage: dax-interact init [--force]");
+  const force = args.length === 1;
+  const existing = lstatSync(configName, { throwIfNoEntry: false });
+  if (existing && !existing.isFile()) throw new Error(`${configName} is not a regular file.`);
+  if (existing && !force) throw new Error(`${configName} already exists. Use --force to replace it.`);
+  const windows = process.platform === "win32";
+  const queries: string[] = [], catalogs: string[] = [];
+  const snapshots: Record<string, string | null> = {};
+  function scan(dir: string, inModels: boolean) {
+    for (const entry of readdirSync(dir || ".", { withFileTypes: true })) {
+      const name = windows ? entry.name.toLowerCase() : entry.name;
+      const file = dir ? `${dir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (![".git", "node_modules", "dist", "target"].includes(name)) scan(file, inModels || name === "models");
+      } else if (entry.isFile()) {
+        if (extname(name) === ".dax") queries.push(file);
+        else if (name === "model.sqlite") catalogs.push(file);
+        else if (name === "schema.json" || name.endsWith("-schema.json") || name.endsWith(".schema.json") ||
+            inModels && name.endsWith(".json")) {
+          const bytes = readFileSync(file);
+          snapshots[file] = isUtf8(bytes) ? bytes.toString("utf8") : null;
+        }
+      }
+    }
+  }
+  scan("", false);
+  const [contents, report]: [string, string] = JSON.parse(
+    engine.cliInitProject(queries, JSON.stringify(snapshots), catalogs, windows));
+  if (force) publish(configName, contents);
+  else writeFileSync(configName, contents, { flag: "wx" });
+  console.log(report);
+}
 
 export interface ProjectQuery {
   path: string;
