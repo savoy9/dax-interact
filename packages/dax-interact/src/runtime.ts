@@ -180,7 +180,7 @@ export class DaxClient {
   private readonly local?: SchemaEntry;
   private readonly shared?: ClientOptions["sharedSchema"];
   private readonly observed = new WeakMap<Promise<void>, Promise<void>>();
-  private readonly invalidated = new WeakSet<SchemaEntry>();
+  private readonly reported = new WeakSet<Promise<void> | SchemaEntry>();
   private readonly lifetime = new AbortController();
   private planVersion?: symbol;
   private disposed = false;
@@ -241,10 +241,10 @@ export class DaxClient {
     return done;
   }
 
-  private reportInvalidation(entry: SchemaEntry) {
-    if (!this.disposed && !this.invalidated.has(entry)) {
-      this.invalidated.add(entry);
-      notify(this.options.onSchemaError, entry.controller.signal.reason);
+  private reportSchemaError(wait: Promise<void> | SchemaEntry, error: unknown) {
+    if (!this.disposed && !this.reported.has(wait)) {
+      this.reported.add(wait);
+      notify(this.options.onSchemaError, error);
     }
   }
 
@@ -259,41 +259,34 @@ export class DaxClient {
     // A missing connector is a client configuration error, not a failure of the scope.
     const flight = entry.pending ?? (this.shared && !this.options.executeQuery
       ? Promise.reject(missingConnector()) : entry.load(load));
-    let done = this.observed.get(flight);
-    if (!done) {
-      done = new Promise<void>(resolve => {
-        const finish = () => {
-          this.lifetime.signal.removeEventListener("abort", finish);
-          resolve();
-        };
-        this.lifetime.signal.addEventListener("abort", finish, { once: true });
-        void flight.then(() => {
-          if (entry.controller.signal.aborted) this.reportInvalidation(entry);
-          finish();
-        }, async error => {
-          const { signal } = entry.controller;
-          if (signal.aborted && error === signal.reason) this.reportInvalidation(entry);
-          else if (!this.disposed) {
-            notify(this.options.onSchemaError, error);
-            // Let all observers of this rejection clear the scope before resuming readers.
-            await Promise.resolve();
-            if (signal.aborted) this.invalidated.add(entry);
-          }
-          finish();
-        });
+    const observed = this.observed.get(flight);
+    if (observed) return observed;
+    const done = new Promise<void>(resolve => {
+      const finish = () => {
+        this.lifetime.signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      this.lifetime.signal.addEventListener("abort", finish, { once: true });
+      void flight.then(() => {
+        const { signal } = entry.controller;
+        if (signal.aborted) this.reportSchemaError(done, signal.reason);
+        finish();
+      }, error => {
+        this.reportSchemaError(done, error);
+        finish();
       });
-      this.observed.set(flight, done);
-    }
+    });
+    this.observed.set(flight, done);
     return done;
   }
 
-  private async ready(timing: TimingMetrics, entry: SchemaEntry) {
+  private async ready(timing: TimingMetrics, entry: SchemaEntry, wait: Promise<void> | undefined) {
     const start = now();
     const lifetime = this.lifetime.signal;
     const signal = entry.controller.signal;
-    let awaitingFlight = false;
+    let awaitingFlight = !!wait;
     const invalidated = () => {
-      if (!awaitingFlight) this.reportInvalidation(entry);
+      if (!awaitingFlight) this.reportSchemaError(wait ?? entry, signal.reason);
     };
     let cancel: () => void;
     const disposed = new Promise<never>((_, reject) => {
@@ -301,15 +294,13 @@ export class DaxClient {
       lifetime.addEventListener("abort", cancel, { once: true });
     });
     try {
-      const wait = this.waitForSchema(entry, "read");
       // Pending flights report their own rejection. Watch the rest of the boot wait directly.
-      awaitingFlight = !!wait;
       signal.addEventListener("abort", invalidated, { once: true });
       const boot = this.bridge ? undefined : this.preload().then(() => { timing.wasmBootMs = now() - start; });
       const schema = wait?.then(() => {
         timing.schemaWaitMs = now() - start;
         awaitingFlight = false;
-        if (signal.aborted) this.reportInvalidation(entry);
+        if (signal.aborted) invalidated();
       });
       await Promise.race([Promise.all([boot, schema]), disposed]);
     } finally {
@@ -323,10 +314,12 @@ export class DaxClient {
     const shared = this.shared;
     const entry = shared ? shared.provider[acquire](shared.scope) : this.local!;
     try {
-      await this.ready(timing, entry);
+      // Retries can reuse an entry, but each flight has its own notification outcome.
+      const wait = this.waitForSchema(entry, "read");
+      await this.ready(timing, entry, wait);
       this.checkOpen();
       if (entry.controller.signal.aborted) {
-        this.reportInvalidation(entry);
+        this.reportSchemaError(wait ?? entry, entry.controller.signal.reason);
         this.checkOpen();
       }
       if (this.planVersion !== entry.version) {

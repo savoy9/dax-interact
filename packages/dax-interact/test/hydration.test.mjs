@@ -240,6 +240,32 @@ test("clearing a session from the failure observer does not report the same wait
   assert.equal(source.calls.length, 4);
 });
 
+test("a peer clearing during failure cancels a retry without silencing its error", async t => {
+  const provider = new SharedSchemaProvider(), source = connector("Text"), errors = [];
+  source.error = new Error("offline");
+  let retry;
+  const first = visual(t, provider, "A", source, { onSchemaError(error) {
+    errors.push(error);
+    if (error === source.error) retry = first.hydrateInBackground();
+  } });
+  const peer = visual(t, provider, "A", source, { onSchemaError: () => provider.clear() });
+  await Promise.all([first.rewrite(dax, request), peer.hydrateInBackground()]);
+  await retry;
+  assert.equal(errors.length, 2);
+  assert.equal(errors[0], source.error);
+  assert.ok(errors[1] instanceof SchemaInvalidatedError);
+  assert.equal(source.calls.length, 4);
+});
+
+test("a queued clear cannot notify a failed reader twice", async t => {
+  const provider = new SharedSchemaProvider(), source = connector("Text"), errors = [];
+  source.error = new Error("offline");
+  const first = visual(t, provider, "A", source, { onSchemaError: e => errors.push(e) });
+  const peer = visual(t, provider, "A", source, { onSchemaError: () => queueMicrotask(() => provider.clear()) });
+  await Promise.all([first.rewrite(dax, request), peer.hydrateInBackground()]);
+  assert.deepEqual(errors, [source.error]);
+});
+
 test("failed scopes cool down implicit reads only; explicit retries, expiry and invalidation bypass the pause", async t => {
   const provider = new SharedSchemaProvider(), source = connector("Date");
   const clock = t.mock.method(Date, "now", () => 1000);
