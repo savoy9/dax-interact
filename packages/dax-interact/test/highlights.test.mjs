@@ -158,7 +158,9 @@ test("real rewrites align duplicate headers across strategies, keeping hidden ke
       appliedStrategy: result.appliedStrategy, addedOutputColumns: result.addedOutputColumns };
     const before = structuredClone(input);
     assert.deepEqual(normalizeHighlightResult({ ...input, connectorMapping: "ordinal" }), expected);
-    assert.deepEqual(normalizeHighlightResult({ ...input, connectorMapping: "ordinal", groupingKeys: [2, 1] }), expected);
+    assert.deepEqual(normalizeHighlightResult({ ...input, connectorMapping: "ordinal", groupingKeys: [2, 1, 0] }), expected);
+    assert.throws(() => normalizeHighlightResult({ ...input, connectorMapping: "ordinal", groupingKeys: [2, 1] }),
+      /Insufficient groupingKeys/);
     assert.throws(() => normalizeHighlightResult({ ...input, connectorMapping: "ordinal", groupingKeys: [0, 1] }),
       /Insufficient groupingKeys/);
     const mapped = overrides => normalizeHighlightResult({ ...input, connectorMapping: "ordinal",
@@ -273,6 +275,53 @@ test("overrides must pair every proven key and rollup flag across reordered conn
   const repeated = input.analysis.outputColumns.map(c => c.name === "ID" ? { ...c, name: "Month" } : c);
   assert.throws(() => normalizeHighlightResult({ ...input, analysis: { ...input.analysis, outputColumns: repeated },
     groupingKeys: keys }), /Insufficient groupingKeys/);
+});
+
+test("a rewrite-added grouping column distinguishes subtotals in inferred and explicit keys", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const plan = await client.prepare(`EVALUATE SUMMARIZECOLUMNS(
+    ROLLUPADDISSUBTOTAL('Trend Date'[Year Month], "Total"),
+    "Label", 'Trend Date'[Year Month], "Sales", [Net sales EUR])`);
+  const highlightOutputs = [{ name: "Sales" }];
+  const { dax, highlightDax, appliedStrategy, addedOutputColumns } = await plan.rewrite({
+    highlights: request.filters, highlightOutputs, highlightMode: "dualQuery", orderBy: [{ alias: "Label" }],
+  });
+  for (const query of [dax, highlightDax]) assert.match(query, /SUMMARIZECOLUMNS\('Trend Date'\[Month Start\],/);
+  const columns = [...addedOutputColumns, ...plan.analysis.outputColumns];
+  const input = {
+    analysis: plan.analysis, appliedStrategy, addedOutputColumns, highlightOutputs,
+    table: { columns, rows: [["2026-01-01", null, true, "Jan", 10]] },
+    highlightTable: { columns, rows: [["2026-02-01", null, true, "Feb", 99]] },
+  };
+  const keys = ["Year Month", "Total"];
+  for (const groupingKeys of [undefined, [...keys, "Month Start"]]) {
+    const result = normalizeHighlightResult({ ...input, groupingKeys });
+    assert.deepEqual(result.matched, [false]);
+    assert.deepEqual(result.highlighted.rows, [["2026-01-01", null, true, "Jan", null]]);
+    assert.deepEqual(result.extraSubsetRows, [0]);
+  }
+  assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: keys }), /Insufficient groupingKeys/);
+  assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: [...keys, "Label"] }), /Insufficient groupingKeys/);
+});
+
+test("a rewrite-added SELECTCOLUMNS sort alias is not a required key", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const plan = await client.prepare(`EVALUATE SELECTCOLUMNS('Trend Date',
+    "Label", 'Trend Date'[Year Month], "Sales", [Net sales EUR])`);
+  const highlightOutputs = [{ name: "Sales" }];
+  const { dax, appliedStrategy, addedOutputColumns } = await plan.rewrite({
+    highlights: request.filters, highlightOutputs, highlightMode: "dualQuery", orderBy: [{ alias: "Label" }],
+  });
+  assert.match(dax, /"__ix_sort0", 'Trend Date'\[Month Start\]/);
+  const columns = [...plan.analysis.outputColumns, ...addedOutputColumns];
+  const result = normalizeHighlightResult({
+    analysis: plan.analysis, appliedStrategy, addedOutputColumns, highlightOutputs, groupingKeys: ["Label"],
+    table: { columns, rows: [["Jan", 10, "2026-01-01"]] },
+    highlightTable: { columns, rows: [["Jan", 5, "2026-01-01"]] },
+  });
+  assert.deepEqual(result.highlighted.rows, [["Jan", 5, "2026-01-01"]]);
 });
 
 test("rollup overrides must include authored grouping keys used for sorting", async t => {

@@ -50,7 +50,7 @@ export interface SelectedHighlightOptions<
   highlightOutputs?: readonly (OutputReference & { baseline?: Header; highlight?: Header; missing?: 0 | null })[];
   /** Use final DAX positions only if the connector preserves projection order. */
   connectorMapping?: "name" | "ordinal";
-  /** Include every proven key and flag. Use [] only to assert a single-row KPI. */
+  /** Include every proven key and flag, including rewrite-added grouping columns. Use [] only for a single-row KPI. */
   groupingKeys?: readonly (Header | { baseline: Header; highlight: Header })[];
 }
 
@@ -169,8 +169,12 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   const header = connectorHeader(options, baseline, subset);
   const keys: number[] = [], sourceKeys: number[] = [];
   // Older analysis lost the original role of sort helpers. Require those keys unless ruled out.
-  const proven = outputs.filter(o => o.role === "groupingKey" || o.role === "rollupFlag" ||
+  const proven: OutputIdentity[] = outputs.filter(o => o.role === "groupingKey" || o.role === "rollupFlag" ||
     (o.role === "sortHelper" && o.isGroupingKey !== false));
+  // Core qualifies added grouping columns with a table, but not SELECTCOLUMNS sort aliases.
+  for (const output of added) {
+    if (output.role === "sortHelper" && output.table !== undefined) proven.push(output);
+  }
   if (groupingKeys !== undefined) {
     if (!Array.isArray(groupingKeys)) throw new Error("Supply groupingKeys as an array.");
     for (const key of groupingKeys) {
