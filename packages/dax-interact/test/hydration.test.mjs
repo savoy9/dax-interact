@@ -302,9 +302,10 @@ test("failed scopes cool down implicit reads only; explicit retries, expiry and 
   const other = visual(t, provider, "B", source);
   source.error = new Error("offline");
   const plan = await first.prepare(dax);
+  const prepare = t.mock.method(first.bridge, "prepareQuery");
   const degraded = await plan.rewrite(request);
   assert.equal(degraded.status, "degraded");
-  assert.equal(degraded.metrics.prepareMs, 0);
+  assert.equal(prepare.mock.callCount(), 0);
   assert.equal((await peer.rewrite(dax, request)).status, "degraded");
   assert.equal(source.calls.length, 4);
   await other.analyzeQuery(dax);
@@ -314,6 +315,7 @@ test("failed scopes cool down implicit reads only; explicit retries, expiry and 
   source.error = undefined;
   await peer.refreshSchema();
   assert.match((await plan.rewrite(request)).dax, dateLiteral);
+  assert.equal(prepare.mock.callCount(), 1);
   assert.equal(source.calls.length, 16);
   wall.mock.mockImplementation(() => 30_000);
   clock.mock.mockImplementation(() => 31000);
