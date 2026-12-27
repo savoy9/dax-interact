@@ -45,6 +45,7 @@ export interface SelectedHighlightOptions<
   H extends HighlightTable = HighlightTable, M extends Mode = Mode,
 > extends Tables<T, B, H, M> {
   analysis: Pick<QueryAnalysis, "outputColumns" | "outputColumnsComplete" | "groupingKeysComplete">;
+  /** Pass result.addedOutputColumns from the rewrite, including for separate queries. */
   addedOutputColumns?: readonly AddedOutputColumn[];
   /** Prepared references from the request, optionally annotated with exact connector headers or positions. */
   highlightOutputs?: readonly (OutputReference & { baseline?: Header; highlight?: Header; missing?: 0 | null })[];
@@ -114,14 +115,16 @@ function legacyMapping({ groupingKeys, measures }: HighlightOptions, column: Col
 
 function connectorHeader({ analysis, addedOutputColumns: added = [], connectorMapping = "name" }: SelectedHighlightOptions,
   baseline: HighlightTable, subset?: HighlightTable) {
+  const outputs = analysis.outputColumns;
+  const width = outputs.length + added.length;
+  if (analysis.outputColumnsComplete &&
+      (baseline.columns.length !== width || (subset && subset.columns.length !== width)))
+    throw new Error(`Expected ${width} columns in each result table. Pass result.addedOutputColumns and the full rewritten tables.`);
   if (connectorMapping === "name") return (output: OutputIdentity) => output;
   if (connectorMapping !== "ordinal")
     throw new Error("Expected name or ordinal connectorMapping.");
-  const outputs = analysis.outputColumns;
-  const width = outputs.length + added.length;
-  if (!analysis.outputColumnsComplete || outputs.some((o, i) => o.ordinal !== i) ||
-      baseline.columns.length !== width || (subset && subset.columns.length !== width))
-    throw new Error("Ordinal mapping requires complete analysis and the full rewritten connector shape.");
+  if (!analysis.outputColumnsComplete || outputs.some((o, i) => o.ordinal !== i))
+    throw new Error("Ordinal mapping requires complete analysis with consecutive prepared ordinals.");
   // Prepared ordinals skip every inserted column; added ordinals are already final.
   const positions = new Map<OutputIdentity, number>();
   const inserted = new Set<number>();
@@ -165,7 +168,7 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   if (mode && (!Array.isArray(measures) || !measures.length))
     throw new Error("Supply the explicit highlightOutputs from the active request.");
   if (pairs.length !== (paired ? measures.length : 0))
-    throw new Error("Expected exactly the selected highlight pairs in addedOutputColumns for singleQuery only.");
+    throw new Error("Expected exactly the selected highlight pairs in result.addedOutputColumns for singleQuery only.");
   const header = connectorHeader(options, baseline, subset);
   const keys: number[] = [], sourceKeys: number[] = [];
   // Older analysis lost the original role of sort helpers. Require those keys unless ruled out.

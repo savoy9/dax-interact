@@ -303,6 +303,21 @@ test("a rewrite-added grouping column distinguishes subtotals in inferred and ex
   }
   assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: keys }), /Insufficient groupingKeys/);
   assert.throws(() => normalizeHighlightResult({ ...input, groupingKeys: [...keys, "Label"] }), /Insufficient groupingKeys/);
+
+  const { addedOutputColumns: omitted, ...withoutAdditions } = input;
+  const error = /result\.addedOutputColumns/;
+  for (const groupingKeys of [undefined, keys]) {
+    assert.throws(() => normalizeHighlightResult({ ...withoutAdditions, groupingKeys }), error);
+  }
+  const preparedOnly = table => ({
+    columns: plan.analysis.outputColumns, rows: table.rows.map(row => row.slice(omitted.length)),
+  });
+  for (const side of ["table", "highlightTable"]) {
+    const shorter = preparedOnly(input[side]);
+    assert.throws(() => normalizeHighlightResult({ ...withoutAdditions, [side]: shorter }), error);
+    assert.throws(() => normalizeHighlightResult({ ...input, [side]: shorter }), error);
+  }
+  assert.throws(() => normalizeHighlightResult({ ...withoutAdditions, connectorMapping: "ordinal" }), error);
 });
 
 test("a rewrite-added SELECTCOLUMNS sort alias is not a required key", async t => {
@@ -462,7 +477,8 @@ test("unproven shapes need explicit connector keys; both tables must have unique
 });
 
 test("rejects ambiguous or inconsistent prepared selections, pairs and connector positions", () => {
-  const duplicate = { ...analysis, outputColumns: [...analysis.outputColumns, { name: "Sales", ordinal: 4 }] };
+  const duplicate = { ...analysis, outputColumns: analysis.outputColumns.map(o =>
+    o.name === "__hl_Units" ? { ...o, name: "Sales" } : o) };
   for (const overrides of [
     { analysis: duplicate }, { highlightOutputs: [{ name: "Sales", ordinal: 0 }, { ordinal: 2 }] },
     { highlightOutputs: [{ name: "Sales" }, { ordinal: 1 }] },
