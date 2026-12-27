@@ -1019,7 +1019,7 @@ impl Plan {
             .collect()
     }
 
-    fn single_input(&self, input: Id) -> Option<Id> {
+    fn unhinted_input(&self, input: Id) -> Option<Id> {
         let id = self.ast.unwrap(input);
         if !self.hint(input).is_empty() || !self.hint(id).is_empty() {
             return None;
@@ -1029,10 +1029,7 @@ impl Plan {
         }
         let v = self.resolve_variable(id, true)?;
         let projection = self.ast.unwrap(v.expression);
-        (self.variable_hint(v).is_empty()
-            && self.hint(projection).is_empty()
-            && self.visible_uses(v) == [id])
-        .then_some(projection)
+        (self.variable_hint(v).is_empty() && self.hint(projection).is_empty()).then_some(projection)
     }
 
     fn only_filter_uses(&self, v: Variable) -> bool {
@@ -2399,7 +2396,7 @@ impl Plan {
                 if output
                     && !forced
                     && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
-                    && let Some(input) = self.single_input(args[0])
+                    && let Some(input) = self.unhinted_input(args[0])
                     && let Some(site) = self.projected_enumeration(input, false) =>
             {
                 // Narrow the keys, not the filter context of the per-key calculations.
@@ -2407,6 +2404,10 @@ impl Plan {
                 let extensions = self.ast.projections(e);
                 if extensions.is_empty()
                     || extensions.len() * 2 + 1 != args.len()
+                    // A query-defined measure can also read the projection or its source.
+                    || self.dependencies(args[0], true).iter().any(|v| {
+                        self.ast.var_uses(v.declaration).len() != 1 && self.is_table(v.expression)
+                    })
                     || extensions.iter().any(|p| {
                         eq(alias, &p.alias)
                             || self.dependencies(p.expression, true).iter().any(|v| {
