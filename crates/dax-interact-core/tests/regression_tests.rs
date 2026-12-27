@@ -707,6 +707,8 @@ fn filter_reset_selected_columns_used_only_as_calculate_filters_stay_responsive(
         format!("CALCULATETABLE({keys})"),
         format!("KEEPFILTERS({keys})"),
         format!("TREATAS({keys}, 'Account'[Key])"),
+        format!("TREATAS(FILTER({keys}, 'Account'[Key] > 0), 'Account'[Key])"),
+        format!("TREATAS(TOPN(1, {keys}, 'Account'[Key]), 'Account'[Key])"),
         "KEEPFILTERS(ALLNOBLANKROW('Account'[Key]))".into(),
     ] {
         let query = format!(r#"EVALUATE ROW("N", CALCULATE([Net sales EUR], {filter}))"#);
@@ -812,6 +814,44 @@ fn filter_reset_allselected_only_inherits_row_expressions() {
         ),
     ] {
         let query = format!(r#"EVALUATE ROW("N", {value})"#);
+        let result = run_analyze(&query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+        assert_eq!(
+            has_diag(&result, "DAXR3010_FILTER_RESET"),
+            warn,
+            "{query}: {result}"
+        );
+    }
+}
+
+#[test]
+fn filter_reset_allselected_scalar_date_arguments_do_not_create_shadows() {
+    let schema = schema_value();
+    for function in ["FIRSTDATE", "LASTDATE"] {
+        let date = "'Trend Date'[Month Start]";
+        let query = format!(
+            r#"EVALUATE ROW("Months", DATEDIFF({function}({date}), CALCULATE(MAX({date}), ALLSELECTED({date})), MONTH))"#
+        );
+        let result = run_analyze(&query, None, Some(&schema));
+        assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+        assert!(
+            !has_diag(&result, "DAXR3010_FILTER_RESET"),
+            "{query}: {result}"
+        );
+    }
+}
+
+#[test]
+fn filter_reset_allselected_identity_treatas_keeps_filtered_iterator_keys() {
+    let schema = schema_value();
+    for (source, warn) in [
+        ("VALUES('Account'[Key])", false),
+        ("DISTINCT('Account'[Key])", false),
+        ("VALUES('Regions'[Key])", true),
+    ] {
+        let query = format!(
+            r#"EVALUATE ROW("N", XNPV(TREATAS({source}, 'Account'[Key]), CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key])), TODAY(), 0.1))"#
+        );
         let result = run_analyze(&query, None, Some(&schema));
         assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
         assert_eq!(

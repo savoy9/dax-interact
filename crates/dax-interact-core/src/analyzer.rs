@@ -263,6 +263,13 @@ impl Plan {
         self.ast.qualified_name(id)
     }
 
+    fn same_column(&self, left: Id, right: Id) -> bool {
+        matches!(
+            (self.qualified(left), self.qualified(right)),
+            (Some((t, c)), Some((table, column))) if eq(t, table) && eq(c, column)
+        )
+    }
+
     pub(crate) fn operator(&self, id: Id) -> &str {
         self.ast
             .tree
@@ -761,6 +768,20 @@ impl Plan {
                 let index = match ast.function(source) {
                     "FILTER" | "KEEPFILTERS" | "DISTINCT" => 0,
                     "TOPN" => 1,
+                    "TREATAS" => {
+                        let [values, target] = ast.args(source)[..] else {
+                            break;
+                        };
+                        let values = self.resolve_input(values);
+                        if matches!(ast.function(values), "VALUES" | "DISTINCT")
+                            && let [column] = ast.args(values)[..]
+                            && self.same_column(column, target)
+                        {
+                            source = values;
+                            continue;
+                        }
+                        break;
+                    }
                     _ => break,
                 };
                 let Some(&inner) = ast.args(source).get(index) else {
@@ -781,6 +802,9 @@ impl Plan {
                 "ALL" | "ALLNOBLANKROW" => (args.as_slice(), false),
                 "TREATAS" if args.len() > 1 => (&args[1..], false),
                 "" if ast.kind(source) == TableConstructorExpression => continue,
+                // Without a known iterator, a table result alone is not evidence
+                // of a wider shadow (e.g. FIRSTDATE coerced to a scalar in DATEDIFF).
+                _ if !definite_iterator => continue,
                 // Unclassified inputs may project a wider shadow with lineage.
                 _ => {
                     if selected.is_empty() {
@@ -882,12 +906,8 @@ impl Plan {
                 }
                 (Table | SelectedColumn, "TREATAS") if args.first() == Some(&expr) => {
                     if role == SelectedColumn
-                        && self.resolve_input(expr) == reset
                         && let [_, target] = args[..]
-                        && let Some((table, name)) = self.qualified(target)
-                        && self
-                            .qualified(ast.args(reset)[0])
-                            .is_some_and(|(t, n)| eq(t, table) && eq(n, name))
+                        && self.same_column(ast.args(reset)[0], target)
                     {
                         pending.push((call, SelectedColumn))
                     } else {
