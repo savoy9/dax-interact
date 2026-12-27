@@ -248,7 +248,7 @@ struct Layer<'a> {
     model: Option<&'a str>,
     strict: Option<bool>,
     parameters: BTreeMap<String, (&'a str, &'a Value)>,
-    bindings: BTreeMap<&'a str, &'a Value>,
+    bindings: Option<BTreeMap<&'a str, &'a Value>>,
     expected_outputs: Option<&'a Value>,
 }
 
@@ -292,6 +292,7 @@ impl<'a> Layer<'a> {
     ) -> Result<(), String> {
         if let Some(bindings) = other.bindings.as_ref().and_then(Value::as_object) {
             self.bindings
+                .get_or_insert_default()
                 .extend(bindings.iter().map(|(k, v)| (k.as_str(), v)));
         }
         if let Some(expected) = &other.expected_outputs
@@ -434,8 +435,8 @@ pub fn resolve_project(
             let bindings: BTreeMap<_, _> = parameters.into_values().collect();
             config["parameters"] = json!(bindings);
         }
-        if !exact.bindings.is_empty() {
-            config["bindings"] = json!(exact.bindings);
+        if let Some(bindings) = exact.bindings {
+            config["bindings"] = json!(bindings);
         }
         if let Some(expected) = exact.expected_outputs {
             config["expectedOutputs"] = expected.clone();

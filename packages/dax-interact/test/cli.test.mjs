@@ -74,6 +74,23 @@ function projectCheck(cwd, status, ...args) {
   return status === 2 ? node.stderr : JSON.parse(node.stdout);
 }
 
+test("project resolution preserves explicit empty bindings on clear", async t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-empty-bindings-"));
+  const client = new DaxClient();
+  t.after(() => { client.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const dax = "EVALUATE ROW(";
+  const settings = { bindings: {} };
+  writeFileSync(join(root, "dax-interact.config.json"), JSON.stringify({ queries: { "bound.dax": settings } }));
+  for (const file of ["bound.dax", "plain.dax"]) writeFileSync(join(root, file), dax);
+  const [bound, plain] = await resolveProject(root);
+  assert.equal(plain.config, undefined);
+  const direct = await client.rewrite({ dax, ...settings });
+  assert.equal(direct.status, "refused");
+  const resolved = bound.config && JSON.parse(bound.config);
+  assert.equal((await client.rewrite({ dax, ...resolved })).status, direct.status);
+  assert.deepEqual(resolved, settings);
+});
+
 test("named uses share a template and consumer without inferring routing or overwriting expectations", async t => {
   const root = mkdtempSync(join(tmpdir(), "dax-bindings-"));
   const client = new DaxClient({ schema });
