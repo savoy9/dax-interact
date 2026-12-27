@@ -266,6 +266,20 @@ impl Model {
         }
         expanded
     }
+
+    pub fn inactive_lookup(&self, base: (&str, &str), lookup: (&str, &str)) -> bool {
+        list(&self.schema["relationships"]).iter().any(|r| {
+            let connects = |from: (&str, &str), to: (&str, &str)| {
+                same(&r["fromTable"], from.0)
+                    && same(&r["fromColumn"], from.1)
+                    && same(&r["toTable"], to.0)
+                    && same(&r["toColumn"], to.1)
+            };
+            r["isActive"] == false
+                && (is_one(r, "toCardinality", true) && connects(base, lookup)
+                    || is_one(r, "fromCardinality", false) && connects(lookup, base))
+        })
+    }
 }
 
 pub(crate) fn same(v: &Value, expected: &str) -> bool {

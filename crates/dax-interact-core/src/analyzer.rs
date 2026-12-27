@@ -702,7 +702,12 @@ impl Plan {
                 let modifier = ast.unwrap(arg);
                 if ast.function(modifier) == "USERELATIONSHIP"
                     && let [a, b] = ast.args(modifier)[..]
-                    && expanded.contains(&key(ast.name(a))) != expanded.contains(&key(ast.name(b)))
+                    && let (Some(a), Some(b)) = (self.qualified(a), self.qualified(b))
+                    && [(a, b), (b, a)].into_iter().any(|(base, lookup)| {
+                        expanded.contains(&key(base.0))
+                            && !expanded.contains(&key(lookup.0))
+                            && self.model.inactive_lookup(base, lookup)
+                    })
                 {
                     return false;
                 }
@@ -805,19 +810,21 @@ impl Plan {
         } else {
             ResetRole::Table
         };
+        // Local declarations aren't in the query-chain variable map. Unlike
+        // a query VAR, a measure-local VAR inherits the caller's context.
+        if !selected.is_empty()
+            && self.inside_ignored_declaration(reset, ast.root())
+            && !self.in_definition(reset)
+            && !self.filtered_at(reset, comparison_tables)
+        {
+            return Some(ResetRole::Table);
+        }
         for call in ast.ancestors(reset) {
             // A materialized selection excluded from injection can replace
             // the consumer's filters even when used only as a CALCULATE filter.
             if !selected.is_empty()
-                && matches!(
-                    ast.kind(call),
-                    VariableDeclaration | QueryVariableDefinition
-                )
-                && let Some(expression) = ast.expr(call)
-                && (self.ignored(Variable {
-                    declaration: call,
-                    expression,
-                }) || self.sites.iter().any(|s| s.forced))
+                && let Some(&variable) = self.variables.get(&call)
+                && (self.ignored(variable) || self.sites.iter().any(|s| s.forced))
                 && !self.filtered_at(reset, comparison_tables)
             {
                 return Some(ResetRole::Table);
@@ -926,16 +933,21 @@ impl Plan {
     }
 
     fn all_columns_preserved(&self, table: &str, preserved: &[Id]) -> bool {
+        let covered = |field: &Value| {
+            preserved.iter().any(|&p| {
+                self.qualified(p)
+                    .is_some_and(|(t, name)| eq(t, table) && model::same(field, name))
+            })
+        };
         let mut fields = list(&self.model.schema["columns"])
             .iter()
             .filter(|c| model::same(&c["table"], table))
             .peekable();
         fields.peek().is_some()
-            && fields.all(|c| {
-                preserved.iter().any(|&p| {
-                    self.qualified(p)
-                        .is_some_and(|(t, name)| eq(t, table) && model::same(&c["name"], name))
-                })
+            && fields.all(|c| covered(&c["name"]))
+            && list(&self.model.schema["relationships"]).iter().all(|r| {
+                (!model::same(&r["fromTable"], table) || covered(&r["fromColumn"]))
+                    && (!model::same(&r["toTable"], table) || covered(&r["toColumn"]))
             })
     }
 
@@ -980,7 +992,7 @@ impl Plan {
             };
             let args = ast.args(call);
             match (role, ast.function(call)) {
-                (Table | SelectedColumn, "SUMMARIZECOLUMNS" | "ADDMISSINGITEMS")
+                (Table | SelectedColumn | Remapped, "SUMMARIZECOLUMNS" | "ADDMISSINGITEMS")
                     if parameters::is_filter_argument(ast, expr)
                         && self.intersects_reset(call, expr, reset) => {}
                 (Table | SelectedColumn | Remapped, "FILTER" | "KEEPFILTERS" | "NONVISUAL")

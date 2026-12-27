@@ -607,6 +607,10 @@ fn filter_reset_allexcept_checks_reversed_lookup_relationships() {
     let result = run_analyze(activated, None, Some(&schema));
     assert!(!has_diag(&result, "DAXR1000_PARSE"), "{result}");
     assert!(has_diag(&result, "DAXR3010_FILTER_RESET"), "{result}");
+
+    let lookup = r#"EVALUATE ROW("N", CALCULATE(CALCULATE(COUNTROWS('Product'), ALLEXCEPT('Product', 'Product'[Key], 'Product'[Color])), USERELATIONSHIP('Sales'[Product Key], 'Product'[Key])))"#;
+    let result = run_analyze(lookup, None, Some(&schema));
+    assert!(!has_diag(&result, "DAXR3010_FILTER_RESET"), "{result}");
 }
 
 #[test]
@@ -766,6 +770,8 @@ fn filter_reset_selected_nested_local_var_checks_its_own_placement() {
     let inside = format!("DEFINE VAR n = ROW(\"N\", {local} RETURN {count})\nEVALUATE n");
     assert_selected_reset(&outside, Some(&schema_value()), true);
     assert_selected_reset(&inside, Some(&schema_value()), false);
+    let measure = "DEFINE MEASURE 'Invoices'[Sel] = VAR ks = ALLSELECTED('Account'[Key]) RETURN CALCULATE([Net sales EUR], ks)\nEVALUATE\n-- @dax-interact: filter-target\nSUMMARIZECOLUMNS('Account'[Account Type], \"S\", [Sel])";
+    assert_selected_reset(measure, Some(&schema_value()), false);
 }
 
 fn assert_selected_reset(query: &str, schema: Option<&Value>, warn: bool) {
@@ -788,6 +794,8 @@ fn assert_selected_reset(query: &str, schema: Option<&Value>, warn: bool) {
 
 #[test]
 fn filter_reset_selected_keepfilters_only_intersects_the_destination() {
+    let summary = r#"EVALUATE SUMMARIZECOLUMNS('Account'[Key], KEEPFILTERS(TREATAS(ALLSELECTED('Account'[Key]), 'Regions'[Key])), "N", [Net sales EUR])"#;
+    assert_selected_reset(summary, Some(&schema_value()), false);
     for (table, warn) in [("Regions", true), ("Account", false)] {
         let query = format!(
             r#"EVALUATE ROW("N", CALCULATE(COUNTROWS('{table}'), KEEPFILTERS(TREATAS(ALLSELECTED('Account'[Key]), '{table}'[Key]))))"#
@@ -819,6 +827,9 @@ fn filter_reset_selected_table_requires_every_column_to_be_covered() {
     let mut schema = schema_value();
     assert_selected_reset(query, Some(&schema), false);
     assert_selected_reset(query, None, true);
+    let mut incomplete = schema.clone();
+    incomplete["relationships"] = json!([{"fromTable":"Invoices","fromColumn":"Customer Key","toTable":"Account","toColumn":"Other"}]);
+    assert_selected_reset(query, Some(&incomplete), true);
     schema["columns"]
         .as_array_mut()
         .unwrap()
