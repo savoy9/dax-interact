@@ -438,26 +438,29 @@ fn rolling_window_respects_ignored_projection_inside_parentheses() {
 fn rolling_window_rejects_shared_keys_in_query_measures() {
     let mut selection = since_january();
     selection["lower"] = json!("2024-01-29");
-    for shared in ["DayKeys", "Days", "AllDays"] {
-        let query = format!(
-            r#"DEFINE
-VAR AllDays = ALL('T'[D])
+    let tables = r#"VAR AllDays = ALL('T'[D])
 VAR Days = FILTER(AllDays, 'T'[D] >= DATE(2024, 1, 25) && 'T'[D] <= DATE(2024, 1, 31))
-VAR DayKeys = SELECTCOLUMNS(Days, "AsOfDay", 'T'[D])
-MEASURE 'T'[KeyCount] = COUNTROWS({shared})
-EVALUATE ADDCOLUMNS(DayKeys, "N", [KeyCount])"#
-        );
-        for request in [
-            json!({"filters":[selection]}),
-            json!({"highlights":[selection], "highlightMode":"dualQuery"}),
+VAR DayKeys = SELECTCOLUMNS(Days, "AsOfDay", 'T'[D])"#;
+    for shared in ["DayKeys", "Days", "AllDays"] {
+        let measure = format!("MEASURE 'T'[KeyCount] = COUNTROWS({shared})");
+        for definitions in [
+            format!("{tables}\n{measure}"),
+            format!("{measure}\n{tables}"),
         ] {
-            let result = run_rewrite(&query, &request, None);
-            assert!(
-                result["dax"].is_null()
-                    && result["highlightDax"].is_null()
-                    && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"),
-                "{shared}: {result}"
-            );
+            let query =
+                format!("DEFINE\n{definitions}\nEVALUATE ADDCOLUMNS(DayKeys, \"N\", [KeyCount])");
+            for request in [
+                json!({"filters":[selection]}),
+                json!({"highlights":[selection], "highlightMode":"dualQuery"}),
+            ] {
+                let result = run_rewrite(&query, &request, None);
+                assert!(
+                    result["dax"].is_null()
+                        && result["highlightDax"].is_null()
+                        && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"),
+                    "{query}: {result}"
+                );
+            }
         }
     }
 }

@@ -2599,7 +2599,7 @@ impl Plan {
                     || extensions.len() * 2 + 1 != args.len()
                     // A query-defined measure can also read the projection or its source.
                     || self.dependencies(args[0], true).iter().any(|v| {
-                        self.ast.var_uses(v.declaration).len() != 1 && self.is_table(v.expression)
+                        self.ast.total_var_uses(v.declaration) != 1 && self.is_table(v.expression)
                     })
                     || extensions.iter().any(|p| {
                         eq(alias, &p.alias)
