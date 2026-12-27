@@ -682,7 +682,7 @@ impl Plan {
             })
     }
 
-    fn iterator_input(&self, call: Id, reset: Id) -> Option<Id> {
+    fn iterator_input(&self, call: Id, reset: Id) -> Option<(Id, bool)> {
         let ast = &self.ast;
         let function = ast.function(call);
         if function.is_empty() {
@@ -702,13 +702,23 @@ impl Plan {
                 .any(|p| ast.span(p.expression).contains(ast.span(reset))),
             "CONCATENATEX" | "TOPN" => offset % 2 == 0,
             "LINESTX" => true,
+            "XIRR" | "XNPV" => offset < 2,
             "FILTER" | "GENERATE" | "GENERATEALL" | "RANKX" | "SUMX" | "COUNTX" | "COUNTAX"
             | "AVERAGEX" | "GEOMEANX" | "MINX" | "MAXX" | "PRODUCTX" | "MEDIANX" | "STDEVX.S"
             | "STDEVX.P" | "FIRSTNONBLANK" | "LASTNONBLANK" | "VARX.S" | "VARX.P"
-            | "PERCENTILEX.INC" | "PERCENTILEX.EXC" => offset == 0,
+            | "FIRSTNONBLANKVALUE" | "LASTNONBLANKVALUE" | "PERCENTILEX.INC"
+            | "PERCENTILEX.EXC" => offset == 0,
+            _ if !table_function(function)
+                && !scalar_function(function)
+                && self.is_table(input.index()) =>
+            {
+                // An unclassified table-first call might iterate its input,
+                // but cannot prove that it hides an outer shadow.
+                return Some((input.index(), false));
+            }
             _ => false,
         };
-        per_row.then_some(input.index())
+        per_row.then_some((input.index(), true))
     }
 
     // Walk from the innermost iterator out. Only the first shadow for each
@@ -742,7 +752,7 @@ impl Plan {
             {
                 return Some(ResetRole::Table);
             }
-            let Some(input) = self.iterator_input(call, reset) else {
+            let Some((input, definite_iterator)) = self.iterator_input(call, reset) else {
                 continue;
             };
             let mut source = self.resolve_input(input);
@@ -780,6 +790,9 @@ impl Plan {
                 }
             };
             if inherits_filters && self.filtered_at(source, &self.tables(source)) {
+                if !definite_iterator {
+                    continue;
+                }
                 preserved.extend_from_slice(columns);
                 if !selected.is_empty()
                     && selected

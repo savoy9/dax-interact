@@ -793,6 +793,23 @@ fn filter_reset_allselected_only_inherits_row_expressions() {
         ),
         (format!("PERCENTILEX.INC({keys}, {selected}, 0.5)"), true),
         (format!("GEOMEANX({keys}, {selected})"), true),
+        (format!("XIRR({keys}, {selected}, TODAY())"), true),
+        (format!("XIRR({keys}, 1, TODAY() + {selected})"), true),
+        (format!("XIRR({keys}, 1, TODAY(), {selected})"), false),
+        (format!("XIRR({keys}, 1, TODAY(), 0.1, {selected})"), false),
+        (format!("XNPV({keys}, {selected}, TODAY(), 0.1)"), true),
+        (format!("XNPV({keys}, 1, TODAY() + {selected}, 0.1)"), true),
+        (format!("XNPV({keys}, 1, TODAY(), {selected})"), false),
+        (format!("CUSTOMX({keys}, {selected})"), true),
+        (
+            format!("CUSTOMX(VALUES('Account'[Key]), {selected})"),
+            false,
+        ),
+        (format!("CUSTOM(1, {selected})"), false),
+        (
+            format!("SUMX({keys}, CUSTOMX(VALUES('Account'[Key]), {selected}))"),
+            true,
+        ),
     ] {
         let query = format!(r#"EVALUATE ROW("N", {value})"#);
         let result = run_analyze(&query, None, Some(&schema));
@@ -802,6 +819,25 @@ fn filter_reset_allselected_only_inherits_row_expressions() {
             warn,
             "{query}: {result}"
         );
+    }
+}
+
+#[test]
+fn filter_reset_allselected_nonblank_value_shadows_only_its_column() {
+    let schema = schema_value();
+    for function in ["FIRSTNONBLANKVALUE", "LASTNONBLANKVALUE"] {
+        for (column, warn) in [("Key", false), ("Account Type", true)] {
+            let query = format!(
+                r#"EVALUATE ADDCOLUMNS(TREATAS({{1, 2}}, 'Account'[Key]), "N", {function}('Account'[{column}], CALCULATE([Net sales EUR], ALLSELECTED('Account'[Key]))))"#
+            );
+            let result = run_analyze(&query, None, Some(&schema));
+            assert!(!has_diag(&result, "DAXR1000_PARSE"), "{query}: {result}");
+            assert_eq!(
+                has_diag(&result, "DAXR3010_FILTER_RESET"),
+                warn,
+                "{query}: {result}"
+            );
+        }
     }
 }
 
