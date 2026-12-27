@@ -224,8 +224,8 @@ fn validate_row(view: &str, row: &mut Value, source: Source) -> Result<(), Strin
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| format!("Missing or invalid '{k}'."))
     };
-    let require = |k: &str| {
-        if row[k].is_null() {
+    let flag = |k: &str| {
+        if row.get(k).map_or(source == Source::File, Value::is_null) {
             return Err(format!("Missing '{k}'."));
         }
         Ok(())
@@ -233,15 +233,12 @@ fn validate_row(view: &str, row: &mut Value, source: Source) -> Result<(), Strin
     match view {
         "TABLES" => {
             text("name")?;
-            if source == Source::Connector {
-                return Ok(());
-            }
-            require("ishidden")?;
+            flag("ishidden")?;
             if row.get("iscalculationgroup").is_some() {
-                require("iscalculationgroup")?;
+                flag("iscalculationgroup")?;
             } else if !row
                 .get("calculationgroupprecedence")
-                .is_some_and(|v| v.is_null() || v.is_i64())
+                .map_or(source == Source::Connector, |v| v.is_null() || v.is_i64())
             {
                 return Err("Missing or invalid CalculationGroupPrecedence.".into());
             }
@@ -250,10 +247,8 @@ fn validate_row(view: &str, row: &mut Value, source: Source) -> Result<(), Strin
             text("table")?;
             let name = text("name")?;
             text("datatype")?;
-            if source == Source::File {
-                require("iskey")?;
-                require("ishidden")?;
-            }
+            flag("iskey")?;
+            flag("ishidden")?;
             match row.get("sortbycolumn") {
                 None if source == Source::Connector => {}
                 Some(Value::Null) => {}
@@ -273,9 +268,7 @@ fn validate_row(view: &str, row: &mut Value, source: Source) -> Result<(), Strin
             for k in ["fromtable", "fromcolumn", "totable", "tocolumn"] {
                 text(k)?;
             }
-            if source == Source::File || row.get("isactive").is_some() {
-                require("isactive")?;
-            }
+            flag("isactive")?;
             for k in ["fromcardinality", "tocardinality"] {
                 if source == Source::Connector && row.get(k).is_none() {
                     continue;

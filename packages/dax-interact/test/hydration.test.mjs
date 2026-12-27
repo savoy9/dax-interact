@@ -234,15 +234,15 @@ test("a local refresh upgrades an in-flight best-effort load before publication"
   assert.match(errors[0].message, /datatype/i);
 });
 
-test("connector success status and omitted relationship flags are valid, but null flags and HTTP failures are not", async t => {
-  const source = connector("Date"), errors = [];
+test("connector success status and omitted flags are valid, but null flags and HTTP failures are not", async t => {
+  const errors = [], table = { Name: "T" }, field = { Table: "T", Name: "D", DataType: "Date" };
   const relationship = { FromTable: "T", FromColumn: "D", ToTable: "T", ToColumn: "D" };
   const columns = Object.keys(relationship).map(name => ({ name: `[${name}]` }));
   let status = 200;
   const client = visual(t, new SharedSchemaProvider(), "A", {
     async executeQuery(query) {
-      const { table } = await source.executeQuery(query);
-      return { status, table: query.includes("RELATIONSHIPS") ? { columns, rows: [relationship] } : table };
+      return { status, table: query.includes("RELATIONSHIPS") ? { columns, rows: [relationship] }
+        : query.includes("TABLES") ? [table] : query.includes("COLUMNS") ? [field] : [] };
     },
   }, { onSchemaError: e => errors.push(e) });
   await client.hydrateInBackground();
@@ -253,12 +253,17 @@ test("connector success status and omitted relationship flags are valid, but nul
   assert.match(errors.pop().message, /missing advertised field 'isactive'/i);
   assert.equal(client.exportSchemaJson(), before);
   columns.pop();
-  for (const key of ["IsActive", "FromCardinality", "ToCardinality", "CrossFilteringBehavior", "CrossFilterBehavior"]) {
-    relationship[key] = null;
-    await client.refreshSchema();
-    assert.match(errors.pop().message, new RegExp(key, "i"));
-    assert.equal(client.exportSchemaJson(), before);
-    delete relationship[key];
+  for (const [row, keys] of [
+    [table, ["IsHidden", "IsCalculationGroup"]], [field, ["IsHidden", "IsKey"]],
+    [relationship, ["IsActive", "FromCardinality", "ToCardinality", "CrossFilteringBehavior", "CrossFilterBehavior"]],
+  ]) {
+    for (const key of keys) {
+      row[key] = null;
+      await client.refreshSchema();
+      assert.match(errors.pop().message, new RegExp(key, "i"));
+      assert.equal(client.exportSchemaJson(), before);
+      delete row[key];
+    }
   }
   relationship.IsActive = false;
   status = 503;
