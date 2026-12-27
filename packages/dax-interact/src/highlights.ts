@@ -103,7 +103,10 @@ function legacyMapping({ groupingKeys, measures }: HighlightOptions, column: Col
   if (!Array.isArray(groupingKeys) || !Array.isArray(measures) || !measures.length)
     throw new Error("Supply groupingKeys and at least one measure mapping.");
   const keys = groupingKeys.map(column);
-  const targets = measures.map(m => column(m?.name));
+  const targets = measures.map(m => {
+    if (typeof m?.name !== "string") throw new Error("Missing baseline column reference. Supply a measure name.");
+    return column(m.name);
+  });
   const sources = measures.map(m => {
     validateMissing(m.missing);
     if (mode === "singleQuery") {
@@ -183,8 +186,9 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   if (groupingKeys !== undefined) {
     if (!Array.isArray(groupingKeys)) throw new Error("Supply groupingKeys as an array.");
     for (const key of groupingKeys) {
-      keys.push(column(typeof key === "object" ? key.baseline : key));
-      if (subset) sourceKeys.push(source(typeof key === "object" ? key.highlight : key));
+      const mapped = key !== null && typeof key === "object";
+      keys.push(column(mapped ? key.baseline : key));
+      if (subset) sourceKeys.push(source(mapped ? key.highlight : key));
     }
   } else if (!complete || analysis.groupingKeysComplete !== true || !proven.length) {
     throw new Error("Supply explicit groupingKeys when row identity is not proven.");
