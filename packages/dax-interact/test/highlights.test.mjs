@@ -630,6 +630,11 @@ test("unproven shapes need explicit connector keys; both tables must have unique
     [["Jan", "Bolt", 2, null, 4], ["Jan", "Bolt", 1, 0, 5], ["Feb", "Bolt", 1, null, 6]]);
   const keys = mapped.groupingKeys.map(key => ({ ...key, name: undefined, ordinal: undefined }));
   assert.deepEqual(normalizeHighlightResult({ ...mapped, groupingKeys: keys }), normalizeHighlightResult(mapped));
+  for (const baseline of ["Month", 0]) {
+    const key = new Proxy({}, { get: (_, prop) => ({ baseline, highlight: 2 })[prop] });
+    assert.deepEqual(normalizeHighlightResult({ ...mapped, groupingKeys: [key, mapped.groupingKeys[1]] }),
+      normalizeHighlightResult(mapped));
+  }
   assert.throws(() => normalizeHighlightResult({ ...mapped, connectorMapping: "ordinal" }), /complete analysis/);
   assert.throws(() => normalizeHighlightResult({ ...mapped, groupingKeys: ["Month"] }), /Duplicate baseline/);
   assert.throws(() => normalizeHighlightResult({ ...mapped, highlightTable: { ...subset, rows: [...subset.rows, subset.rows[0]] } }),

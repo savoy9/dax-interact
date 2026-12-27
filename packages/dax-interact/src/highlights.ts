@@ -201,8 +201,9 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
     if (!Array.isArray(groupingKeys)) throw new Error("Supply groupingKeys as an array.");
     for (const key of groupingKeys) {
       const mapped = key !== null && typeof key === "object";
-      if (mapped && key.name === undefined && key.ordinal === undefined && "baseline" in key) {
-        keys.push(column(key.baseline));
+      const connectorKey = mapped && key.name === undefined && key.ordinal === undefined ? key.baseline : undefined;
+      if (connectorKey !== undefined) {
+        keys.push(column(connectorKey));
         if (subset) sourceKeys.push(source(key.highlight));
       } else {
         const ref = mapped ? header(resolve(key, "grouping key")) : key;
