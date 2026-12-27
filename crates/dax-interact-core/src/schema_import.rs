@@ -127,7 +127,10 @@ fn complete(payload: &Value, count: usize, source: Source) -> Result<(), String>
                 .is_some_and(|v| v.as_u64() != Some(count as u64))
         })
     {
-        return Err("Failed, incomplete or truncated result; supply the full result file.".into());
+        return Err(match source {
+            Source::File => "Failed, incomplete or truncated result; supply the full result file.",
+            Source::Connector => "Failed, incomplete or truncated result; return all rows from executeQuery or reject the request.",
+        }.into());
     }
     Ok(())
 }

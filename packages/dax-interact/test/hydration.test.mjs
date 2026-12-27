@@ -268,7 +268,7 @@ test("connector success status and omitted flags are valid, but null flags and H
   relationship.IsActive = false;
   status = 503;
   await client.refreshSchema();
-  assert.match(errors.pop().message, /incomplete/i);
+  assert.match(errors.pop().message, /incomplete.*executeQuery/i);
   assert.equal(client.exportSchemaJson(), before);
 });
 
