@@ -106,6 +106,14 @@ function inventory(dir: string) {
 
 type Resolved = { path: string; schema: string | null; strict: boolean; config: string | null };
 
+export function resolveInventory(engine: WasmEngine, project: string, raw: string, paths: string[], file: boolean): Resolved[] {
+  try {
+    return JSON.parse(engine.resolveProject(raw, paths, file, process.platform === "win32"));
+  } catch (error) {
+    throw new Error(`${project}: ${error instanceof Error ? error.message : error}`, { cause: error });
+  }
+}
+
 export function queryPaths(path: string, hasConfig: boolean) {
   if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) return [path];
   if (hasConfig) throw new Error("--config applies to a single query file, not a directory.");
@@ -130,12 +138,7 @@ export function resolveQueries(engine: WasmEngine, start: string, path?: string,
       const name = child === ".." || child.startsWith(".." + sep) || isAbsolute(child) ? resolve(p) : child;
       return name.replaceAll(sep, "/");
     });
-    let queries: Resolved[];
-    try {
-      queries = JSON.parse(engine.resolveProject(raw, paths, file, process.platform === "win32"));
-    } catch (error) {
-      throw new Error(`${project}: ${error instanceof Error ? error.message : error}`, { cause: error });
-    }
+    const queries = resolveInventory(engine, project, raw, paths, file);
     result = [];
     for (const query of queries) {
       let name = resolve(root, query.path);

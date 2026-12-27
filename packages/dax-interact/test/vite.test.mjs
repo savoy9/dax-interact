@@ -48,6 +48,44 @@ async function checkAdditions(t, pattern) {
   }
 }
 
+test("an empty external include recovers on the first query", { timeout: 10000 },
+  t => checkFirstQuery(t, "queries/*.dax"));
+test("an exact external include recovers when the missing file appears", { timeout: 10000 },
+  t => checkFirstQuery(t, "queries/first.dax"));
+
+async function checkFirstQuery(t, pattern) {
+  const project = mkdtempSync(join(tmpdir(), "dax-first-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const root = join(project, "app"), queries = join(project, "queries");
+  mkdirSync(root);
+  mkdirSync(queries);
+  const config = join(project, "dax-interact.config.json");
+  writeFileSync(config, JSON.stringify({ include: [pattern] }));
+  const dev = await createServer({ root, logLevel: "silent", plugins: [daxPlugin()],
+    server: { port: 0, fs: { allow: [project] } } });
+  try {
+    const reloaded = Promise.withResolvers();
+    t.signal.addEventListener("abort", () => reloaded.reject(t.signal.reason), { once: true });
+    const original = dev.ws.send.bind(dev.ws);
+    const send = t.mock.method(dev.ws, "send", (...args) => {
+      if (args[0]?.type === "full-reload") reloaded.resolve();
+      return original(...args);
+    });
+    await dev.listen();
+    const error = send.mock.calls.find(call => call.arguments[0]?.type === "error");
+    assert.equal(error?.arguments[0].err.message, `${config}: No .dax files matched '${pattern}'.`);
+    const file = join(queries, "first.dax"), dax = 'EVALUATE ROW("First", 1)';
+    writeFileSync(file, dax);
+    await reloaded.promise;
+    const result = await dev.transformRequest(`/@fs/${file.replaceAll("\\", "/")}?interact`);
+    const mod = await import(`data:text/javascript;base64,${Buffer.from(result.code).toString("base64")}`);
+    assert.equal(mod.default.dax, dax);
+    assert.match(readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8"), /first\.dax\?interact/);
+  } finally {
+    await dev.close();
+  }
+}
+
 test("flat external includes ignore nested queries and don't reload for excluded additions", { timeout: 10000 }, async t => {
   const project = mkdtempSync(join(tmpdir(), "dax-flat-"));
   t.after(() => rmSync(project, { recursive: true, force: true }));

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { existsSync, readFileSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Plugin, ViteDevServer } from "vite";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
@@ -7,7 +7,7 @@ import { canBypass } from "./bypass.js";
 import { createEngine } from "./engine.js";
 import { identifierKey } from "./identifiers.js";
 import { configJson } from "./json.js";
-import { configName, discover, read, resolveQueries, type ProjectQuery } from "./project.js";
+import { configName, discover, read, resolveInventory, resolveQueries, type ProjectQuery } from "./project.js";
 import { publish } from "./schema-import.js";
 
 export interface ProjectOptions {
@@ -39,17 +39,24 @@ function outside(root: string, path: string) {
   return child === ".." || child.startsWith(".." + sep) || isAbsolute(child);
 }
 
-function queryDirectories(root: string, project: string) {
+function queryDirectories(engine: WasmEngine, root: string, project: string) {
   const dir = dirname(project), external = new Map<string, boolean>();
   if (key(dir) === key(root)) return external;
-  const { include }: { include?: string[] } = JSON.parse(read(project));
+  const raw = read(project);
+  // Like Core's project initializer, validate selectors without requiring any matches.
+  resolveInventory(engine, project, raw, [], true);
+  const { include }: { include?: string[] } = JSON.parse(raw);
   for (const pattern of include ?? ["**/*.dax"]) {
-    // Exact files are tracked separately. Watch the directory before the first glob.
-    const glob = pattern.search(/[*?[]/);
-    if (glob < 0) continue;
+    // Once present, an exact include is tracked as a file instead of a directory.
+    let glob = pattern.search(/[*?[]/);
+    if (glob < 0) {
+      if (existsSync(resolve(dir, pattern))) continue;
+      glob = pattern.length;
+    }
     const base = resolve(dir, pattern.slice(0, pattern.lastIndexOf("/", glob) + 1));
     const recursive = pattern.includes("/", glob) || pattern.slice(glob) === "**";
-    if (outside(root, base)) external.set(base, external.get(base) || recursive);
+    if (outside(root, base) && statSync(base, { throwIfNoEntry: false })?.isDirectory())
+      external.set(base, external.get(base) || recursive);
   }
   return external;
 }
@@ -200,9 +207,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
   const directories = new Map<string, { watcher: FSWatcher; recursive: boolean }>();
   let failure: Error | undefined;
 
-  function watchQueryDirectories(dev: ViteDevServer, project: string) {
-    if (dev.config.server.watch === null) return;
-    const next = queryDirectories(root, project);
+  function watchQueryDirectories(dev: ViteDevServer, next: Map<string, boolean>) {
     for (const [dir, current] of directories) {
       if (next.get(dir) === current.recursive) continue;
       current.watcher.close();
@@ -233,8 +238,9 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       }
       const project = discover(root);
       track(project ?? join(root, configName));
+      if (server && project && server.config.server.watch !== null)
+        watchQueryDirectories(server, queryDirectories(engine, root, project));
       const queries = settings(engine, root, options);
-      if (server && project) watchQueryDirectories(server, project);
       const overrides = new Map(Object.entries(options.configs ?? {}).map(([file, value]) => [key(resolve(root, file)), value]));
       const models = new Map<string, string>();
       const next = new Map<string, Artifact>();

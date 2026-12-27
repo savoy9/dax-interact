@@ -410,7 +410,7 @@ Start Vite or run a build before type-checking and include `dax-interact.generat
 
 Optional parameters accept `null` to clear the input. A scalar with `onEmpty: "elide"` requires an explicit value even if it has a default. `filterValues` accepts included set predicates or value lists; single-column lists accept both scalar cells and singleton rows. A `filterSlot` or `filterTable` without bound fields needs a predicate for nonempty input. Unused bindings remain in the query configuration but are not valid rewrite inputs.
 
-In development, edits to DAX, config or model snapshots refresh the imports. New queries matching project include patterns also refresh imports and declarations, even in sibling directories outside the Vite root. Vite's `server.fs.allow` still controls which files it can serve. Correct any errors shown in the Vite overlay to resume. Production builds fail on incompatible queries or strict warnings.
+In development, edits to DAX, config or model snapshots refresh the imports. New queries matching project include patterns also refresh imports and declarations, even in sibling directories outside the Vite root. An empty sibling directory still produces the CLI's no-match diagnostic; adding the first matching query clears it without restarting Vite. Vite's `server.fs.allow` still controls which files it can serve. Correct any errors shown in the Vite overlay to resume. Production builds fail on incompatible queries or strict warnings.
 
 ### Explicit file checks
 
