@@ -802,7 +802,7 @@ impl Plan {
                 matches!(
                     self.ast.kind(arg),
                     QualifiedName | QuotedName | IdentifierName
-                ) && self.ast.var_declaration(arg).is_none()
+                ) && !self.ast.is_variable(arg)
                     && !tables.is_empty()
                     && tables
                         .iter()
@@ -898,7 +898,7 @@ impl Plan {
                     if !self.in_definition(n)
                         && self.table_reference(self.consumer_expression(n)) =>
                 {
-                    self.ast.var_declaration(n).is_none() && !self.table_exists(name)
+                    !self.ast.is_variable(n) && !self.table_exists(name)
                 }
                 _ => false,
             };
@@ -1213,7 +1213,7 @@ impl Plan {
             }
             match self.ast.kind(n) {
                 QualifiedName | QuotedName => Some(self.ast.name(n).to_owned()),
-                IdentifierName if self.is_reference(n) && self.ast.var_declaration(n).is_none() => {
+                IdentifierName if self.is_reference(n) && !self.ast.is_variable(n) => {
                     Some(self.ast.name(n).to_owned())
                 }
                 _ => None,
