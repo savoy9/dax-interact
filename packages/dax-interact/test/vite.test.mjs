@@ -11,6 +11,31 @@ import { build, createLogger, createServer, preview } from "vite";
 import { installPacked } from "./packed.mjs";
 import { DaxClient } from "dax-interact";
 import { daxPlugin } from "dax-interact/build";
+import { queryDeclarations } from "../dist/vite.js";
+
+test("literal stars share one SDK fallback without widening ordinary imports", t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-types-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "node_modules"));
+  symlinkSync(process.cwd(), join(root, "node_modules", "dax-interact"), "junction");
+  // Windows cannot create these POSIX filenames, so feed the generator synthetic paths.
+  const artifact = name => ({ input: { path: `/queries/${name}` }, query: { dax: 'EVALUATE ROW("N", 1)' } });
+  const ordinary = artifact("plain.dax");
+  assert.doesNotMatch(queryDeclarations([ordinary]), /"\*\.dax\?interact"/);
+  writeFileSync(join(root, "queries.d.ts"), queryDeclarations([artifact("star*.dax"), ordinary, artifact("a*b.dax")]));
+  writeFileSync(join(root, "consumer.ts"), `
+    import query, { type Parameters } from "./star*.dax?interact";
+    import type { Parameters as Other } from "./a*b.dax?interact";
+    import type { Parameters as Plain } from "./plain.dax?interact";
+    const ready: import("dax-interact").InteractiveQuery = query;
+    const input: Parameters = { Count: 7 };
+    const other: Other = input;
+    // @ts-expect-error the ordinary parameterless import stays specific
+    const wrong: Plain = { Count: 7 };
+  `);
+  execFileSync(process.execPath, [fileURLToPath(import.meta.resolve("typescript/bin/tsc")),
+    "--strict", "--noEmit", "--module", "nodenext", "consumer.ts", "queries.d.ts"], { cwd: root, stdio: "inherit" });
+});
 
 test("adding sibling and nested queries refreshes declarations and imports without another edit",
   t => checkAdditions(t, "queries/**/*.dax"));
