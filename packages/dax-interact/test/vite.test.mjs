@@ -12,13 +12,17 @@ import { installPacked } from "./packed.mjs";
 import { DaxClient } from "dax-interact";
 import { daxPlugin } from "dax-interact/build";
 
-test("adding sibling and nested queries refreshes declarations and imports without another edit", async t => {
+test("adding sibling and nested queries refreshes declarations and imports without another edit",
+  t => checkAdditions(t, "queries/**/*.dax"));
+test("terminal ** discovers new sibling and nested queries", t => checkAdditions(t, "queries/**"));
+
+async function checkAdditions(t, pattern) {
   const project = mkdtempSync(join(tmpdir(), "dax-watch-"));
   t.after(() => rmSync(project, { recursive: true, force: true }));
   const root = join(project, "app"), queries = join(project, "queries");
   mkdirSync(root);
   mkdirSync(queries);
-  writeFileSync(join(project, "dax-interact.config.json"), JSON.stringify({ include: ["queries/**/*.dax"] }));
+  writeFileSync(join(project, "dax-interact.config.json"), JSON.stringify({ include: [pattern] }));
   writeFileSync(join(queries, "seed.dax"), 'EVALUATE ROW("N", 1)');
   const dev = await (await createServer({ root, logLevel: "silent", plugins: [daxPlugin()],
     server: { port: 0, fs: { allow: [project] } } })).listen();
@@ -42,7 +46,7 @@ test("adding sibling and nested queries refreshes declarations and imports witho
   } finally {
     await dev.close();
   }
-});
+}
 
 function buildProject(t, config, entry) {
   const root = mkdtempSync(join(tmpdir(), "dax-project-"));

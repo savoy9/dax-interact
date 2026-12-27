@@ -48,7 +48,8 @@ function queryDirectories(root: string, project: string) {
     const glob = pattern.search(/[*?[]/);
     if (glob < 0) continue;
     const base = resolve(dir, pattern.slice(0, pattern.lastIndexOf("/", glob) + 1));
-    if (outside(root, base)) external.set(base, external.get(base) || pattern.includes("/", glob));
+    const recursive = pattern.includes("/", glob) || pattern.slice(glob) === "**";
+    if (outside(root, base)) external.set(base, external.get(base) || recursive);
   }
   return external;
 }
