@@ -3,11 +3,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
-import { build, createLogger, createServer, preview } from "vite";
+import { build, createLogger, createServer, normalizePath, preview } from "vite";
 import { installPacked } from "./packed.mjs";
 import { DaxClient } from "dax-interact";
 import { daxPlugin } from "dax-interact/build";
@@ -176,6 +176,32 @@ test("interactive imports reject lossy defaults but accept equivalent decimal no
   }
 });
 
+test("dev imports respect Vite's file policy for both selected paths and real targets", async t => {
+  const project = mkdtempSync(join(tmpdir(), "dax-policy-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const root = join(project, "app"), local = join(root, "local"), sibling = join(project, "sibling");
+  mkdirSync(local, { recursive: true });
+  mkdirSync(sibling);
+  const dax = 'EVALUATE ROW("N", 1)';
+  for (const file of ["app/local/ok.dax", "app/local/blocked.dax", "sibling/other.dax"])
+    writeFileSync(join(project, file), dax);
+  symlinkSync(sibling, join(root, "external"), "junction");
+  symlinkSync(local, join(root, "internal"), "junction");
+  symlinkSync(local, join(project, "alias"), "junction");
+  writeFileSync(join(project, "dax-interact.config.json"), JSON.stringify({ include: ["**/*.dax"] }));
+  const dev = await (await createServer({ root, logLevel: "silent", plugins: [daxPlugin()],
+    server: { port: 0, fs: { allow: [root], deny: ["**/blocked.dax"] } } })).listen();
+  try {
+    const load = file => dev.environments.client.pluginContainer.load(normalizePath(join(project, file)) + "?interact");
+    assert.match(await load("app/local/ok.dax"), /EVALUATE ROW/);
+    assert.match(await load("app/internal/ok.dax"), /EVALUATE ROW/);
+    for (const file of ["sibling/other.dax", "app/local/blocked.dax", "app/external/other.dax", "alias/ok.dax"])
+      await assert.rejects(load(file), /server\.fs/, file);
+  } finally {
+    await dev.close();
+  }
+});
+
 test("selected aliases of an excluded query retain distinct configurations", async t => {
   const settings = value => ({ parameters: { Count: { kind: "scalar", default: value } } });
   const { root, load } = buildProject(t, JSON.stringify({
@@ -235,6 +261,7 @@ function assertRewrite(result) {
 
 test("configured Vite imports follow CLI settings, live diagnostics and safe defaults", { timeout: 120000 }, async t => {
   const project = fixture(t);
+  symlinkSync(dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), join(project, "node_modules", "vite"), "junction");
   const { daxPlugin } = await import(pathToFileURL(join(project, "node_modules", "dax-interact", "dist", "build.js")));
   const root = join(project, "app");
   mkdirSync(root);

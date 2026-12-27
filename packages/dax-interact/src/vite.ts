@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Plugin, ViteDevServer } from "vite";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
@@ -65,7 +65,7 @@ function describe(file: string, d: Diagnostic) {
   return `${file}:${d.span.line}:${d.span.col} ${d.severity} ${d.code}: ${d.message} ${d.fixHint}`;
 }
 
-interface Input extends ProjectQuery { dax: string; model?: string }
+interface Input extends ProjectQuery { source: string; dax: string; model?: string }
 interface Artifact { input: Input; query: InteractiveQuery; unsafeNumber: boolean; unused: Set<string> }
 
 // Compare decimal values, not spelling: 1.20e1 and 12 must have the same key.
@@ -268,10 +268,12 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         const config = typeof override === "string" ? read(resolve(root, override)) : override ? configJson(override) : query.config;
         const model = query.schema && (models.get(query.schema) ?? read(query.schema));
         if (query.schema && model !== undefined) models.set(query.schema, model);
-        const input = { ...query, config, model, dax: read(query.path) };
+        const source = server ? realpathSync.native(query.path) : query.path;
+        const input = { ...query, config, model, source, dax: read(source) };
         const previous = artifacts.get(id);
-        next.set(id, previous && previous.input.dax === input.dax && previous.input.config === config &&
-          previous.input.model === model && previous.input.strict === input.strict ? previous : compile(engine, input, warn));
+        next.set(id, previous && previous.input.source === source && previous.input.dax === input.dax &&
+          previous.input.config === config && previous.input.model === model && previous.input.strict === input.strict
+          ? previous : compile(engine, input, warn));
       }
       writeTypes(root, next);
       artifacts = next;
@@ -315,12 +317,21 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       const selected = path && artifacts.get(key(path));
       if (selected) return selected.input.path.replaceAll(sep, "/") + "?interact";
     },
-    load(id) {
+    async load(id) {
       const match = interactiveImport.exec(id);
       if (!match) return;
       if (failure) throw failure;
       const artifact = artifacts.get(key(match[1]));
       if (!artifact) throw new Error(`${match[1]} is not selected by ${configName}.`);
+      if (server) {
+        // Standalone SDK consumers need no Vite installation. Check the cached source as well as its alias.
+        const { isFileLoadingAllowed, normalizePath } = await import("vite");
+        const { path, source } = artifact.input;
+        const { config } = this.environment;
+        if (!isFileLoadingAllowed(config, normalizePath(path)) || !isFileLoadingAllowed(config, normalizePath(source)) ||
+            realpathSync.native(path) !== source)
+          throw new Error("Cannot serve this DAX query under Vite's server.fs policy.");
+      }
       if (artifact.unsafeNumber) throw new Error(`${match[1]}: query configuration contains an unsafe JavaScript integer, non-finite number or lossy decimal.`);
       return `export default JSON.parse(${JSON.stringify(JSON.stringify(artifact.query))});`;
     },
