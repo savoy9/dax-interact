@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { baseline, cases } from "../t2/cases.mjs";
-import { checkTemplate, gradeMode, trendRows, validateFixtures } from "./grade.mjs";
+import { checkTemplate, gradeHighlights, gradeMode, trendRows, validateFixtures } from "./grade.mjs";
 import { footprint, replacement } from "./trial.mjs";
 
 const original = id => readFileSync(new URL(`../../fixtures/spaceparts/src/queries/${id}.dax`, import.meta.url), "utf8");
@@ -52,6 +52,32 @@ test("both arms can repair by filtering measures; retain raw queries and replay 
     assert.deepEqual(result.steps[1].queries, trace[1].queries);
     assert.deepEqual(result.steps[1].queryRoles, ["baseline", "baseline", "highlight", "baseline", "highlight"]);
     assert.equal(result.steps[1].charts.trend.all.rows.length, 24);
+  }
+});
+
+test("dual queries must match the role used to return each mock table, not just the target's role counts", () => {
+  const trace = dualTrace();
+  const step = trace[1];
+  step.requestHighlights = [false, false, true, false, true];
+  assert.deepEqual(gradeMode("highlight", trace, "A", true).errors, []);
+  [step.queries[1], step.queries[2]] = [step.queries[2], step.queries[1]];
+  assert.match(gradeMode("highlight", trace, "A", true).errors.join("\n"), /account: query 2 role mismatch/);
+});
+
+test("Product Type highlights retain the baseline slicer and intersect it even when disjoint", () => {
+  const types = values => `TREATAS({${values.map(v => `"${v}"`).join(",")}}, 'Product Type'[Type])`;
+  const accounts = args => original("accounts").replace('"Sales"', `${args}, "Sales"`);
+  const bar = types(["Engine"]);
+  for (const productTypes of [["Engine", "Other"], ["Other"]]) {
+    const spec = { name: "product", type: "Engine", productTypes, subset: { accounts: {} } };
+    const slicer = types(productTypes);
+    const pairs = Array.from(original("accounts").matchAll(/"(\w+)",\s*(\[[^\]]+\])/g),
+      ([, name, measure]) => `"__hl_${name}", IGNORE(CALCULATE(${measure}, KEEPFILTERS(${bar})))`);
+    const paired = accounts(slicer).replace(/\)\s*ORDER BY/, `, ${pairs.join(", ")}) ORDER BY`);
+    const queries = [accounts(slicer), accounts(`${slicer}, ${bar}`), accounts(bar),
+      paired, paired.replace(`KEEPFILTERS(${bar})`, bar)];
+    const result = gradeHighlights([{ name: spec.name, queries }], "A", true, [spec]);
+    assert.deepEqual(result.steps[0].queryRoles, ["baseline", "highlight", null, "paired", null]);
   }
 });
 

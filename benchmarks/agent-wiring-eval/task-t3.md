@@ -13,6 +13,8 @@ Interaction filters affect measure evaluation, not the month axis.
   Detail respects slicers, the drill target and the other field's bar.
   Back restores Overview. Reset clears all selections.
 - In Highlight mode (`#highlight` or the checkbox) retain slicer filters.
+  Intersect bar highlights with slicers, even for an empty intersection.
+  Reset clears both the bar and all slicers.
   Highlight the opposite chart and Trend, never the source. Keep baseline
   order and align sparse, reordered or empty highlights by Group, using
   zero or blank for absent groups. Load each chart on every action.

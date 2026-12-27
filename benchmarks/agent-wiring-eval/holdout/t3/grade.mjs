@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { compact, gradeTrace, normalize } from "../grade.mjs";
-import { baseline, cases } from "../t2/cases.mjs";
+import { baseline, cases, resetHighlights, retainedHighlights } from "../t2/cases.mjs";
 import { gradeT2 } from "../t2/grade.mjs";
 
 const original = Object.fromEntries(["accounts", "product-types", "trend"].map(id => [id,
@@ -86,12 +86,23 @@ function highlightForms(spec, id, optimized) {
   return forms;
 }
 
-export function gradeMode(mode, steps, arm, optimized) {
-  const filter = trace => gradeTrace(trace, { trend: filters => chartForms("trend", optimized, filters) });
-  const highlight = (trace, scenarios) => gradeT2(trace, arm, {
-    scenarios, tables: { ...baseline, trend: trendRows }, flexibleStrategy: true, normalize: dax => normalize(dax, true),
+export function gradeHighlights(trace, arm, optimized, scenarios) {
+  return gradeT2(trace, arm, {
+    scenarios, tables: { ...baseline, trend: trendRows }, flexibleStrategy: true,
+    normalize(dax, spec) {
+      // An inner CALCULATE without KEEPFILTERS replaces the outer same-column slicer.
+      // Check before normalization strips wrappers and expands shared variables.
+      if (spec?.type && spec.productTypes &&
+          /"__hl_\w+" , (?:IGNORE \( )?CALCULATE \( \[[^\]]+\] , TREATAS /.test(compact(dax))) return null;
+      return normalize(dax, true);
+    },
     queryForms: (spec, id) => highlightForms(spec, id, optimized),
   });
+}
+
+export function gradeMode(mode, steps, arm, optimized) {
+  const filter = trace => gradeTrace(trace, { trend: filters => chartForms("trend", optimized, filters) });
+  const highlight = (trace, scenarios) => gradeHighlights(trace, arm, optimized, scenarios);
   const tag = (result, mode) => ({
     errors: result.errors,
     steps: result.steps.map(step => ({ ...step, mode, queryRoles: step.queryRoles ??
@@ -103,14 +114,16 @@ export function gradeMode(mode, steps, arm, optimized) {
     if (steps.length !== 41) result.errors.push("Incomplete T1 trace.");
     return result;
   }
-  const slicers = { month: "2022-06", systems: ["West"], productTypes: ["Engine", "Other"] };
-  const scenarios = cases.slice(0, 2).map(spec => ({ ...spec, ...slicers }));
+  const remaining = steps.slice();
+  const take = count => remaining.splice(0, count);
   const parts = [
-    tag(filter(steps.slice(0, 5)), "filter"),
-    tag(highlight(steps.slice(5, 7), scenarios), "highlight"),
-    tag(filter(steps.slice(7)), "filter"),
+    tag(filter(take(5)), "filter"),
+    tag(highlight(take(retainedHighlights.length), retainedHighlights), "highlight"),
+    tag(filter(take(2)), "filter"),
+    tag(highlight(take(resetHighlights.length), resetHighlights), "highlight"),
+    tag(filter(remaining), "filter"),
   ];
   const errors = parts.flatMap(part => part.errors);
-  if (steps.length !== 8) errors.push("Incomplete mode transitions.");
+  if (remaining.length !== 1) errors.push("Incomplete mode transitions.");
   return { steps: parts.flatMap(part => part.steps), errors };
 }

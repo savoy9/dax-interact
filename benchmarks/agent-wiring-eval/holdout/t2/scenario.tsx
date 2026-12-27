@@ -4,7 +4,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { expect, test, vi } from "vitest";
 import { executeQuery } from "./src/chartModel";
 import { executeQuery as originalQuery } from "./src/salesModel";
-import { baseline, cases } from "./cases.mjs";
+import { baseline, cases, narrowed, resetHighlights, retainedHighlights, slicers } from "./cases.mjs";
 
 vi.mock("./src/chartModel", { spy: true });
 vi.mock("./src/salesModel", { spy: true });
@@ -13,9 +13,8 @@ vi.mock("./src/load", { spy: true });
 test("SpaceParts cross-highlights", async () => {
   const combined = process.env.SPACEPARTS_T3 && JSON.parse(process.env.SPACEPARTS_T3);
   const switches = combined?.mode === "switch";
-  const slicers = switches ? { month: "2022-06", systems: ["West"], productTypes: ["Engine", "Other"] } : {};
   const steps = [];
-  const requests: { query: string; ttq: number }[] = [];
+  const requests: { query: string; ttq: number; highlight?: boolean }[] = [];
   let spec = cases[0];
   let start = performance.now();
   const model = await vi.importActual<typeof import("./src/salesModel")>("./src/salesModel");
@@ -25,20 +24,22 @@ test("SpaceParts cross-highlights", async () => {
     if (switches) return model.executeQuery(input);
     throw new Error("Use the T2 chartModel connector, not the T1 display model.");
   });
-  vi.mocked(executeQuery).mockImplementation(async ({ query }) => {
-    requests.push({ query, ttq: performance.now() - start });
+  vi.mocked(executeQuery).mockImplementation(async ({ query, highlight }) => {
+    const ttq = performance.now() - start;
+    const paired = query.includes('"__hl_Sales"');
+    // Without slicers, a literal set (unlike MonthFilter) can only be a bar selection.
+    const overlay = !paired && (highlight ?? (!switches && /TREATAS\s*\(\s*\{/i.test(query)));
+    requests.push({ query, ttq, highlight: overlay });
     const id = query.includes("[Trend Net sales EUR]") ? "trend"
       : /\[Type\]\s+ASC/i.test(query) ? "product-types" : "accounts";
     const rows = structuredClone(combined && id === "trend" ? combined.trendRows : baseline[id]);
     const subset = spec.subset?.[id] ?? {};
     const columns = [{ name: "Group" }, { name: "Sales" }];
-    if (query.includes('"__hl_Sales"')) return {
+    if (paired) return {
       columns: [...columns, { name: "__hl_Sales" }],
       rows: rows.map(([group, sales]) => [group, sales, subset[group] ?? null]),
     };
-    // MonthFilter and retained slicers are not evidence of a highlight subset.
-    const selected = spec.account ?? spec.type;
-    return { columns, rows: selected && query.includes(`"${selected}"`) ? Object.entries(subset) : rows };
+    return { columns, rows: overlay ? Object.entries(subset) : rows };
   });
 
   const busy = () => screen.getByRole("main").getAttribute("aria-busy");
@@ -68,27 +69,11 @@ test("SpaceParts cross-highlights", async () => {
   // Include loader module prefetches in the initial dispatch count.
   const { load } = await import("./src/load");
   const loader = vi.mocked(load).mock;
-  if (switches) {
-    const { App } = await import("./src/App");
-    await filter("open filter", {}, () => render(<App />));
-    const month = { month: slicers.month };
-    await filter("choose month", month, () => fireEvent.change(screen.getByLabelText("Month"), {
-      target: { value: month.month },
-    }));
-    const choose = (name: string, values: string[]) => () => {
-      const select = screen.getByRole<HTMLSelectElement>("listbox", { name });
-      for (const option of Array.from(select.options)) option.selected = values.includes(option.value);
-      fireEvent.change(select);
-    };
-    await filter("choose system", { ...month, systems: slicers.systems }, choose("System", slicers.systems));
-    await filter("choose types", slicers, choose("Product Type", slicers.productTypes));
-    await filter("select Orbit", { ...slicers, account: "Orbit" },
-      () => fireEvent.click(screen.getByRole("button", { name: "Orbit" })));
-  }
-  for (spec of switches ? cases.slice(0, 2) : cases) {
+  async function highlight(next: typeof spec, enter = false) {
+    spec = next;
     const index = loader.calls.length;
     try {
-      if (switches && spec === cases[0]) {
+      if (enter) {
         start = performance.now();
         toggle();
       } else if (!steps.length && combined) {
@@ -117,18 +102,45 @@ test("SpaceParts cross-highlights", async () => {
       }
     } finally {
       const settled = loader.settledResults[index];
-      steps.push({ name: spec.name, ...slicers, queries: requests.map(r => r.query), clientTtqMs: requests.map(r => r.ttq),
+      const { name, month, systems, productTypes } = spec;
+      steps.push({ name, month, systems, productTypes, queries: requests.map(r => r.query),
+        requestHighlights: requests.map(r => r.highlight), clientTtqMs: requests.map(r => r.ttq),
         charts: settled?.type === "fulfilled" ? structuredClone(settled.value) : undefined });
       requests.length = 0;
       writeFileSync("capture.json", JSON.stringify(steps));
     }
   }
-  if (switches) {
-    await filter("return to filter", slicers, toggle);
-    expect(screen.getByRole<HTMLSelectElement>("combobox").value).toBe(slicers.month);
-    for (const [name, expected] of [["System", slicers.systems], ["Product Type", slicers.productTypes]] as const) {
+  if (!switches) {
+    for (const step of cases) await highlight(step);
+    return;
+  }
+  const choose = (name: string, values: string[]) => () => {
+    const select = screen.getByRole<HTMLSelectElement>("listbox", { name });
+    for (const option of Array.from(select.options)) option.selected = values.includes(option.value);
+    fireEvent.change(select);
+  };
+  function checkControls({ month, systems, productTypes }: typeof slicers) {
+    expect(screen.getByRole<HTMLSelectElement>("combobox", { name: "Month" }).value).toBe(month);
+    for (const [name, expected] of [["System", systems], ["Product Type", productTypes]] as const) {
       const select = screen.getByRole<HTMLSelectElement>("listbox", { name });
       expect(Array.from(select.selectedOptions, option => option.value)).toEqual(expected);
     }
   }
+  const { App } = await import("./src/App");
+  await filter("open filter", {}, () => render(<App />));
+  const month = { month: slicers.month };
+  await filter("choose month", month, () => fireEvent.change(screen.getByLabelText("Month"), {
+    target: { value: month.month },
+  }));
+  await filter("choose system", { ...month, systems: slicers.systems }, choose("System", slicers.systems));
+  await filter("choose types", slicers, choose("Product Type", slicers.productTypes));
+  await filter("select Orbit", { ...slicers, account: "Orbit" },
+    () => fireEvent.click(screen.getByRole("button", { name: "Orbit" })));
+  for (const [i, step] of retainedHighlights.entries()) await highlight(step, i === 0);
+  await filter("return to filter", slicers, toggle);
+  checkControls(slicers);
+  await filter("narrow types", narrowed, choose("Product Type", narrowed.productTypes));
+  for (const [i, step] of resetHighlights.entries()) await highlight(step, i === 0);
+  await filter("return after reset", {}, toggle);
+  checkControls({ month: "", systems: [], productTypes: [] });
 }, 60000);

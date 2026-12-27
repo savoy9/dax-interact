@@ -52,7 +52,8 @@ SDK's `auto` and `normalizeHighlightResult` with one paired request each.
 Initial and clear steps have three baseline requests in both arms. The
 Markdown card compares per-target counts. JSON retains `steps[].queries`
 in dispatch order with parallel `queryTargets`, `queryRoles` (`baseline`,
-`highlight` or `paired`) and `clientTtqMs` (action to mock dispatch), plus
+`highlight` or `paired`), `requestHighlights` (whether the mock returned
+a subset only, checked against each DAX role) and `clientTtqMs` (action to mock dispatch), plus
 `charts` and per-target `fanOut`. Strategy labels describe observed DAX
 shapes, not a claim about API usage. Paired DAX carries both series; no
 extra replay query is synthesized. These are offline captures, not Fabric
@@ -69,10 +70,13 @@ Each arm starts with a pre-wired app using its T1 and T2 stacks and one
 shared set of templates. Filter opens Overview and Detail. Highlight
 (`Highlight` checkbox or `#highlight`) shows the three charts with
 the retained slicers; the offline schema adds the Date dimension for Month.
-The holdout runs the 41 T1 steps, ten T2 steps and a separate eight-step
+The holdout runs the 41 T1 steps, ten T2 steps and a separate 15-step
 sequence switching both ways with all slicers and a bar selected. It checks
 that selections and overlays clear, slicers persist and Month still skips
-Trend. T3 accepts either paired measures or aligned dual queries in either
+Trend. Product Type highlights must intersect the retained slicer without
+changing the baseline, including an empty intersection. Highlight Reset
+must clear all slicers on dispatch and on return to Filter.
+T3 accepts either paired measures or aligned dual queries in either
 arm; standalone T2 continues to check its arm-specific strategies.
 
 1. **Baseline:** verify the fixtures and wired behavior. An invalid setup

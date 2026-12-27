@@ -59,8 +59,10 @@ export function gradeT2(steps, arm, { scenarios = cases, tables = baseline, quer
       for (const [dax, role] of queryForms(spec ?? {}, id)) lookup.set(dax, { id, role });
     }
     const matches = step.queries.map((query, n) => {
-      const match = typeof query === "string" && lookup.get(normalize(query));
+      const match = typeof query === "string" && lookup.get(normalize(query, spec));
       if (!match) errors.push(`${step.name}: unexpected query ${n + 1}`);
+      else if (step.requestHighlights && step.requestHighlights[n] !== (match.role === "highlight"))
+        errors.push(`${step.name}: query ${n + 1} role mismatch: DAX is ${match.role}`);
       return match;
     });
     const fanOut = {};
