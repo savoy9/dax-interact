@@ -59,19 +59,32 @@ test("only engine use loads metadata, coalescing concurrent clients and reusing 
   assert.equal(other.calls.length, 0);
 });
 
-test("local and shared hydration work without AbortSignal.any", async t => {
-  const any = AbortSignal.any;
-  t.after(() => { AbortSignal.any = any; });
-  AbortSignal.any = undefined;
-  const source = connector("Date");
+test("local and shared hydration preserve abort errors with only basic AbortSignal support", async t => {
+  for (const [target, key] of [[AbortSignal, "any"], [AbortSignal.prototype, "throwIfAborted"],
+    [AbortSignal.prototype, "reason"]]) {
+    const descriptor = Object.getOwnPropertyDescriptor(target, key);
+    t.after(() => Object.defineProperty(target, key, descriptor));
+    delete target[key];
+  }
+  const source = connector("Date"), errors = [], provider = new SharedSchemaProvider();
   const local = new DaxClient({ executeQuery: source.executeQuery });
   t.after(() => local.dispose());
-  const shared = visual(t, new SharedSchemaProvider(), "A", source);
+  const shared = visual(t, provider, "A", source, { onSchemaError: e => errors.push(e) });
   await local.hydrateInBackground();
   for (const client of [local, shared]) {
     assert.match((await client.rewrite(dax, request)).dax, dateLiteral);
   }
   assert.equal(source.calls.length, 8);
+  source.gate = new Promise(() => {});
+  const refreshing = shared.refreshSchema();
+  await Promise.resolve();
+  provider.clear();
+  await refreshing;
+  const timed = visual(t, provider, "A", source, { onSchemaError: e => errors.push(e), timeoutMs: 1 });
+  await timed.hydrateInBackground();
+  assert.equal(errors.length, 2);
+  assert.ok(errors[0] instanceof SchemaInvalidatedError);
+  assert.match(errors[1].message, /timed out/);
 });
 
 test("a missing connector cannot fail a configured peer but can join its load or read its snapshot", async t => {

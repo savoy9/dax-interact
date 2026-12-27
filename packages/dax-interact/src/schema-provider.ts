@@ -9,6 +9,7 @@ type LoadOutcome = "cold" | "refresh" | "failed";
 
 export class SchemaEntry {
   readonly controller = new AbortController();
+  private reason?: SchemaInvalidatedError;
   readers = 0;
   pending?: Promise<void>;
   version?: symbol;
@@ -17,15 +18,18 @@ export class SchemaEntry {
     if (json !== null) this.version = Symbol();
   }
 
-  load(fetch: (signal: AbortSignal) => Promise<string>) {
+  // Older AbortSignals do not retain the abort reason.
+  get invalidation() { return this.reason ??= new SchemaInvalidatedError(); }
+
+  load(fetch: () => Promise<string>) {
     // Publish the flight before invoking a possibly reentrant host connector.
     return this.pending ??= Promise.resolve().then(async () => {
       const { signal } = this.controller;
       let outcome: LoadOutcome = "failed";
       try {
-        signal.throwIfAborted();
-        const json = await fetch(signal);
-        signal.throwIfAborted();
+        if (signal.aborted) throw this.invalidation;
+        const json = await fetch();
+        if (signal.aborted) throw this.invalidation;
         outcome = this.json === null ? "cold" : "refresh";
         if (this.json !== json) this.version = Symbol();
         this.json = json;
@@ -39,7 +43,7 @@ export class SchemaEntry {
   invalidate() {
     this.json = null;
     this.version = undefined;
-    this.controller.abort(new SchemaInvalidatedError());
+    this.controller.abort(this.invalidation);
   }
 }
 

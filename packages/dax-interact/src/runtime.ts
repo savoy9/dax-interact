@@ -90,36 +90,35 @@ export interface ClientOptions {
 
 const missingConnector = () => new Error("Schema hydration requires executeQuery.");
 
-async function loadSchema(options: ClientOptions, invalidated: AbortSignal, localEngine?: () => Promise<WasmEngine>) {
+async function loadSchema(options: ClientOptions, entry: SchemaEntry, localEngine?: () => Promise<WasmEngine>) {
   const { executeQuery, timeoutMs = 10000, caseSensitive = false, collation } = options;
   if (!executeQuery) throw missingConnector();
-  invalidated.throwIfAborted();
-  const controller = new AbortController();
-  const { signal } = controller;
-  const invalidate = () => controller.abort(invalidated.reason);
-  invalidated.addEventListener("abort", invalidate, { once: true });
-  const timer = setTimeout(() => controller.abort(new Error("INFO.VIEW timed out.")), timeoutMs);
-  let cancel: () => void;
+  const { signal } = entry.controller;
+  if (signal.aborted) throw entry.invalidation;
+  let reason: Error | undefined;
+  let stop!: (error: Error) => void;
   const stopped = new Promise<never>((_, reject) => {
-    cancel = () => reject(signal.reason);
-    signal.addEventListener("abort", cancel, { once: true });
+    stop = error => reject(reason ??= error);
   });
+  const invalidate = () => stop(entry.invalidation);
+  signal.addEventListener("abort", invalidate, { once: true });
+  const timer = setTimeout(() => stop(new Error("INFO.VIEW timed out.")), timeoutMs);
   try {
     const views = ["TABLES", "COLUMNS", "RELATIONSHIPS", "MEASURES"].map(async view => {
-      signal.throwIfAborted();
+      if (reason) throw reason;
       const { table } = await executeQuery(`EVALUATE INFO.VIEW.${view}()`);
-      signal.throwIfAborted();
+      if (reason) throw reason;
       const rows = infoRows(table);
       if (view === "TABLES" && !rows.length) throw new Error("INFO.VIEW returned no tables.");
       return JSON.stringify(rows);
     });
     // A shared flight must outlive disposal of its initiating client's engine.
-    const boot = signal.aborted ? undefined : localEngine?.();
+    const boot = reason ? undefined : localEngine?.();
     const build = Promise.all([Promise.all(views), boot]).then(async ([data, local]) => {
-      signal.throwIfAborted();
+      if (reason) throw reason;
       const engine = local ?? await createEngine();
       try {
-        signal.throwIfAborted();
+        if (reason) throw reason;
         const json = engine.buildSchemaFromInfoViews(data[0], data[1], data[2], data[3], caseSensitive, collation ?? null);
         decode<ModelSchema>(json);
         return json;
@@ -130,8 +129,7 @@ async function loadSchema(options: ClientOptions, invalidated: AbortSignal, loca
     return await Promise.race([build, stopped]);
   } finally {
     clearTimeout(timer);
-    invalidated.removeEventListener("abort", invalidate);
-    signal.removeEventListener("abort", cancel!);
+    signal.removeEventListener("abort", invalidate);
   }
 }
 
@@ -267,14 +265,14 @@ export class DaxClient {
     // A refresh and warm reads can observe the same abort. A failed wait already reported its own error.
     if (this.disposed || this.invalidated.has(entry) || (wait && this.failed.has(wait))) return;
     this.invalidated.add(entry);
-    notify(this.options.onSchemaError, entry.controller.signal.reason);
+    notify(this.options.onSchemaError, entry.invalidation);
   }
 
   private waitForSchema(entry: SchemaEntry, mode: "read" | "hydrate" | "refresh") {
     if (entry.json && mode !== "refresh") return;
     if (mode === "read" && !entry.pending &&
         (!this.shared || this.shared.provider[coolingDown](this.shared.scope))) return;
-    const load = (signal: AbortSignal) => loadSchema(this.options, signal, this.shared ? undefined : async () => {
+    const load = () => loadSchema(this.options, entry, this.shared ? undefined : async () => {
       await this.preload();
       return this.bridge!;
     });
@@ -295,7 +293,7 @@ export class DaxClient {
         finish();
       }, error => {
         const { signal } = entry.controller;
-        if (signal.aborted && error === signal.reason) this.reportInvalidation(entry, done);
+        if (signal.aborted && error === entry.invalidation) this.reportInvalidation(entry, done);
         else if (!this.disposed) {
           this.failed.add(done);
           notify(this.options.onSchemaError, error);
