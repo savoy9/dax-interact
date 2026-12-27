@@ -9,7 +9,13 @@
     "directory": "packages/dax-interact"
   },
   "engines": { "node": ">=22.3" },
-  "files": ["dist", "dax-interact.config.schema.json"],
+  "files": ["dist", "dax-interact.config.schema.json", "skills/dax-interact"],
+  "rayfinDocs": {
+    "version": 1,
+    "dir": "skills/dax-interact",
+    "module": "dax-interact",
+    "kind": "guide"
+  },
   "exports": {
     ".": "./dist/index.js",
     "./build": "./dist/build.js",
