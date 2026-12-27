@@ -814,7 +814,7 @@ impl Plan {
                 matches!(
                     self.ast.kind(arg),
                     QualifiedName | QuotedName | IdentifierName
-                ) && self.ast.var_declaration(arg).is_none()
+                ) && !self.ast.is_variable(arg)
                     && !tables.is_empty()
                     && tables
                         .iter()
@@ -910,7 +910,7 @@ impl Plan {
                     if !self.in_definition(n)
                         && self.table_reference(self.consumer_expression(n)) =>
                 {
-                    self.ast.var_declaration(n).is_none() && !self.table_exists(name)
+                    !self.ast.is_variable(n) && !self.table_exists(name)
                 }
                 _ => false,
             };
@@ -1045,6 +1045,19 @@ impl Plan {
             .copied()
             .filter(|&id| !self.in_definition(id))
             .collect()
+    }
+
+    fn unhinted_input(&self, input: Id) -> Option<Id> {
+        let id = self.ast.unwrap(input);
+        if !self.hint(input).is_empty() || !self.hint(id).is_empty() {
+            return None;
+        }
+        if self.ast.kind(id) != IdentifierName {
+            return Some(id);
+        }
+        let v = self.resolve_variable(id, true)?;
+        let projection = self.ast.unwrap(v.expression);
+        (self.variable_hint(v).is_empty() && self.hint(projection).is_empty()).then_some(projection)
     }
 
     fn only_filter_uses(&self, v: Variable) -> bool {
@@ -1229,7 +1242,7 @@ impl Plan {
             }
             match self.ast.kind(n) {
                 QualifiedName | QuotedName => Some(self.ast.name(n).to_owned()),
-                IdentifierName if self.is_reference(n) && self.ast.var_declaration(n).is_none() => {
+                IdentifierName if self.is_reference(n) && !self.ast.is_variable(n) => {
                     Some(self.ast.name(n).to_owned())
                 }
                 _ => None,
@@ -2575,7 +2588,7 @@ impl Plan {
                 self.register_output(e, output);
                 if output
                     && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
-                    && let Some(site) = self.projected_enumeration(&args, forced)
+                    && let Some(site) = self.projected_enumeration(e, forced)
                 {
                     self.sites.push(site);
                     return;
@@ -2592,6 +2605,37 @@ impl Plan {
                     self.sites
                         .push(Site::new(e, "table", true, self.tables(e), forced));
                 }
+                return;
+            }
+            "ADDCOLUMNS"
+                if output
+                    && !forced
+                    && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
+                    && let Some(input) = self.unhinted_input(args[0])
+                    && let Some(site) = self.projected_enumeration(input, false) =>
+            {
+                // Narrow the keys, not the filter context of the per-key calculations.
+                let alias = self.ast.name(self.ast.args(input)[1]);
+                let extensions = self.ast.projections(e);
+                if extensions.is_empty()
+                    || extensions.len() * 2 + 1 != args.len()
+                    // A query-defined measure can also read the projection or its source.
+                    || self.dependencies(args[0], true).iter().any(|v| {
+                        self.ast.total_var_uses(v.declaration) != 1 && self.is_table(v.expression)
+                    })
+                    || extensions.iter().any(|p| {
+                        eq(alias, &p.alias)
+                            || self.dependencies(p.expression, true).iter().any(|v| {
+                                !contains(self.ast.span(p.expression), self.ast.span(v.declaration))
+                            })
+                    })
+                {
+                    self.ambiguous(e);
+                    return;
+                }
+                self.register_output(e, true);
+                self.highlight_site = None;
+                self.sites.push(site);
                 return;
             }
             "ADDCOLUMNS" | "SUMMARIZE" | "DISTINCT" => {
@@ -2931,8 +2975,11 @@ impl Plan {
 }
 
 impl Plan {
-    fn projected_enumeration(&mut self, args: &[Id], forced: bool) -> Option<Site> {
-        let &[filter, label, column] = args else {
+    fn projected_enumeration(&mut self, projection: Id, forced: bool) -> Option<Site> {
+        if self.ast.function(projection) != "SELECTCOLUMNS" || self.omitted(projection) {
+            return None;
+        }
+        let [filter, label, column] = self.ast.args(projection)[..] else {
             return None;
         };
         let bound_input = self.ast.kind(self.ast.unwrap(filter)) == IdentifierName;
@@ -2966,6 +3013,10 @@ impl Plan {
         };
         let all = resolve(all);
         if self.ast.function(all) != "ALL" || self.omitted(all) || !self.hint(all).is_empty() {
+            return None;
+        }
+        if self.is_measure(self.ast.name(label)) {
+            self.ambiguous(projection);
             return None;
         }
         let site = self.enumeration_site(all, bound, column, forced);
@@ -3219,12 +3270,38 @@ impl Plan {
         {
             return false;
         }
-        self.ast.kind(right) == LiteralExpression
-            || match self.ast.function(right) {
-                "TODAY" => self.ast.args(right).is_empty(),
+        let right = self.ast.unwrap(right);
+        if column.is_some() && self.ast.kind(right) == BinaryExpression {
+            let [anchor, offset] = self.ast.children(right)[..] else {
+                return false;
+            };
+            return matches!(self.operator(right), "+" | "-")
+                && self.ast.kind(offset) == LiteralExpression
+                && self.ast.text(offset).parse::<u32>().is_ok()
+                && self.date_anchor(anchor, true);
+        }
+        self.date_anchor(right, column.is_some())
+    }
+
+    fn date_anchor(&self, expr: Id, allow_variable: bool) -> bool {
+        let mut value = self.ast.unwrap(expr);
+        if allow_variable && self.ast.kind(value) == IdentifierName {
+            let Some(v) = self.resolve_variable(value, true) else {
+                return false;
+            };
+            if !self.variable_hint(v).is_empty() {
+                return false;
+            }
+            value = self.ast.unwrap(v.expression);
+        }
+        self.ast.kind(value) == LiteralExpression
+            || match self.ast.function(value) {
+                "TODAY" => !self.omitted(value) && self.ast.args(value).is_empty(),
                 "DATE" => {
-                    let args = self.ast.args(right);
-                    args.len() == 3 && args.iter().all(|&a| self.ast.kind(a) == LiteralExpression)
+                    let args = self.ast.args(value);
+                    !self.omitted(value)
+                        && args.len() == 3
+                        && args.iter().all(|&a| self.ast.kind(a) == LiteralExpression)
                 }
                 _ => false,
             }

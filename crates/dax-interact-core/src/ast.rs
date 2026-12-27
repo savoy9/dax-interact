@@ -48,8 +48,9 @@ pub struct Ast {
     spans: Vec<Span>,
     names: HashMap<Id, String>,
     functions: HashMap<Id, String>,
-    var_declarations: HashMap<Id, Id>,
+    var_declarations: HashMap<Id, Option<Id>>,
     var_uses: HashMap<Id, Vec<Id>>,
+    forward_use_counts: HashMap<Id, usize>,
 }
 
 impl Ast {
@@ -59,8 +60,9 @@ impl Ast {
         let mut functions = HashMap::new();
         let mut var_declarations = HashMap::new();
         let mut var_uses: HashMap<Id, Vec<Id>> = HashMap::new();
+        let mut forward_use_counts = HashMap::new();
 
-        let spans = (0..tree.nodes.len())
+        let spans: Vec<Span> = (0..tree.nodes.len())
             .map(|i| {
                 let id = node(i);
                 let kind = tree.nodes[i].kind;
@@ -90,13 +92,20 @@ impl Ast {
                         functions.insert(call.index(), key(&r.name));
                     }
                 }
-                ReferenceKind::Variable => {
-                    if let Some(decl) = r.declaration {
-                        let ref_id = r.node.index();
-                        let decl_id = decl.index();
-                        var_declarations.insert(ref_id, decl_id);
+                ReferenceKind::Variable if tree.nodes[r.node.index()].kind == IdentifierName => {
+                    let ref_id = r.node.index();
+                    let declaration = r.declaration.map(NodeId::index);
+                    if let Some(decl_id) = declaration {
+                        // DEFINE references count in either order, but only completed
+                        // declarations can be followed without introducing cycles.
+                        if spans[decl_id].end > spans[ref_id].start {
+                            *forward_use_counts.entry(decl_id).or_default() += 1;
+                            continue;
+                        }
                         var_uses.entry(decl_id).or_default().push(ref_id);
                     }
+                    // Duplicate DEFINE names are variables without a unique declaration.
+                    var_declarations.insert(ref_id, declaration);
                 }
                 _ => {}
             }
@@ -110,6 +119,7 @@ impl Ast {
             functions,
             var_declarations,
             var_uses,
+            forward_use_counts,
             spans,
         }
     }
@@ -149,12 +159,25 @@ impl Ast {
         self.functions.get(&i).map_or("", String::as_str)
     }
 
+    pub fn is_variable(&self, i: Id) -> bool {
+        self.var_declarations.contains_key(&i)
+    }
+
     pub fn var_declaration(&self, i: Id) -> Option<Id> {
-        self.var_declarations.get(&i).copied()
+        self.var_declarations.get(&i).copied().flatten()
     }
 
     pub fn var_uses(&self, declaration: Id) -> &[Id] {
         self.var_uses.get(&declaration).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn total_var_uses(&self, declaration: Id) -> usize {
+        self.var_uses(declaration).len()
+            + self
+                .forward_use_counts
+                .get(&declaration)
+                .copied()
+                .unwrap_or(0)
     }
 
     pub fn children(&self, i: Id) -> Vec<Id> {

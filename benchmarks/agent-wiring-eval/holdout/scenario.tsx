@@ -12,17 +12,23 @@ type State = {
 };
 
 test("SpaceParts Overview and Detail interactions", async () => {
-  const steps: (State & { name: string; queries: string[] })[] = [];
+  const trendRows: [string, number][] | undefined = process.env.SPACEPARTS_T3 &&
+    JSON.parse(process.env.SPACEPARTS_T3).trendRows;
+  const steps: (State & { name: string; queries: string[]; clientTtqMs: number[] })[] = [];
   const connector = vi.mocked(executeQuery);
   const model = await vi.importActual<typeof import("./src/salesModel")>("./src/salesModel");
   const requests: string[] = [];
+  const timings: number[] = [];
+  let started = performance.now();
   // Make fresh loader results observable even though the offline model doesn't evaluate DAX.
   const latest = new Map<string, number>();
   connector.mockImplementation(async input => {
     requests.push(input.query);
+    timings.push(performance.now() - started);
     const result = await model.executeQuery(input);
     if (result.status === "error") return result;
-    const rows = result.table.rows.map(([label, value]) => {
+    const display = result.requestId === "Trend" && trendRows ? trendRows : result.table.rows;
+    const rows = display.map(([label, value]) => {
       const updated = Number(value) + steps.length;
       latest.set(`${result.requestId}:${label}`, updated);
       return [label, updated];
@@ -58,6 +64,7 @@ test("SpaceParts Overview and Detail interactions", async () => {
 
   async function step(name: string, state: State, act?: () => void) {
     const start = requests.length;
+    started = performance.now();
     const { month: period = "", systems = [], productTypes = [], account = "", type = "", drill } = state;
     try {
       if (act) act();
@@ -74,7 +81,8 @@ test("SpaceParts Overview and Detail interactions", async () => {
         : [], /^INV-[^:]+:/);
       checkRows("Trend", drill
         ? []
-        : ["2022-06", "2022-07"].map(month => `${month}: ${latest.get(`Trend:${month}`)}`), /^\d{4}-\d{2}:/);
+        : (trendRows?.map(([month]) => month) ?? ["2022-06", "2022-07"])
+          .map(month => `${month}: ${latest.get(`Trend:${month}`)}`), /^\d{4}-\d{2}:/);
       if (drill) {
         screen.getByRole("heading", { name: `Detail: ${drill.value}` });
         expect(screen.queryByRole("combobox")).toBeNull();
@@ -115,7 +123,8 @@ test("SpaceParts Overview and Detail interactions", async () => {
       }
     } finally {
       const queries = requests.slice(start);
-      steps.push({ name, month: period, systems, productTypes, account, type, drill, queries });
+      steps.push({ name, month: period, systems, productTypes, account, type, drill, queries,
+        clientTtqMs: timings.slice(start) });
       writeFileSync("capture.json", JSON.stringify(steps));
     }
   }

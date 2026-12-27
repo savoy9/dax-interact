@@ -3,9 +3,11 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { wire } from "./holdout/dry-run.mjs";
+import { wire, wireBaseline } from "./holdout/dry-run.mjs";
 import { gradeTrace } from "./holdout/grade.mjs";
 import { gradeT2 } from "./holdout/t2/grade.mjs";
+import { checkTemplate } from "./holdout/t3/grade.mjs";
+import { footprint, phase, prepare, scorecard } from "./holdout/t3/trial.mjs";
 import { gradeT4 } from "./holdout/t4/grade.mjs";
 
 const { values } = parseArgs({ options: {
@@ -13,7 +15,8 @@ const { values } = parseArgs({ options: {
   task: { type: "string", default: "T1" },
 } });
 const grade = { T1: gradeTrace, T2: gradeT2, T4: gradeT4 };
-if (!Object.hasOwn(grade, values.task)) throw new Error("Expected --task T1, T2 or T4.");
+const churn = values.task === "T3";
+if (!churn && !Object.hasOwn(grade, values.task)) throw new Error("Expected --task T1, T2, T3 or T4.");
 const overlay = values.task === "T1" ? "" : values.task.toLowerCase();
 if (Boolean(values["dry-run"]) === Boolean(values.driver))
   throw new Error("Specify exactly one of --dry-run or --driver <node-script>.");
@@ -27,6 +30,7 @@ function trial(arm) {
   const seed = join(temp, "seed");
   const app = join(temp, "app");
   const result = { arm, pass: false, checks: {}, daxFilesModified: null, steps: [], errors: [] };
+  if (churn) Object.assign(result, { invalid: true, pass: null });
   const run = (command, args, options = {}) =>
     execFileSync(command, args, { cwd: app, stdio: "inherit", ...options });
   const git = (...args) => run("git", args, { stdio: "pipe", encoding: "utf8" }).trim();
@@ -43,14 +47,26 @@ function trial(arm) {
     // A separate history keeps the grader, other arm and reference code out of git show.
     for (const file of ["package.json", "tsconfig.json", "index.html", "LICENSE", "src"])
       cpSync(join(here, "fixtures/spaceparts", file), join(seed, file), { recursive: true });
+    if (churn) wireBaseline(seed, arm);
     if (overlay) cpSync(join(here, "fixtures", overlay), join(seed, "src"), { recursive: true });
-    if (values.task === "T2") {
+    if (values.task === "T2" || churn) {
       const schema = JSON.parse(readFileSync(join(repo, "crates/dax-interact-core/tests/fixtures/schema.json"), "utf8"));
       for (const name of ["Budget EUR", "Budget attainment", "Budget gap EUR"])
         schema.measures.push({ table: "Invoices", name });
+      if (churn) {
+        schema.tables.push({ name: "Date" });
+        schema.columns.push({ table: "Date", name: "Year Month", dataType: "String" },
+          { table: "Date", name: "Date", dataType: "DateTime", isKey: true });
+        schema.relationships.push({ fromTable: "Invoices", fromColumn: "Billing Date", toTable: "Date", toColumn: "Date" });
+      }
       writeFileSync(join(seed, "src/schema.json"), JSON.stringify(schema, null, 2) + "\n");
     }
     writeFileSync(join(seed, ".gitignore"), "node_modules/\ndist/\n");
+    function copyPrompt(dir) {
+      cpSync(join(here, overlay ? `task-${overlay}.md` : "task.md"), join(dir, "task.md"));
+      cpSync(join(here, `arm-${arm.toLowerCase()}.md`), join(dir, "quickstart.md"));
+    }
+    if (churn) copyPrompt(seed);
     const init = (...args) => run("git", args, { cwd: seed, stdio: "pipe" });
     init("init", "-q");
     init("add", ".");
@@ -58,8 +74,7 @@ function trial(arm) {
       "SpaceParts Overview and Detail\n\nCo-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>");
     init("worktree", "add", "-q", "--detach", app, "HEAD");
     const base = git("rev-parse", "HEAD");
-    cpSync(join(here, overlay ? `task-${overlay}.md` : "task.md"), join(app, "task.md"));
-    cpSync(join(here, `arm-${arm.toLowerCase()}.md`), join(app, "quickstart.md"));
+    if (!churn) copyPrompt(app);
     const install = ["install", "--legacy-peer-deps", "--no-package-lock", "--no-audit", "--no-fund", "--prefer-offline"];
     const npm = (args, options) => process.platform === "win32"
       ? run("cmd.exe", ["/d", "/c", "npm", ...args], options)
@@ -73,13 +88,18 @@ function trial(arm) {
     }
     npm(install);
 
+    const snapshot = churn ? prepare(app, arm, run, git, result) : base;
+    if (churn) Object.assign(result, { invalid: false, pass: false });
     check("driver", () => {
       if (values.driver) run(process.execPath, [resolve(values.driver), arm], { env });
       else wire(app, arm, values.task);
     });
-    git("add", "-A", "--", "*.dax");
-    result.daxFilesModified = git("diff", "--cached", "--no-renames", "--name-only", "-z", base, "--", "*.dax")
-      .split("\0").filter(Boolean).length;
+    if (churn) Object.assign(result, footprint(git, snapshot));
+    else {
+      git("add", "-A", "--", "*.dax");
+      result.daxFilesModified = git("diff", "--cached", "--no-renames", "--name-only", "-z", base, "--", "*.dax")
+        .split("\0").filter(Boolean).length;
+    }
 
     const node = (bin, ...args) => run(process.execPath, [join("node_modules", bin), ...args]);
     check("typecheck", () => node("typescript/bin/tsc", "-b"));
@@ -95,6 +115,19 @@ function trial(arm) {
     check("test", () => node("vitest/vitest.mjs", "run"));
     if (arm === "B") check("check", () => node("dax-interact/dist/cli.js", "check", "src/queries"));
 
+    if (churn) {
+      check("optimizedTemplate", () => checkTemplate(readFileSync(join(app, "src/queries/trend.dax"), "utf8")));
+      result.repair = phase(app, arm, run, true);
+      result.checks.holdout = result.repair.pass;
+      for (const mode of ["filter", "highlight", "switch"]) {
+        const scenario = result.repair[mode];
+        result.errors.push(...scenario.errors.map(error => `${mode}: ${error}`));
+        result.steps.push(...scenario.steps.map(step => ({ ...step, scenario: mode })));
+      }
+      result.pass = !result.errors.length;
+      result.repair.pass = result.pass;
+      return result;
+    }
     if (overlay) cpSync(join(here, "holdout", overlay, "cases.mjs"), join(app, "cases.mjs"));
     cpSync(join(here, "holdout", overlay, "scenario.tsx"), join(app, "holdout.test.tsx"));
     if (values["dry-run"] && !overlay) {
@@ -132,12 +165,14 @@ const comparison = values.task === "T2" ? [
     return `| ${name} | ${counts.join(" | ")} |`;
   }),
 ] : [];
-const markdown = [
-  `# SpaceParts ${values.task} (${mode})`, "",
+const summary = churn ? scorecard(trials) : [
   "| Arm | Result | .dax files changed | Requests by step |",
   "| --- | --- | ---: | --- |",
   ...trials.map(t => `| ${t.arm} | ${t.pass ? "PASS" : "FAIL"} | ${t.daxFilesModified ?? "n/a"} | ${
     t.steps.map(s => `${s.name}: ${s.count}`).join(", ") || "not captured"} |`),
+];
+const markdown = [
+  `# SpaceParts ${values.task} (${mode})`, "", ...summary,
   ...comparison, "", ...trials.flatMap(t => t.errors.map(message => `- ${t.arm}: ${message}`)), "",
 ].join("\n");
 mkdirSync(output, { recursive: true });
