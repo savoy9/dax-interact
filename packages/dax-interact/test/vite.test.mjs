@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -197,6 +197,17 @@ test("dev imports respect Vite's file policy for both selected paths and real ta
     assert.match(await load("app/internal/ok.dax"), /EVALUATE ROW/);
     for (const file of ["sibling/other.dax", "app/local/blocked.dax", "app/external/other.dax", "alias/ok.dax"])
       await assert.rejects(load(file), /server\.fs/, file);
+    if (process.platform === "win32") {
+      // Simulate a mapped drive's native UNC spelling without accessing a network share.
+      const native = realpathSync.native;
+      const mapped = t.mock.method(realpathSync, "native", (file, ...args) =>
+        file === join(local, "ok.dax") ? "\\\\synthetic\\share\\local\\ok.dax" : native(file, ...args));
+      try {
+        assert.match(await load("app/local/ok.dax"), /EVALUATE ROW/);
+      } finally {
+        mapped.mock.restore();
+      }
+    }
   } finally {
     await dev.close();
   }

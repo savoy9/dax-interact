@@ -34,6 +34,12 @@ function key(path: string) {
   return process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
 }
 
+function devSource(path: string) {
+  const target = realpathSync.native(path);
+  // Resolve links without replacing a mapped drive in Vite's allow list with its UNC spelling.
+  return process.platform === "win32" && target.startsWith("\\\\") ? realpathSync(path) : target;
+}
+
 function outside(root: string, path: string) {
   const child = relative(root, path);
   return child === ".." || child.startsWith(".." + sep) || isAbsolute(child);
@@ -268,7 +274,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         const config = typeof override === "string" ? read(resolve(root, override)) : override ? configJson(override) : query.config;
         const model = query.schema && (models.get(query.schema) ?? read(query.schema));
         if (query.schema && model !== undefined) models.set(query.schema, model);
-        const source = server ? realpathSync.native(query.path) : query.path;
+        const source = server ? devSource(query.path) : query.path;
         const input = { ...query, config, model, source, dax: read(source) };
         const previous = artifacts.get(id);
         next.set(id, previous && previous.input.source === source && previous.input.dax === input.dax &&
@@ -329,7 +335,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         const { path, source } = artifact.input;
         const { config } = this.environment;
         if (!isFileLoadingAllowed(config, normalizePath(path)) || !isFileLoadingAllowed(config, normalizePath(source)) ||
-            realpathSync.native(path) !== source)
+            devSource(path) !== source)
           throw new Error("Cannot serve this DAX query under Vite's server.fs policy.");
       }
       if (artifact.unsafeNumber) throw new Error(`${match[1]}: query configuration contains an unsafe JavaScript integer, non-finite number or lossy decimal.`);
