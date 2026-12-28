@@ -146,9 +146,10 @@ function inventory(page: CoveragePage, inputs: CoverageInputs) {
   }
   for (const [queryId, registration] of Object.entries(inputs.registrations ?? {})) {
     const { targetId, query, client, bindingId } = registration;
+    if (bindingId !== undefined) id(bindingId);
     const template = add(queryId, query, client.exportSchemaJson() ?? undefined);
     const matches = uses.get(targetId)?.filter(u => u.queryId && templates.get(u.queryId) === template &&
-      u.association === "explicit" && (!bindingId || bindingId === u.bindingId));
+      u.association === "explicit" && (bindingId === undefined || bindingId === u.bindingId));
     if (matches?.length) for (const match of matches) {
       match.queryId = queryId;
       match.association = "registered";
@@ -242,13 +243,33 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
     models.set(schema, model);
     return required.filter(f => !model.columns.some(c => matches(f, c.table, c.name)));
   }
-  function checkSource(sourceId: string, required: readonly string[]) {
+  function omittedFieldProblem(required: readonly string[], active: string[], cases: ReturnType<typeof probes>) {
+    // Probed fields have their own per-row diagnostics and expected results.
+    // Report gaps for fields omitted by overrides without refusing unrelated probes.
+    const probed = new Set(cases.flatMap(c => c.required));
+    const omitted = required.filter(f => !probed.has(f));
+    if (!omitted.length) return;
+    const gaps = new Set<string>();
+    for (const use of active.flatMap(associations)) {
+      const { queryId, template } = lookup(use);
+      if (!template?.schema) continue;
+      const missing = missingFields(template.schema, omitted);
+      if (missing.length) gaps.add(`${queryId}: ${missing.join(", ")}`);
+    }
+    if (gaps.size) return { code: "schema.missingField", reason: `Fields missing from target schemas: ${[...gaps].join("; ")}.` };
+  }
+  function checkSource(sourceId: string, required: readonly string[], gap: ReturnType<typeof omittedFieldProblem>) {
+    function withGap(problem?: { code: string; reason: string }) {
+      if (!problem) return gap;
+      return gap ? { ...problem, reason: `${problem.reason} ${gap.reason}` } : problem;
+    }
     for (const use of associations(sourceId)) {
       const resolved = lookup(use);
       if (!resolved.template) {
-        const problem = resolved.code === "target.unresolved" ? { code: "source.unresolved",
-          reason: use.queryId ? "Source query not found." : "No unique source query; output not checked." } : resolved;
-        report.sources.push({ sourceId, ...use, missing: [], failed: !!use.queryId, ...problem });
+        const problem = !use.queryId ? undefined : resolved.code === "target.unresolved" ?
+          { code: "source.unresolved", reason: "Source query not found." } : resolved;
+        report.sources.push({ sourceId, ...use, missing: [], failed: !!problem || !!gap,
+          ...withGap(problem) ?? { code: "source.unresolved", reason: "No unique source query; output not checked." } });
         continue;
       }
       const { queryId, template } = resolved;
@@ -260,7 +281,7 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
       const problem = absent.length ? { code: "schema.missingField", reason: `Fields missing from schema: ${absent.join(", ")}.` } :
         error ? { code: error.code, reason: error.message } :
         missing.length ? { code: "source.missingField", reason: "Missing direct source output lineage." } : undefined;
-      report.sources.push({ sourceId, ...use, missing, ...problem, failed: !!problem });
+      report.sources.push({ sourceId, ...use, missing, ...withGap(problem), failed: !!problem || !!gap });
     }
   }
   function check(use: Use, required: string[], request: PreparedRequest): Outcome {
@@ -301,7 +322,7 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
       const active = targets.filter(target => source.effects[target] !== "none");
       if (!active.length) continue;
       const cases = probes(page, sourceId, source.fields);
-      checkSource(sourceId, source.fields);
+      checkSource(sourceId, source.fields, omittedFieldProblem(source.fields, active, cases));
       for (const { probe, required, selection } of cases) {
         const states = resolve({ id: sourceId, steps: [{ sourceId, selections: [selection] }], assertions: [] });
         for (const targetId of active) {

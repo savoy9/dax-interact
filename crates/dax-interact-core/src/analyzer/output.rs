@@ -6,6 +6,7 @@ pub(crate) struct HighlightOutput {
     supported: bool,
     pub pair: Option<Id>,
     evaluations: HashSet<Id>,
+    free_members: HashSet<Id>,
 }
 
 pub(crate) struct HighlightPair<'a> {
@@ -19,6 +20,7 @@ pub(super) struct ProjectionFact {
     ordinal: Option<usize>,
     expression: Option<Id>,
     evaluations: HashSet<Id>,
+    free_members: HashSet<Id>,
     role: &'static str,
 }
 
@@ -164,7 +166,7 @@ impl Plan {
             // Output labels do not bind references in their own expressions.
             // Resolve this before filter placement, not just during selection.
             if self.model.schema.is_null() {
-                syntax_measures.extend(c.unresolved);
+                syntax_measures.extend(c.unresolved.drain());
             }
             projections.push(ProjectionFact {
                 name: c.name.to_owned(),
@@ -173,6 +175,7 @@ impl Plan {
                     .expression
                     .filter(|_| !names.contains(&key(&format!("__hl_{}", c.name)))),
                 evaluations: c.evaluations,
+                free_members: c.unresolved,
                 role: c.role,
             });
         }
@@ -188,6 +191,7 @@ impl Plan {
             ordinal,
             expression,
             evaluations,
+            free_members,
             role,
         } in projections
         {
@@ -204,7 +208,45 @@ impl Plan {
                 supported,
                 pair,
                 evaluations,
+                free_members,
             });
+        }
+    }
+
+    // Column lineage can be unknown for expressions with table arguments.
+    // Follow VAR initializers only from their uses, never from declarations.
+    fn evaluation_tables<'a>(&'a self, output: &HighlightOutput, tables: &mut HashSet<&'a str>) {
+        let ast = &self.ast;
+        let mut pending: Vec<_> = output.evaluations.iter().copied().collect();
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match ast.kind(id) {
+                VariableExpression => pending.extend(ast.expr(id)),
+                IdentifierName if ast.is_variable(id) => {
+                    if let Some(v) = self.resolve_variable(id, true)
+                        && !self.ignored(v)
+                    {
+                        pending.push(v.expression);
+                    }
+                }
+                QualifiedName | QuotedName => {
+                    tables.insert(ast.name(id));
+                }
+                IdentifierName if self.is_reference(id) && self.table_exists(ast.name(id)) => {
+                    tables.insert(ast.name(id));
+                }
+                BracketedName if output.free_members.contains(&id) => {
+                    if let Lineage::Direct(member) = self.reference(id, None).lineage
+                        && let Some(table) = member.meta["table"].as_str()
+                    {
+                        tables.insert(table);
+                    }
+                }
+                _ => pending.extend(ast.children(id)),
+            }
         }
     }
 
@@ -213,12 +255,12 @@ impl Plan {
         sources: &[String],
         highlights: &[Value],
     ) -> Result<Option<bool>, &'static str> {
-        fn dependencies(output: &Value) -> impl Iterator<Item = String> {
+        fn dependencies(output: &Value) -> impl Iterator<Item = &str> {
             let lineage = &output["lineage"];
             list(&lineage["dependencies"])
                 .iter()
                 .chain(lineage.get("source"))
-                .filter_map(|source| source["table"].as_str().map(str::to_owned))
+                .filter_map(|source| source["table"].as_str())
         }
         if self.model.schema.is_null() {
             return Ok(None);
@@ -228,20 +270,14 @@ impl Plan {
         if highlights.is_empty() {
             tables.extend(outputs.iter().flat_map(dependencies));
             for site in &self.sites {
-                tables.extend(site.tables.iter().cloned());
+                tables.extend(site.tables.iter().map(String::as_str));
             }
         } else {
             // Grouping keys and unselected measures are not highlight destinations.
             for reference in highlights {
                 let index = self.output_index(reference, false)?;
                 tables.extend(dependencies(&outputs[index]));
-                // A table argument (e.g. COUNTROWS) has no column lineage.
-                for &expr in &self.highlight_outputs[index].evaluations {
-                    tables.extend(self.tables(expr));
-                    for var in self.active_dependencies(expr) {
-                        tables.extend(self.tables(var.expression));
-                    }
-                }
+                self.evaluation_tables(&self.highlight_outputs[index], &mut tables);
             }
         }
         Ok((!tables.is_empty()).then(|| {

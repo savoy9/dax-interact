@@ -77,6 +77,8 @@ test("SDK registrations can reuse the same named template without duplicating it
   const report = await checkPageCoverage({ configuration }, { registrations });
   assert.deepEqual(report.rows.map(r => [r.targetId, r.queryId, r.association, r.status]),
     [["left", "a", "registered", "ok"], ["right", "b", "registered", "ok"]]);
+  await assert.rejects(checkPageCoverage({ configuration }, { registrations: { a: { ...registrations.a, bindingId: "" } } }),
+    /nonempty coverage ID/);
   registrations.b.query = { ...query, dax: subset };
   await assert.rejects(checkPageCoverage({ configuration }, { registrations }), /Duplicate binding/);
 });
@@ -131,6 +133,12 @@ test("replacing probe shapes cannot hide missing source fields or a broken sourc
   const broken = await checkPageCoverage({ configuration: config({ slicer, trend: visual }), registry }, { queries });
   assert.equal(broken.sources[0].code, "binding.unresolved");
   assert.equal(broken.failed, true);
+  const incomplete = { ...schema, columns: schema.columns.filter(c => c.table !== "Account" || c.name !== "Key") };
+  const standalone = await checkPageCoverage(page, { queries: { "trend.dax": { schema: incomplete, query: table } } });
+  assert.equal(standalone.rows[0].status, "ok");
+  assert.equal(standalone.sources[0].code, "schema.missingField");
+  assert.match(standalone.sources[0].reason, /trend\.dax.*key/);
+  assert.equal(standalone.failed, true);
 });
 
 test("only a consumed probe bypasses relationship checks, not a default applied alongside injection", async () => {
@@ -158,6 +166,20 @@ test("COUNTROWS highlights use only the selected table dependency when column li
     [["budget", "unreachable"], ["invoices", "ok"], ["unknown", "unchecked"]]);
   assert.equal(result.rows[2].code, "filter.unknown");
   assert.equal(result.rows[2].failed, true);
+});
+
+test("highlight dependencies follow referenced variables and resolve unqualified measures", async () => {
+  const configuration = config({ bars, chart: visual });
+  const check = async expression => {
+    const query = { dax: `EVALUATE ROW("Amount", ${expression})`, bindings: { revenue: binding } };
+    return (await checkPageCoverage({ configuration }, { queries: { "chart.dax": { schema, query } } })).rows[0].status;
+  };
+  const disconnected = "COUNTROWS('Budget Rate')";
+  const variable = "VAR N = COUNTROWS('Invoices') RETURN";
+  assert.equal(await check(`${variable} ${disconnected}`), "unreachable");
+  assert.equal(await check(`${variable} ${disconnected} + N`), "ok");
+  assert.equal(await check(`${disconnected} + [Net sales EUR]`), "ok");
+  assert.equal(await check(`${disconnected} + 'Invoices'[Net sales EUR]`), "ok");
 });
 
 test("relationship evidence distinguishes disconnected placement from refusal and checks selected highlight lineage", async () => {

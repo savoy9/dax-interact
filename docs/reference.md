@@ -70,9 +70,11 @@ required `groupOnKeys`. `probes[sourceId].add` extends these; set
 field ID for `set`, `blank` or `range` (number/date/datetime), or two or more
 distinct IDs for `tuple`. No data is sampled. The `sources` report checks known
 source queries for direct model-column lineage, including aliased columns and
-identity keys. Replacing probes does not narrow these checks. A missing named
-source binding fails the check. Derived labels do not count. A source without an associated
-query (e.g. a standalone control) is shown as not checked, not a failed target.
+identity keys. Derived labels do not count. A missing named source binding
+fails the check. A source without an associated query (e.g. a standalone
+control) has no output to check. Replacing probes does not narrow source
+validation: fields omitted from probes are still checked against active
+target schemas and any gaps appear in `sources`, not on unrelated probe rows.
 
 `rows` gives the effect, probe, association, binding, outcome, diagnostic code,
 placement reason and actual strategy when rewritten. `unreachable` means no
