@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { DaxClient } from "dax-interact";
-import { chartBinding, createManager, loadChart, watchGrid } from "../skills/dax-interact/targets.mjs";
 
-const dax = readFileSync(new URL("../skills/dax-interact/sales.dax", import.meta.url), "utf8");
+// Resolve the examples beside the SDK under test, in the checkout or the packed sample app.
+const skill = new URL("../skills/dax-interact/", import.meta.resolve("dax-interact"));
+const { chartBinding, createManager, loadChart, watchGrid } = await import(new URL("targets.mjs", skill));
+const dax = readFileSync(new URL("sales.dax", skill), "utf8");
 const schema = {
   tables: [{ name: "Orders" }],
   columns: ["Region", "Channel", "Product"].map(name => ({ table: "Orders", name, dataType: "string" })),

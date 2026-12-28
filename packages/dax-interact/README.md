@@ -1,6 +1,6 @@
 # dax-interact
 
-ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. Only the offline `/verification/fabric` entry imports the optional `@microsoft/fabric-interaction-manager` ^1.5.0 peer at runtime.
+ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. The core SDK does not require `@microsoft/fabric-interaction-manager`. The offline `/verification/fabric` entry and the packaged [Rayfin helper](skills/dax-interact/targets.mjs) import this optional peer (^1.5.0) at runtime.
 
 ## Rayfin agent skill
 

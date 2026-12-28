@@ -822,8 +822,7 @@ test("packed ESM works in Node, Vite pages and module workers without a plugin",
   t.after(() => browser.close());
   async function checkTarget(t) {
     cpSync(new URL("./target.html", import.meta.url), join(root, "target.html"));
-    // Supply the host's peers only after the isolated Node import has passed.
-    for (const name of ["react", "react-dom", "@microsoft"]) {
+    for (const name of ["react", "react-dom"]) {
       symlinkSync(join(process.cwd(), "node_modules", name), join(root, "node_modules", name), "junction");
     }
     const options = { root, logLevel: "error", preview: { port: 0 },
@@ -908,5 +907,13 @@ test("packed ESM works in Node, Vite pages and module workers without a plugin",
       }
     }
   }
+  // Supply the host's peers only after the isolated Node and browser checks have passed.
+  symlinkSync(join(process.cwd(), "node_modules", "@microsoft"), join(root, "node_modules", "@microsoft"), "junction");
+  await t.test("packed Rayfin examples run with the host's Interaction Manager", () => {
+    cpSync(new URL("./rayfin.test.mjs", import.meta.url), join(root, "rayfin.test.mjs"));
+    execFileSync(process.execPath, ["--test", "rayfin.test.mjs"], {
+      cwd: root, env: { ...process.env, NODE_TEST_CONTEXT: undefined }, stdio: "inherit",
+    });
+  });
   await t.test("packed React target follows template and model replacements in Chrome", checkTarget);
 });
