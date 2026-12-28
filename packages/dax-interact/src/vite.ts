@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, unwatchFile, watch, watchFile, writeFileSync, type FSWatcher } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Plugin, ViteDevServer } from "vite";
@@ -80,7 +80,7 @@ function describe(file: string, d: Diagnostic) {
 }
 
 interface Input extends ProjectQuery { source: string; dax: string; model?: string }
-interface Artifact { input: Input; query: InteractiveQuery; unsafeNumber: boolean; unused: Set<string> }
+interface Artifact { input: Input; query: InteractiveQuery; unsafeNumber: boolean; unused: Set<string>; requiredFilter?: string }
 
 // Compare decimal values, not spelling: 1.20e1 and 12 must have the same key.
 function decimalKey(token: string) {
@@ -91,7 +91,7 @@ function decimalKey(token: string) {
   return `${digits.replace(/0+$/, "")}e${Number(exponent) + digits.length - fraction.length}`;
 }
 
-function compile(engine: WasmEngine, input: Input, warn: (message: string) => void): Artifact {
+function compile(engine: WasmEngine, input: Input, warn: (message: string) => void, allowed?: (input: Input) => boolean): Artifact {
   const { path, dax, config, model, strict } = input;
   const plan: { handle: number; analysis: QueryAnalysis } | Extract<RewriteResult, { status: "refused" }> =
     JSON.parse(engine.prepareQuery(dax, config, model));
@@ -99,6 +99,8 @@ function compile(engine: WasmEngine, input: Input, warn: (message: string) => vo
     const analysis = "analysis" in plan ? plan.analysis : plan;
     const errors = analysis.diagnostics.filter(d => d.severity === "error" || strict && d.severity === "warning");
     if (errors.length || !("handle" in plan) || plan.analysis.tier === "Incompatible") {
+      if (allowed && !allowed(input))
+        throw new Error("A query blocked by Vite's server.fs policy failed validation. Run the CLI locally: dax-interact check.");
       const diagnostics = errors.length ? errors : analysis.diagnostics;
       const span = diagnostics[0]?.span;
       const message = diagnostics.map(d => describe(path, d)).join("\n") || `Incompatible DAX: ${path}`;
@@ -115,13 +117,19 @@ function compile(engine: WasmEngine, input: Input, warn: (message: string) => vo
           context?.source && decimalKey(context.source) !== decimalKey(String(value)))) unsafeNumber = true;
       return value;
     }) };
+    let requiredFilter: string | undefined;
     if (!unsafeNumber && Object.keys(query.parameters ?? {}).length) {
       const result: RewriteResult = JSON.parse(engine.rewritePrepared(plan.handle, "{}"));
       if (result.status === "ok" && canBypass({ ...query, defaultDax: result.dax })) query.defaultDax = result.dax;
+      // A non-elidable TREATAS reports the expression, not the parameter. Don't guess between bindings.
+      const bound = result.appliedStrategy.boundParameters;
+      if (result.status === "refused" && bound.length === 1 &&
+          result.diagnostics.some(d => d.code === "DAXR2020_UNBOUND_REQUIRED_PARAMETER"))
+        requiredFilter = identifierKey(bound[0]);
     }
     // Core identifies unused bindings by name only in the DAXR2022 message.
     const unused = new Set(analysis.diagnostics.filter(d => d.code === "DAXR2022_UNUSED_PARAMETER").map(d => d.message));
-    return { input, query, unsafeNumber, unused };
+    return { input, query, unsafeNumber, unused, requiredFilter };
   } finally {
     if ("handle" in plan) engine.releaseQuery(plan.handle);
   }
@@ -147,15 +155,14 @@ function valueList(row: string, required: boolean) {
   return required ? `readonly [${row}, ...(${row})[]]` : `readonly (${row})[]`;
 }
 
-function filterValuesType(row: string, binding: Extract<Binding, { kind: "filterValues" }>) {
-  const values = valueList(row, binding.onEmpty === "error");
+function filterValuesType(row: string, binding: Extract<Binding, { kind: "filterValues" }>, required: boolean) {
+  const values = valueList(row, required);
   const mode = binding.default?.length ? '"keepFilters" | "replace"' : '"keepFilters"';
   return `${values} | (import("dax-interact").Predicate & { kind: "set"; operator?: "in" | "tupleSet"; mode?: ${mode}; values: ${values} })`;
 }
 
-function parameterType(binding: Binding, model?: ModelSchema) {
+function parameterType(binding: Binding, required: boolean, model?: ModelSchema) {
   if (binding.kind !== "scalar" && binding.kind !== "filterValues") {
-    const required = binding.onEmpty === "error";
     const width = binding.columns?.length || (binding.column ? 1 : 0);
     const values = valueList(valueRow(width), required);
     const base = 'import("dax-interact").Predicate';
@@ -170,7 +177,7 @@ function parameterType(binding: Binding, model?: ModelSchema) {
     return required ? predicate : `${predicate} | readonly []`;
   }
   if (binding.kind === "filterValues" && binding.columns && binding.columns.length > 1)
-    return filterValuesType(valueRow(binding.columns.length), binding);
+    return filterValuesType(valueRow(binding.columns.length), binding, required);
   const field = binding.column ?? (binding.kind === "filterValues" ? binding.columns?.[0] : undefined);
   let modelType: string | undefined;
   if (field && model) {
@@ -186,7 +193,7 @@ function parameterType(binding: Binding, model?: ModelSchema) {
   }
   const type = [...types].join(" | ") || 'NonNullable<import("dax-interact").Scalar>';
   if (binding.kind === "scalar") return type;
-  return filterValuesType(valueRow(1, `${type} | null`), binding);
+  return filterValuesType(valueRow(1, `${type} | null`), binding, required);
 }
 
 const banner = "// Generated by dax-interact. Do not edit.\n";
@@ -217,8 +224,9 @@ export function queryDeclarations(artifacts: Iterable<Artifact>, allowed?: (inpu
     const fields = Object.entries(artifact?.query.parameters ?? {}).map(([name, binding]) => {
       if (artifact?.unused.has(`Unused binding @${name}.`)) return `${JSON.stringify(name)}?: never`;
       const required = binding.onEmpty === "error" ||
+        binding.kind === "filterValues" && artifact?.requiredFilter === identifierKey(name) ||
         binding.kind === "scalar" && (binding.default == null || binding.onEmpty === "elide");
-      const type = parameterType(binding, model);
+      const type = parameterType(binding, required, model);
       return `${JSON.stringify(name)}${required ? `: ${type}` : `?: ${type} | null`}`;
     });
     const parameters = !artifact ? 'NonNullable<import("dax-interact").InteractionRequest["parameters"]>'
@@ -254,6 +262,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
   let root = process.cwd(), server: ViteDevServer | undefined;
   let artifacts = new Map<string, Artifact>();
   const dependencies = new Set<string>();
+  const dependencyWatches = new Map<string, () => void>();
   const directories = new Map<string, { watcher: FSWatcher; recursive: boolean }>();
   let failure: Error | undefined;
 
@@ -283,9 +292,18 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
     try {
       const allowed = server && await devSourcePolicy(server.environments.client.config);
       dependencies.clear();
+      const dev = server;
       function track(file: string) {
-        dependencies.add(key(file));
+        const id = key(file);
+        dependencies.add(id);
         trackFile(file);
+        // Vite ignores node_modules even for explicitly added files. Watch only selected
+        // inputs there, never a package tree or a path subject to custom ignore rules.
+        if (!dev || dev.config.server.watch === null || dev.config.server.watch?.ignored ||
+            !id.split(sep).includes("node_modules") || dependencyWatches.has(id)) return;
+        const changed = () => dev.watcher.emit("change", file);
+        watchFile(file, { interval: 250 }, changed);
+        dependencyWatches.set(id, () => unwatchFile(file, changed));
       }
       const project = discover(root);
       track(project ?? join(root, configName));
@@ -311,7 +329,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         const previous = artifacts.get(id);
         next.set(id, previous && previous.input.source === source && previous.input.dax === input.dax &&
           previous.input.config === config && previous.input.model === model && previous.input.strict === input.strict
-          ? previous : compile(engine, input, warn));
+          ? previous : compile(engine, input, warn, allowed));
       }
       writeTypes(root, queryDeclarations(next.values(), allowed));
       artifacts = next;
@@ -320,6 +338,11 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       failure = error instanceof Error ? error : new Error(String(error));
       throw failure;
     } finally {
+      for (const [id, stop] of dependencyWatches) {
+        if (dependencies.has(id)) continue;
+        stop();
+        dependencyWatches.delete(id);
+      }
       engine.free();
     }
   }
@@ -355,6 +378,8 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
     closeBundle() {
       for (const { watcher } of directories.values()) watcher.close();
       directories.clear();
+      for (const stop of dependencyWatches.values()) stop();
+      dependencyWatches.clear();
     },
     async buildStart() {
       try { await refresh(file => this.addWatchFile(file), message => this.warn(message)); }

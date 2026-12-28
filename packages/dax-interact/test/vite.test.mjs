@@ -153,6 +153,44 @@ test("manual reloads pick up DAX and config edits with HMR disabled", { timeout:
   }
 });
 
+for (const hmr of [true, false]) {
+  test(`selected dependency queries and model snapshots refresh on edit (hmr: ${hmr})`,
+    { timeout: 15000 }, t => checkDependencyEdits(t, hmr));
+}
+
+async function checkDependencyEdits(t, hmr) {
+  const folder = "node_modules/sample", query = `${folder}/data.dax`;
+  const { root } = buildProject(t, JSON.stringify({ include: [query], schema: `${folder}/model.json`,
+    queries: { [query]: { parameters: { Id: { kind: "scalar", column: { table: "T", column: "Id" }, default: 1 } } } },
+  }), "");
+  mkdirSync(join(root, folder), { recursive: true });
+  const file = join(root, query), schema = join(root, folder, "model.json");
+  const model = dataType => JSON.stringify({ tables: [{ name: "T" }], measures: [], relationships: [],
+    columns: [{ table: "T", name: "Id", dataType }] });
+  writeFileSync(file, 'EVALUATE ROW("Old", @Id)');
+  writeFileSync(schema, model("integer"));
+  const dev = await (await createServer({ root, logLevel: "silent", plugins: [daxPlugin()],
+    server: { port: 0, hmr } })).listen();
+  try {
+    const send = t.mock.method(dev.ws, "send");
+    const load = async () => (await dev.transformRequest(`/${query}?interact`)).code;
+    const types = () => readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
+    assert.match(await load(), /Old/);
+    assert.doesNotMatch(types(), /"Id"\?: .*string/);
+    writeFileSync(file, 'EVALUATE ROW("New", @Id)');
+    const deadline = Date.now() + 5000;
+    while (!(await load()).includes("New") && Date.now() < deadline) await delay(25);
+    assert.match(await load(), /New/);
+    writeFileSync(schema, model("string"));
+    const modelDeadline = Date.now() + 5000;
+    while (!types().includes('"Id"?: string') && Date.now() < modelDeadline) await delay(25);
+    assert.match(types(), /"Id"\?: string/);
+    assert.equal(send.mock.calls.some(call => call.arguments[0]?.type === "full-reload"), hmr);
+  } finally {
+    await dev.close();
+  }
+}
+
 test("a single HMR-off change event covers a truncate-then-write save", async t => {
   const root = mkdtempSync(join(tmpdir(), "dax-coalesced-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -262,6 +300,51 @@ test("Vite locates the first character while diagnostics keep one-based columns"
     assert.deepEqual(error.loc, { file, line: 1, column: dax.indexOf("[") });
     return true;
   });
+});
+
+test("dev diagnostic objects follow selected and real path policy; allowed errors keep their location", async t => {
+  const { root } = buildProject(t, JSON.stringify({ include: ["selected/*.dax"] }), "");
+  const selected = join(root, "selected"), target = join(root, "target");
+  mkdirSync(target);
+  symlinkSync(target, selected, "junction");
+  const file = join(selected, "query.dax");
+  writeFileSync(file, 'EVALUATE ROW("N", @Missing)');
+  const context = { addWatchFile() {}, warn() {} };
+  for (const deny of [["**/selected/*.dax"], ["**/target/*.dax"], []]) {
+    const dev = await createServer({ root, logLevel: "silent", server: { watch: null, fs: { allow: [root], deny } } });
+    try {
+      const plugin = daxPlugin();
+      plugin.configResolved({ root });
+      plugin.configureServer(dev);
+      const send = t.mock.method(dev.ws, "send", () => {});
+      await plugin.buildStart.call(context);
+      const startup = send.mock.calls[0].arguments[0].err;
+      const check = error => {
+        if (deny.length) {
+          assert.match(error.message, /server\.fs.*CLI/);
+          assert.doesNotMatch(error.stack, /@Missing|query\.dax/);
+          assert.equal(error.id, undefined);
+          assert.equal(error.loc, undefined);
+        } else {
+          assert.match(error.message, /DAXR2020_UNBOUND_REQUIRED_PARAMETER.*@Missing.*Add a matching/);
+          assert.equal(error.id, file);
+          assert.equal(error.loc.file, file);
+        }
+        return true;
+      };
+      check(startup);
+      await assert.rejects(plugin.load("other.dax?interact"), check);
+      const update = () => plugin.hotUpdate.call({ environment: { name: "client" } },
+        { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
+      await assert.rejects(update(), check);
+      writeFileSync(file, 'EVALUATE ROW("N", 1)');
+      await update();
+      assert.equal(send.mock.calls.at(-1).arguments[0].type, "full-reload");
+      writeFileSync(file, 'EVALUATE ROW("N", @Missing)');
+    } finally {
+      await dev.close();
+    }
+  }
 });
 
 test("dev declarations omit denied selected paths and real targets without changing build settings", async t => {
@@ -428,6 +511,8 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       "app/*.dax": { model: "sales" },
       "app/count.dax": settings(value),
       "app/required.dax": { parameters: { Count: { kind: "scalar", onEmpty: "error" } } },
+      "app/root.dax": { strict: false, parameters: { Ids: { kind: "filterValues", column: { table: "T", column: "Id" } } } },
+      "app/preset.dax": { strict: false, parameters: { Ids: { kind: "filterValues", column: { table: "T", column: "Id" }, default: [1] } } },
       "app/slots.dax": { strict: false, parameters: {
         Slot: { kind: "filterSlot", column: { table: "T", column: "Id" }, onEmpty: "error" },
         Other: { kind: "filterTable", onEmpty: "error" },
@@ -464,6 +549,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
   writeFileSync(file, dax);
   writeFileSync(join(root, "plain.dax"), 'EVALUATE ROW("N", 1)');
   writeFileSync(join(root, "required.dax"), dax);
+  for (const name of ["root", "preset"]) writeFileSync(join(root, `${name}.dax`), `EVALUATE TREATAS(@Ids, 'T'[Id])`);
   writeFileSync(join(root, "slots.dax"), 'EVALUATE SUMMARIZECOLUMNS(@Slot, @Other, @Preset, @Configured, @Empty, "N", 1)');
   writeFileSync(join(root, "dates.dax"), 'EVALUATE ROW("D", @Day, "T", @Time)');
   writeFileSync(join(root, "pairs.dax"), 'EVALUATE CALCULATETABLE(ROW("N", 1), @Pair)');
@@ -519,6 +605,8 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       import type { Parameters as Plain } from "./plain.dax?interact";
       import filters, { type Parameters as Filters } from "./filters.dax?interact";
       import type { Parameters as RequiredInput } from "./required.dax?interact";
+      import type { Parameters as Root } from "./root.dax?interact";
+      import type { Parameters as Preset } from "./preset.dax?interact";
       import type { Parameters as Dates } from "./dates.dax?interact";
       import type { Parameters as Slots } from "./slots.dax?interact";
       import type { Parameters as Pairs } from "./pairs.dax?interact";
@@ -536,6 +624,18 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       const selections: Filters = { Count: 1, Ids: [1, [2], null, [null]], Mixed: null };
       const singleton: Filters = { Count: 1, Mixed: [["two"], [1]] };
       const set = { kind: "set", column: { table: "T", column: "Id" }, values: [1] } as const;
+      const root: Root = { Ids: [1] };
+      const rootSet: Root = { Ids: set };
+      const preset: Preset = {};
+      const elidable: Filters = { Count: 1, Keys: [] };
+      // @ts-expect-error a root TREATAS cannot be elided
+      const omittedRoot: Root = {};
+      // @ts-expect-error clearing the input would elide the root
+      const clearedRoot: Root = { Ids: null };
+      // @ts-expect-error an empty list would elide the root
+      const emptyRoot: Root = { Ids: [] };
+      // @ts-expect-error an empty set would elide the root
+      const emptyRootSet: Root = { Ids: { ...set, values: [] } };
       const serials: Dates = { Day: 45000, Time: 45000.5 };
       const iso: Dates = { Day: "2025-01-01", Time: "2025-01-01T12:00:00" };
       // @ts-expect-error a date is not a boolean
