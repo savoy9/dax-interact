@@ -103,9 +103,45 @@ Required (`onEmpty: "error"`) bindings, unresolved placeholders in `defaultDax`,
 
 `fromFabric(fields, selection)` also accepts a single `SemanticSelection`. Multiple selections in a contribution are ORed, predicates within a selection are ANDed, and separate sources intersect. Positive exact selections use identity keys and preserve tuple correlations. Other same-table alternatives use `anyOf`; an active empty Fabric set matches no rows, unlike a cleared source. Top N retains the incoming ranking scope and an ascending entity tie-breaker. Pass normalized model dates or timezone-free timestamps with up to millisecond precision. For active highlights, [supply the target's output selection](#cross-highlight-results) alongside the predicates returned by `fromFabric`.
 
-The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Four parallel `INFO.VIEW` requests share one promise; the default timeout is 10 seconds. An unavailable schema yields `DAXR3001_SCHEMA_UNAVAILABLE` on engine calls. Retry hydration or use `DaxClient.fromCachedSchema(json, options)` with a prior `client.exportSchemaJson()` result (null before success). Scope caches by model, permissions and schema version. Supply model `caseSensitive` and `collation` in client options when known.
+The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Supply one cell per declared column, including on object rows, using `null` for allowed blanks. Return complete `INFO.VIEW` results or reject the request: the SDK cannot distinguish unmarked omissions from legitimate schema removals.
+
+Shared loads and `refreshSchema()` require JSON-serializable results, nonempty `TABLES` and `COLUMNS`, and a nonblank `DataType` string on every column. Omit `status` or return `"success"` or HTTP `200`. Boolean flags, relationship cardinalities and filter direction may be omitted but not explicitly `null`. `SortByColumn` may be `null` or name another column in the same table. The SDK rejects reported truncation, inconsistent row counts, duplicates and missing column references before replacing a snapshot. Initial, non-shared `hydrateInBackground()` accepts best-effort metadata without column types unless a refresh joins it, in which case the same four requests receive full snapshot validation.
+
+Four parallel `INFO.VIEW` requests share one promise; the default timeout is 10 seconds. An unavailable schema yields `DAXR3001_SCHEMA_UNAVAILABLE` on engine calls. Retry hydration or use `DaxClient.fromCachedSchema(json, options)` with a prior `client.exportSchemaJson()` result (null before success). Scope caches by model, permissions and schema version. Supply model `caseSensitive` and `collation` in client options when known.
 
 `hydrateInBackground()` maps Fabric column types `Text`, `Integer` and `True/False` to `string`, `int64` and `boolean` in the exported schema. Existing types such as `Number`, `Date` and `Currency` stay distinct. Predicates, parameter bindings and cursors also recognize the original labels in older cached schemas.
+
+### Sharing metadata across visuals
+
+Create one `SharedSchemaProvider` per host session. Give clients the same non-empty opaque `scope` **only** for the same model, effective permission context (including tenant, identity and roles) and schema version. The host authenticates requests, enforces access and assigns these keys. Never use just a model ID or put credentials in a key. The SDK neither inspects the key nor authorizes access.
+
+```ts
+import { DaxClient, SharedSchemaProvider } from "dax-interact";
+
+const provider = new SharedSchemaProvider(8);
+const scope = host.schemaScope; // Host-issued key for this model, permission context and version.
+const visual = () => new DaxClient({
+  sharedSchema: { provider, scope },
+  executeQuery: dax => connector.executeQuery({ query: dax }),
+  onSchemaError: console.warn,
+});
+const chart = visual(), grid = visual();
+await Promise.all([chart.analyzeQuery(chartDax), grid.analyzeQuery(gridDax)]); // Four views total.
+await chart.refreshSchema(); // Explicit reload for this scope, not a permission switch.
+chart.dispose();
+grid.dispose();
+provider.invalidate(scope);
+```
+
+Construction, `preload()` and eligible no-interaction rewrites never fetch metadata. With `sharedSchema`, the first engine operation or `hydrateInBackground()` loads the four views. Concurrent consumers join that load. The initiator supplies the connector, timeout and model settings, so keep them consistent within a scope. Clients without `executeQuery` can join an existing load or use a snapshot; trying to start a load reports a local configuration error without delaying peers. Only validated schema JSON is shared, never engines, prepared queries, analysis or query results. `schema` and `fromCachedSchema` are local alternatives, not ways to seed the provider.
+
+The provider retains at most `maxEntries` successful snapshots in memory (default 16, least recently used first for eviction). `size` counts retained snapshots; active calls can finish with an evicted snapshot. `exportSchemaJson()` reads the retained snapshot without fetching and returns `null` on a miss. Disposing a client releases its plans and stops its waits, not the provider's load or other clients. No persistent storage or prefetch is involved.
+
+`hydrateInBackground()` is a no-op with a cached schema, including without sharing. `refreshSchema()` explicitly reloads using `executeQuery`; reads continue using the last good schema during refresh and after failure. Refresh preserves a supplied schema's `caseSensitive` and `collation` settings unless the client options override them. Changed metadata causes live handles to re-prepare on next use, not mutation of `prepared.analysis`. Both hydration methods settle without throwing for metadata errors: set `onSchemaError` to receive failures once per waiting client per load. A retry started by an error callback is a separate load and can report its own error.
+
+Without a snapshot the engine uses the normal unavailable-schema behavior. After a failed shared load, implicit reads skip retries for 30 seconds so an outage does not stall every interaction. This includes failed refreshes: reads use the last good snapshot while available, and eviction does not reset the cooldown. The provider remembers only the last `maxEntries` failed scopes' retry deadlines, separately from successful snapshots. Explicit hydration and refresh can retry immediately; other readers join a retry already in progress. Success, invalidation and clearing remove the corresponding cooldown.
+
+`provider.invalidate(scope)` drops one snapshot; `provider.clear()` drops all. Each waiting client receives one `SchemaInvalidatedError` via `onSchemaError` for the invalidation, even when a read and refresh overlap. Engine calls proceed without that schema. Already dispatched host requests may finish but cannot publish their results or restart hydration. A later use can load again. On model, permission or version changes, dispose old clients, invalidate the old scope and construct new clients with a new key and connector. At sign-out dispose all clients and clear the session provider. Invalidation cannot revoke previously exported JSON, captured analyses or host-held results.
 
 ## Inspect rewrites during development
 
