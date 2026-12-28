@@ -1,4 +1,5 @@
-import { normalizeHighlightResult, type HighlightOptions, type HighlightResult, type HighlightTable } from "dax-interact";
+import { normalizeHighlightResult, type HighlightOptions, type HighlightResult, type HighlightTable,
+  type PreparedQuery, type RewriteResult } from "dax-interact";
 
 const options = { groupingKeys: [], measures: [{ name: "Sales" }] };
 const result = normalizeHighlightResult({
@@ -60,3 +61,34 @@ const sharedCaption: string = shared.all.caption;
 normalizeHighlightResult({ ...options, appliedStrategy: { highlightMode: "highlightOnly" }, table });
 // @ts-expect-error Measure mapping typos must not silently change replacement behavior.
 normalizeHighlightResult({ ...typed, measures: [{ name: "Sales", missingValue: 0 }] });
+
+declare const prepared: PreparedQuery, rewrite: RewriteResult;
+const selected = {
+  analysis: prepared.analysis, addedOutputColumns: rewrite.addedOutputColumns,
+  highlightOutputs: [{ ordinal: 0, missing: 0 }], connectorMapping: "ordinal",
+} as const;
+const aligned = normalizeHighlightResult({ ...selected, appliedStrategy: rewrite.appliedStrategy, table });
+const extras: number[] = aligned.extraSubsetRows;
+// @ts-expect-error Membership may be unknown even during an active highlight.
+const present: boolean = aligned.matched![0];
+const fromCache = normalizeHighlightResult({
+  ...selected, appliedStrategy: { highlightMode: "highlightOnly" },
+  table: { columns: table.columns, rows: [[1]], subsetOnly: true },
+  cachedBaseline: { id: "v1", table }, expectedBaselineId: "v1",
+});
+const fromCacheCaption: string = fromCache.all.caption;
+
+const subsetTable = { columns: table.columns, rows: [[1]] };
+const selectedTables = useCache
+  ? { appliedStrategy: subset.appliedStrategy, table: subsetTable,
+      cachedBaseline: { id: "page", table }, expectedBaselineId: "page" }
+  : { appliedStrategy: dual.appliedStrategy, table, highlightTable: subsetTable };
+const selectedShared = normalizeHighlightResult({ ...selected, ...selectedTables });
+const selectedCaption: string = selectedShared.all.caption;
+// @ts-expect-error Mixed calls must still check connector option names.
+normalizeHighlightResult({ ...selected, ...selectedTables, connectorMaping: "ordinal" });
+// @ts-expect-error A misspelled replacement would silently use BLANK instead of zero.
+normalizeHighlightResult({ ...selected, ...selectedTables, highlightOutputs: [{ ordinal: 0, missingValue: 0 }] });
+
+// @ts-expect-error A selected highlightOnly call still requires a cache and independent expected ID.
+normalizeHighlightResult({ ...selected, appliedStrategy: { highlightMode: "highlightOnly" }, table });

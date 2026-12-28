@@ -102,10 +102,13 @@ export interface OutputIdentity {
 }
 export interface OutputColumn extends OutputIdentity {
   role: "column" | "groupingKey" | "measure" | "expression" | "sortHelper" | "rollupFlag" | "unknown";
+  /** For sortHelper outputs, whether the original projection was a grouping key. */
+  isGroupingKey?: boolean;
   lineage: OutputLineage; dataType?: string;
 }
 export type AddedOutputColumn = OutputIdentity & (
-  | { role: "sortHelper" }
+  /** A grouping addition carries the backing model type when known. */
+  | { role: "sortHelper"; dataType?: string }
   | { role: "highlight"; baseline: OutputIdentity }
 );
 export interface QueryAnalysis {
@@ -114,6 +117,8 @@ export interface QueryAnalysis {
   outputColumns: OutputColumn[];
   /** All output positions are known; individual lineages may still be unknown. */
   outputColumnsComplete: boolean;
+  /** True only when grouping keys and rollup flags establish the full row identity. */
+  groupingKeysComplete?: boolean;
 }
 export interface TimingMetrics {
   wasmBootMs: number; schemaWaitMs: number; prepareMs: number; rewriteMs: number; totalMs: number;

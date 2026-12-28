@@ -455,7 +455,7 @@ fn pairing_reserves_only_sort_helpers_added_by_this_request() {
     assert!(has_diag(&fallback, "DAXR3012_HIGHLIGHT_FALLBACK"));
     assert_eq!(
         fallback["addedOutputColumns"],
-        json!([{"name":"__HL_Sales","table":"T","role":"sortHelper","ordinal":0}])
+        json!([{"name":"__HL_Sales","table":"T","role":"sortHelper","ordinal":0,"dataType":"Int64"}])
     );
     for output in ["dax", "highlightDax"] {
         let text = fallback[output].as_str().unwrap();
@@ -548,6 +548,24 @@ RETURN TOPN(5, SELECTCOLUMNS(Projected, "Item", [Id], "Item", [Label], "Total", 
         ])
     );
     assert!(run_release(prepared["handle"].as_i64().unwrap() as i32));
+}
+
+#[test]
+fn grouping_identity_is_distinct_from_projection_width() {
+    let schema = schema_value();
+    let grouped = r#"SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL('Account'[Key], "Total"), "Sales", [Net sales EUR])"#;
+    let ranked = format!("TOPN(1, {grouped}, [Sales])");
+    let analysis = run_analyze(&format!("EVALUATE {ranked}"), None, Some(&schema));
+    assert_eq!(analysis["groupingKeysComplete"], true);
+    for expr in [
+        format!("SELECTCOLUMNS({ranked}, 'Account'[Key], [Sales])"),
+        format!("UNION({ranked}, {ranked})"),
+        r#"SUMMARIZE('Account', ROLLUP('Account'[Key]), "Sales", [Net sales EUR])"#.into(),
+    ] {
+        let analysis = run_analyze(&format!("EVALUATE {expr}"), None, Some(&schema));
+        assert_eq!(analysis["outputColumnsComplete"], true, "{expr}");
+        assert_ne!(analysis["groupingKeysComplete"], true, "{expr}");
+    }
 }
 
 #[test]
@@ -671,6 +689,8 @@ fn rollup_groups_precede_flags_and_filters_are_not_outputs() {
         ])
     );
     assert_eq!(columns[0]["table"], "Trend Date");
+    assert_eq!(columns[1]["isGroupingKey"], true);
+    assert_eq!(analysis["groupingKeysComplete"], true);
     assert_eq!(columns[3]["lineage"]["kind"], "unknown");
     assert_eq!(columns[6]["lineage"]["dependencies"][0]["kind"], "measure");
 }
@@ -681,6 +701,7 @@ fn unknown_or_ambiguous_inputs_never_supply_direct_lineage() {
     let join = fixture("04-round-2.dax");
     let analysis = run_analyze(&join, None, Some(&schema));
     assert_eq!(analysis["outputColumnsComplete"], false);
+    assert_ne!(analysis["groupingKeysComplete"], true);
     let columns = analysis["outputColumns"].as_array().unwrap();
     assert_eq!(
         columns.iter().map(|c| &c["name"]).collect::<Vec<_>>(),
@@ -802,7 +823,7 @@ fn only_successful_shape_changes_report_added_columns_in_final_order() {
     assert_eq!(
         rewritten["addedOutputColumns"],
         json!([
-            {"ordinal":0,"name":"Month Start","table":"Trend Date","role":"sortHelper"},
+            {"ordinal":0,"name":"Month Start","table":"Trend Date","role":"sortHelper","dataType":"DateTime"},
             {"ordinal":3,"name":"__hl_Sales","role":"highlight","baseline":{"name":"Sales","ordinal":1}}
         ]),
         "{rewritten}"
@@ -827,4 +848,40 @@ fn only_successful_shape_changes_report_added_columns_in_final_order() {
     );
     let already_sorted = success(&fixture("03-round-1.dax"), &json!({"orderBy":sort}), None);
     assert!(already_sorted.get("addedOutputColumns").is_none());
+}
+
+#[test]
+fn grouping_sort_additions_omit_unknown_or_ambiguous_backing_types() {
+    let dax = r#"EVALUATE SUMMARIZECOLUMNS('T'[Label])"#;
+    let request = json!({"orderBy":[{"column":{"table":"T","column":"Label"}}]});
+    let unknown = json!({"table":"T","name":"Sort"});
+    let currency = json!({"table":"T","name":"Sort","dataType":"Currency"});
+    for (prefix, backing) in [
+        ("", vec![unknown]),
+        (
+            "",
+            vec![json!({"table":"T","name":"Sort","dataType":"Unsupported"})],
+        ),
+        (
+            "",
+            vec![
+                currency.clone(),
+                json!({"table":"T","name":"Sort","dataType":"Double"}),
+            ],
+        ),
+        ("DEFINE COLUMN 'T'[Sort] = 1 ", vec![currency]),
+    ] {
+        let mut columns =
+            vec![json!({"table":"T","name":"Label","dataType":"String","sortByColumn":"Sort"})];
+        columns.extend(backing);
+        let schema = json!({
+            "tables":[{"name":"T"}], "relationships":[], "measures":[],
+            "columns":columns
+        });
+        let result = success(&format!("{prefix}{dax}"), &request, Some(&schema));
+        assert_eq!(
+            result["addedOutputColumns"],
+            json!([{"ordinal":0,"name":"Sort","table":"T","role":"sortHelper"}])
+        );
+    }
 }

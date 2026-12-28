@@ -338,12 +338,17 @@ impl Writer<'_, '_> {
                         .iter()
                         .any(|&left| self.projected(left, &sort))
                     {
-                        self.added_output_columns.insert(
-                            leading,
-                            json!({
-                                "name": backing, "table": sort["table"], "role":"sortHelper"
-                            }),
-                        );
+                        let mut helper = json!({
+                            "name": backing, "table": sort["table"], "role":"sortHelper"
+                        });
+                        if let Some(table) = sort["table"].as_str()
+                            && !ast.shadows_column(table, backing)
+                            && let Some(meta) = plan.model.unique_column(table, backing)
+                            && let Some(ty) = known_data_type(meta["dataType"].as_str())
+                        {
+                            helper["dataType"] = ty.into();
+                        }
+                        self.added_output_columns.insert(leading, helper);
                         leading += 1;
                     }
                 }
