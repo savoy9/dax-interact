@@ -153,6 +153,36 @@ test("manual reloads pick up DAX and config edits with HMR disabled", { timeout:
   }
 });
 
+test("a single HMR-off change event covers a truncate-then-write save", async t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-coalesced-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = join(root, "dax-interact.config.json");
+  writeFileSync(join(root, "count.dax"), 'EVALUATE ROW("N", @Count)');
+  const settings = value => JSON.stringify({ queries: {
+    "count.dax": { parameters: { Count: { kind: "scalar", default: value } } },
+  } });
+  writeFileSync(config, settings(7));
+  const dev = await (await createServer({ root, logLevel: "silent", plugins: [daxPlugin()],
+    server: { port: 0, hmr: false, watch: null } })).listen();
+  try {
+    await dev.transformRequest("/count.dax?interact");
+    // Deliver just the truncate event, as when the watcher coalesces the second write.
+    writeFileSync(config, "");
+    const changed = dev.environments.client.pluginContainer.watchChange(normalizePath(config), { event: "update" });
+    await delay(20);
+    writeFileSync(config, settings(9));
+    await changed;
+    const result = await dev.transformRequest("/count.dax?interact");
+    const mod = await import(`data:text/javascript;base64,${Buffer.from(result.code).toString("base64")}`);
+    assert.equal(mod.default.parameters.Count.default, 9);
+    writeFileSync(config, "");
+    await dev.environments.client.pluginContainer.watchChange(normalizePath(config), { event: "update" });
+    await assert.rejects(dev.transformRequest("/count.dax?interact"), /EOF while parsing a value/);
+  } finally {
+    await dev.close();
+  }
+});
+
 test("flat external includes ignore nested queries and don't reload for excluded additions", { timeout: 10000 }, async t => {
   const project = mkdtempSync(join(tmpdir(), "dax-flat-"));
   t.after(() => rmSync(project, { recursive: true, force: true }));

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, realpathSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { Plugin, ViteDevServer } from "vite";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 import type { Binding, Diagnostic, InteractiveQuery, ModelSchema, QueryAnalysis, QueryConfig, RewriteResult } from "./contracts.js";
@@ -366,6 +367,11 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
     async watchChange(file, { event }) {
       // Vite skips hotUpdate when HMR is disabled, but still delivers file events.
       if (!server || server.config.server.hmr !== false || this.environment.name !== "client" || !tracked(file, event)) return;
+      // Unlike hotUpdate, watchChange has no read() to settle a coalesced truncate/write.
+      if (event === "update") {
+        for (let i = 0; i < 10 && statSync(file, { throwIfNoEntry: false })?.size === 0; i++)
+          await delay(10);
+      }
       try { await refreshImports(server, file, event); }
       catch (error) {
         if (!failure) throw error;
