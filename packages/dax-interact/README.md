@@ -438,6 +438,8 @@ if (colors && authorApproved(colors)) {
 
 ### Configured Vite imports
 
+Configured `?interact` imports require **Vite 6 or newer** because the plugin uses Vite's `hotUpdate` hook. [Loading the SDK and WASM directly](#browser-worker-and-node-setup) requires neither Vite nor the plugin.
+
 Use `plugins: [daxPlugin()]` in your Vite config, importing `daxPlugin` from `dax-interact/build`. It finds the nearest `dax-interact.config.json` starting at the Vite root. Like `dax-interact check`, it checks **all** selected queries, even those not imported. Project paths are relative to the config. Explicit `daxPlugin({ schema, strict, configs })` options win; paths in these options are relative to the Vite root. Each `configs` entry replaces the whole configuration for that file.
 
 ```ts
