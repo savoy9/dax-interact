@@ -20,7 +20,7 @@ When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the 
 | -------------------- | --------- | ----------------------------------------------------------------- |
 | `human-review-required` | `#b60205` | Human review and manual merge required. On PRs, also ready for maintainer review now. |
 | `automerge:approved` | `#5319e7` | Approved by automated review for auto-merge (non-holdout PRs)     |
-| `factory`            | `#0b7285` | PR is owned by the software factory: it may finish, review and merge it |
+| `factory`            | `#0b7285` | Software factory owns the PR; review and merge gates still apply |
 
 ## Before implementation: can an agent open a PR?
 
@@ -45,11 +45,11 @@ For example, a specified breaking parser upgrade can be `ready-for-agent` + `hum
 
 Link the issue in the PR description with `Fixes #N` for completed work or `Part of #N` for partial work. Check both in the body even when GitHub reports no closing references, as on stacked PRs. You may also note the review reason there.
 
-**Review readiness.** Do not copy `human-review-required` to the PR at creation. The factory (or the owning session for PRs outside the factory) adds it only when human review is required, the current head has a clean automated review, `rust` and `sdk` are green, and there are no conflicts or unresolved threads.
+**Review readiness.** Do not copy `human-review-required` to the PR at creation. The factory (or the owning session outside the factory) adds it only to held PRs ready for human review. The current head must pass [CI and independent review](issue-tracker.md#ci-and-independent-review) with no blocking findings, conflicts or unresolved threads. Readiness is not approval: require explicit human approval for each held PR before merge and respect all explicit stops.
 
-**Stacked PRs.** Wait until every `ready-for-agent` slice in the chain passes the review, CI, conflict and thread checks above, then label only the PRs that require human review. If a slice is stuck, label the held PRs in the ready portion below it.
+**Stacked PRs.** Starting at the bottom, check each layer independently for [final validation](issue-tracker.md#final-validation) and review readiness. Stop at the first unready layer. Immediately label every held PR in this contiguous ready prefix for human review and manual bottom-up merge. Never wait for upper layers or drafts.
 
-Record any hold not covered by a linked issue label or a diff holdout in a `Held for human review: <reason>` PR comment. If readiness lapses, including when fixes are needed or new non-merge commits land, remove the PR label **only after** confirming a linked issue carries the label, the diff touches a holdout, or that comment exists. If none applies, post the comment first. Neither a clean merge of `main` nor a restack that leaves the layer's diff unchanged removes the label.
+Record any hold not covered by a linked issue label or a diff holdout in a `Held for human review: <reason>` PR comment. If readiness lapses, including when fixes are needed or new substantive commits land, remove the PR label **only after** confirming a linked issue carries the label, the diff touches a holdout, or that comment exists. If none applies, post the comment first. A clean merge of `main` or a verified equivalent restack alone does not remove the label or waive current-head checks and approvals.
 
 The following are mandatory human-review holdouts even if triage missed the label:
 
