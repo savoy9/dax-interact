@@ -31,6 +31,7 @@ function needsBinding(dax: string) {
 }
 
 export function canBypass(base: InteractiveQuery) {
+  if (base.bindings !== undefined || base.expectedOutputs !== undefined) return false;
   if (base.defaultDax === undefined) return !needsBinding(base.dax) && !Object.keys(base.parameters ?? {}).length;
   if (needsBinding(base.defaultDax)) return false;
   if (!base.parameters) return true;

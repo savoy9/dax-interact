@@ -111,7 +111,7 @@ fn explicit_binding_and_paired_highlights_are_shareable_without_identifiers_or_v
         dax,
         &json!({
             "filters": [predicate],
-            "highlights": [predicate],
+            "highlightOutputs": [{"name":"SentinelAlias"}], "highlights": [predicate],
             "config": config
         }),
         "ok",
@@ -150,8 +150,8 @@ fn explicit_binding_and_paired_highlights_are_shareable_without_identifiers_or_v
 #[test]
 fn explanation_identifies_fallback_and_separates_outputs() {
     let explanation = explain(
-        "EVALUATE CALCULATETABLE('Invoices')",
-        &json!({ "filters": account_filters(), "highlights": account_filters() }),
+        r#"EVALUATE ADDCOLUMNS(CALCULATETABLE('Invoices'), "Sales", COUNTROWS('Invoices'), "__hl_Sales", 1)"#,
+        &json!({ "filters": account_filters(), "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters() }),
         "degraded",
         None,
     );

@@ -32,7 +32,7 @@ fn corpus() {
 
         let paired = success(
             &source,
-            &json!({ "highlights": account_filters(), "highlightMode": "singleQuery" }),
+            &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "singleQuery" }),
             None,
         );
         assert!(
@@ -196,7 +196,7 @@ fn highlight_strategies() {
         let r = success(
             KPI,
             &json!({
-                "highlights": account_filters(),
+                "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(),
                 "highlightMode": mode,
                 "baselineCached": cached
             }),
@@ -220,8 +220,12 @@ fn highlight_strategies() {
 
 #[test]
 fn fallback_requires_auto() {
-    let query = "EVALUATE CALCULATETABLE('Invoices')";
-    let r = success(query, &json!({ "highlights": account_filters() }), None);
+    let query = r#"EVALUATE VAR v = [Net sales EUR] RETURN ROW("Sales", v)"#;
+    let r = success(
+        query,
+        &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters() }),
+        None,
+    );
     assert_eq!("degraded", r["status"]);
     assert!(!r["highlightDax"].is_null());
     assert!(has_diag(&r, "DAXR3012_HIGHLIGHT_FALLBACK"));
@@ -229,7 +233,7 @@ fn fallback_requires_auto() {
     let schema = schema_value();
     let refused = run_rewrite(
         query,
-        &json!({ "highlights": account_filters(), "highlightMode": "singleQuery" }),
+        &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "singleQuery" }),
         Some(&schema),
     );
     assert!(refused["dax"].is_null());
@@ -240,7 +244,7 @@ fn fallback_requires_auto() {
 
     let ranked = success(
         &fixture("invoice-lines.dax"),
-        &json!({ "highlights": account_filters(), "baselineCached": true }),
+        &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "baselineCached": true }),
         None,
     );
     assert_eq!("singleQuery", ranked["appliedStrategy"]["highlightMode"]);

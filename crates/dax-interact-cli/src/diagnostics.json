@@ -58,9 +58,9 @@
   {
     "code": "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT",
     "severity": "error",
-    "cause": "The request forces singleQuery but the planner cannot safely pair the projected measures.",
-    "example": {"operation":"rewrite","dax":"EVALUATE ROW(\"N\", 1)","request":{"highlightMode":"singleQuery","highlights":[{"kind":"set","column":{"table":"Item","column":"Color"},"values":["Red"]}]}},
-    "fix": "Supply a schema and project direct measures on a supported output.",
+    "cause": "The request forces singleQuery but the planner cannot safely pair every selected output.",
+    "example": {"operation":"rewrite","dax":"EVALUATE ROW(\"N\", COUNTROWS('Item'))","request":{"highlightMode":"singleQuery","highlightOutputs":[{"name":"N"}],"highlights":[{"kind":"set","column":{"table":"Item","column":"Color"},"values":["Red"]}]}},
+    "fix": "Supply a schema and select independently recalculable measures or expressions.",
     "escapeHatch": "Choose dualQuery or auto and handle the returned highlight mode."
   },
   {
@@ -102,6 +102,14 @@
     "example": {"operation":"suggestBindings","dax":"EVALUATE ROW(\"N\", @N)"},
     "fix": "Declare N explicitly as a scalar rather than relying on inference.",
     "escapeHatch": "For a column-based threshold, compare the placeholder directly with a qualified column and review the new suggestion."
+  },
+  {
+    "code": "DAXR2025_QUERY_BINDING",
+    "severity": "error",
+    "cause": "A named query binding or checked-in output contract disagrees with the prepared projection.",
+    "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", 1)","config":{"bindings":{"total":{"groupingKeys":[],"highlightOutputs":[{"name":"N"}]}}}},
+    "fix": "Use outputColumns to identify grouping keys and rollup flags. Select recalculable measures or expressions, not constants. Use ordinals for duplicate names.",
+    "escapeHatch": "Omit bindings for filter-only use. If the projection changed intentionally, review the new outputColumns before replacing expectedOutputs."
   },
   {
     "code": "DAXR2030_SORT",
@@ -154,17 +162,17 @@
   {
     "code": "DAXR3011_NO_HIGHLIGHT",
     "severity": "info",
-    "cause": "Analysis cannot prove that a single query can return both baseline and highlighted measures.",
+    "cause": "Analysis cannot prove that a single query can pair any output with its highlighted value.",
     "example": {"operation":"check","dax":"EVALUATE ROW(\"N\", 1)","schema":{"tables":[],"columns":[],"measures":[],"relationships":[]}},
-    "fix": "Expose direct measures with model metadata if paired highlighting is required.",
+    "fix": "Expose recalculable measures or expressions with model metadata if paired highlighting is required.",
     "escapeHatch": "Use dualQuery for separate results. No change is necessary if the visual does not highlight."
   },
   {
     "code": "DAXR3012_HIGHLIGHT_FALLBACK",
     "severity": "warning",
     "cause": "Automatic highlighting selected a separate highlight query or highlight-only result because pairing was unsafe.",
-    "example": {"operation":"rewrite","dax":"EVALUATE ROW(\"N\", COUNTROWS('Item'))","request":{"highlights":[{"kind":"set","column":{"table":"Item","column":"Color"},"values":["Red"]}]}},
-    "fix": "Supply the model schema and expose a direct measure for the count to enable pairing on supported shapes.",
+    "example": {"operation":"rewrite","dax":"EVALUATE ROW(\"N\", COUNTROWS('Item'))","request":{"highlightOutputs":[{"name":"N"}],"highlights":[{"kind":"set","column":{"table":"Item","column":"Color"},"values":["Red"]}]}},
+    "fix": "Supply the model schema and select only outputs that can be recalculated at the projection.",
     "escapeHatch": "Handle the actual appliedStrategy.highlightMode or explicitly request dualQuery and handle both outputs."
   },
   {
