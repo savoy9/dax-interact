@@ -70,7 +70,7 @@ async function coverage(engine: WasmEngine, path: string, options: Map<string, s
     files = resolveQueries(engine, root);
   } else {
     const dirs = dir ? [dir] : ["queries", join("src", "queries")].filter(d => statSync(d, { throwIfNoEntry: false })?.isDirectory());
-    files = dirs.flatMap(inventory).map(path => ({ path, strict: false }));
+    files = dirs.flatMap(dir => inventory(dir)).map(path => ({ path, strict: false }));
   }
   const schemas = new Map<string, string>();
   const queries = Object.fromEntries(files.map(file => {
@@ -116,7 +116,7 @@ function decode<T>(raw: string): T {
 }
 
 function check(engine: WasmEngine, path: string | undefined, options: Map<string, string>, config?: string, schema?: string) {
-  const queries = resolveQueries(engine, process.cwd(), path, config !== undefined);
+  const queries = resolveQueries(engine, process.cwd(), { path, hasConfig: config !== undefined });
   const schemas = new Map<string, string>();
   const results = queries.map(query => {
     let model = schema;

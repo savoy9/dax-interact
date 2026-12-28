@@ -79,7 +79,7 @@ function prefix(path: string) {
   return path.endsWith(sep) || path.endsWith("/") ? path : path + sep;
 }
 
-function collectQueries(path: string, files: string[], ancestors: Set<string>) {
+function collectQueries(path: string, files: string[], ancestors: Set<string>, foldExtension: boolean) {
   // Only suppress cycles; distinct aliases must each appear under their original path.
   const target = realpathSync.native(path);
   if (ancestors.has(target)) return;
@@ -88,19 +88,19 @@ function collectQueries(path: string, files: string[], ancestors: Set<string>) {
   for (const entry of readdirSync(path, { withFileTypes: true })) {
     const child = base + entry.name;
     const info = entry.isSymbolicLink() ? linkTarget(child) : entry;
-    if (info?.isDirectory()) collectQueries(child, files, ancestors);
+    if (info?.isDirectory()) collectQueries(child, files, ancestors, foldExtension);
     else if (info?.isFile()) {
       const extension = extname(entry.name);
-      if (extension === ".dax" || process.platform === "win32" && extension.toLowerCase() === ".dax")
-        files.push(child);
+      if ((foldExtension ? extension.toLowerCase() : extension) === ".dax") files.push(child);
     }
   }
   ancestors.delete(target);
 }
 
-export function inventory(dir: string) {
+export function inventory(dir: string, vite = false) {
   const files: string[] = [];
-  collectQueries(dir, files, new Set());
+  // Vite accepts mixed-case extensions. Core still matches POSIX globs case-sensitively.
+  collectQueries(dir, files, new Set(), vite || process.platform === "win32");
   return files.sort();
 }
 
@@ -122,7 +122,8 @@ export function queryPaths(path: string, hasConfig: boolean) {
   return files;
 }
 
-export function resolveQueries(engine: WasmEngine, start: string, path?: string, hasConfig = false): ProjectQuery[] {
+export function resolveQueries(engine: WasmEngine, start: string,
+  { path, hasConfig = false, vite = false }: { path?: string; hasConfig?: boolean; vite?: boolean } = {}): ProjectQuery[] {
   const file = path !== undefined && !statSync(path, { throwIfNoEntry: false })?.isDirectory();
   if (hasConfig && !file) throw new Error("--config applies to a single query file, not a directory.");
   const project = discover(start);
@@ -133,7 +134,7 @@ export function resolveQueries(engine: WasmEngine, start: string, path?: string,
   } else {
     const root = dirname(project);
     const raw = read(project);
-    const paths = (file ? [path] : inventory(root)).map(p => {
+    const paths = (file ? [path] : inventory(root, vite)).map(p => {
       const child = relative(root, p);
       const name = child === ".." || child.startsWith(".." + sep) || isAbsolute(child) ? resolve(p) : child;
       return name.replaceAll(sep, "/");

@@ -248,6 +248,43 @@ async function checkDependencyRecovery(t, hmr) {
   }
 }
 
+test("an explicitly included uppercase literal-star query loads and gets a declaration on POSIX",
+  { skip: process.platform === "win32" }, async t => {
+    const { root, load } = buildProject(t, JSON.stringify({ include: ["*.DAX"] }),
+      'export { default as upper } from "./Upper*.DAX?interact";');
+    const dax = 'EVALUATE ROW("Upper", 1)';
+    writeFileSync(join(root, "Upper*.DAX"), dax);
+    writeFileSync(join(root, "other.dax"), "invalid");
+    assert.equal((await load()).upper.dax, dax);
+    assert.match(readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8"), /"\*\.DAX\?interact"/);
+  });
+
+test("retargeted selected ancestors refresh membership even when all existing files resolve identically", async t => {
+  const { root } = buildProject(t, JSON.stringify({ include: ["selected/**/*.dax"] }), "");
+  const selected = join(root, "selected"), shared = join(root, "shared");
+  const first = join(root, "first"), second = join(root, "second");
+  mkdirSync(shared);
+  for (const dir of [first, second]) {
+    mkdirSync(dir);
+    symlinkSync(shared, join(dir, "nested"), "junction");
+  }
+  symlinkSync(first, selected, "junction");
+  const file = join(selected, "nested", "count.dax");
+  writeFileSync(file, 'EVALUATE ROW("Count", 1)');
+  writeFileSync(join(second, "new.dax"), 'EVALUATE ROW("New", 1)');
+  const dev = await createServer({ root, logLevel: "silent", server: { watch: null } });
+  t.after(() => dev.close());
+  const plugin = daxPlugin();
+  plugin.configResolved({ root });
+  plugin.configureServer(dev);
+  await plugin.buildStart.call({ addWatchFile() {}, warn() {} });
+  fs.unlinkSync(selected);
+  symlinkSync(second, selected, "junction");
+  await plugin.hotUpdate.call({ environment: dev.environments.client },
+    { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
+  assert.match(readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8"), /new\.dax\?interact/);
+});
+
 test("query edits reuse selection and parse a shared model once, but retargeting refreshes membership", async t => {
   const { root } = buildProject(t, JSON.stringify({ include: ["selected/*.dax"], schema: "model.json" }), "");
   const selected = join(root, "selected"), first = join(root, "first"), second = join(root, "second");

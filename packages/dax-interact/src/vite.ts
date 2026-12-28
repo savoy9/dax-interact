@@ -17,8 +17,8 @@ export interface ProjectOptions {
   configs?: Record<string, QueryConfig | string>;
 }
 
-function settings(engine: WasmEngine, root: string, options: Pick<ProjectOptions, "schema" | "strict">) {
-  return resolveQueries(engine, root).map(query => ({
+function settings(engine: WasmEngine, root: string, options: Pick<ProjectOptions, "schema" | "strict">, vite = false) {
+  return resolveQueries(engine, root, { vite }).map(query => ({
     ...query, strict: options.strict ?? query.strict,
     schema: options.schema === undefined ? query.schema : resolve(root, options.schema),
   }));
@@ -39,6 +39,18 @@ function devSource(path: string) {
   const target = realpathSync.native(path);
   // Resolve links without replacing a mapped drive in Vite's allow list with its UNC spelling.
   return process.platform === "win32" && target.startsWith("\\\\") ? realpathSync(path) : target;
+}
+
+function selectedDirectories(project: string, queries: ProjectQuery[]) {
+  const root = dirname(project);
+  const paths = new Map<string, string>();
+  for (const query of queries) {
+    for (let dir = dirname(query.path); !paths.has(dir); dir = dirname(dir)) {
+      paths.set(dir, devSource(dir));
+      if (dir === root) break;
+    }
+  }
+  return paths;
 }
 
 // Standalone SDK consumers need no Vite installation.
@@ -269,7 +281,7 @@ function invalidateImports(server: ViteDevServer) {
 export function projectPlugin(options: ProjectOptions): { name: string } {
   let root = process.cwd(), server: ViteDevServer | undefined;
   let artifacts = new Map<string, Artifact>();
-  let selection: { project: string; queries: ProjectQuery[] } | undefined;
+  let selection: { project: string; queries: ProjectQuery[]; directories: Map<string, string> } | undefined;
   const dependencies = new Set<string>();
   const dependencyWatches = new Map<string, () => void>();
   const directories = new Map<string, { watcher: FSWatcher; recursive: boolean }>();
@@ -327,9 +339,10 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         watchQueryDirectories(server, queryDirectories(engine, root, project));
       // A directory link can be retargeted under an existing query name, changing its siblings too.
       const cached = updatedFile && !failure && selection && selection.project === project && artifacts.has(key(updatedFile)) &&
+        [...selection.directories].every(([path, source]) => existsSync(path) && devSource(path) === source) &&
         [...artifacts.values()].every(({ input }) => existsSync(input.path) && devSource(input.path) === input.source)
-        ? selection.queries : undefined;
-      const queries = cached ?? settings(engine, root, options);
+        ? selection : undefined;
+      const queries = cached?.queries ?? settings(engine, root, options, true);
       const overrides = new Map(Object.entries(options.configs ?? {}).map(([file, value]) => [key(resolve(root, file)), value]));
       const models = new Map<string, string>();
       const next = new Map<string, Artifact>();
@@ -353,7 +366,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       }
       writeTypes(root, queryDeclarations(next.values(), allowed));
       artifacts = next;
-      selection = project ? { project, queries } : undefined;
+      selection = server && project ? cached ?? { project, queries, directories: selectedDirectories(project, queries) } : undefined;
       failure = undefined;
       for (const [id, stop] of dependencyWatches) {
         if (dependencies.has(id)) continue;
