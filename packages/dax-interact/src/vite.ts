@@ -295,6 +295,25 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
     }
   }
 
+  function tracked(file: string, type: string) {
+    return dependencies.has(key(file)) ||
+      type !== "update" && (/\.dax$/i.test(file) || basename(file) === configName);
+  }
+
+  async function refreshImports(dev: ViteDevServer, file: string, type: string) {
+    const previous = artifacts, recovering = !!failure;
+    let unchanged = false;
+    try {
+      await refresh(path => dev.watcher.add(path), message => dev.config.logger.warn(message));
+      // A directory watch also sees excluded files. Let Core decide whether anything changed.
+      unchanged = type === "create" && outside(root, file) && !recovering &&
+        previous.size === artifacts.size && [...previous].every(([id, value]) => artifacts.get(id) === value);
+    } finally {
+      if (!unchanged) invalidateImports(dev);
+    }
+    return !unchanged;
+  }
+
   const plugin: Plugin = {
     name: "check-dax",
     enforce: "pre",
@@ -344,22 +363,20 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       if (artifact.unsafeNumber) throw new Error(`${match[1]}: query configuration contains an unsafe JavaScript integer, non-finite number or lossy decimal.`);
       return `export default JSON.parse(${JSON.stringify(JSON.stringify(artifact.query))});`;
     },
+    async watchChange(file, { event }) {
+      // Vite skips hotUpdate when HMR is disabled, but still delivers file events.
+      if (!server || server.config.server.hmr !== false || this.environment.name !== "client" || !tracked(file, event)) return;
+      try { await refreshImports(server, file, event); }
+      catch (error) {
+        if (!failure) throw error;
+        server.config.logger.error(failure.message);
+      }
+    },
     async hotUpdate({ file, server, type, read }) {
-      if (this.environment.name !== "client" || !dependencies.has(key(file)) &&
-          !(type !== "update" && (/\.dax$/i.test(file) || basename(file) === configName))) return;
+      if (this.environment.name !== "client" || !tracked(file, type)) return;
       // Vite waits for editors that truncate the file before writing it.
       if (type === "update") await read();
-      const previous = artifacts, recovering = !!failure;
-      let unchanged = false;
-      try {
-        await refresh(path => server.watcher.add(path), message => server.config.logger.warn(message));
-        // A directory watch also sees excluded files. Let Core decide whether anything changed.
-        unchanged = type === "create" && outside(root, file) && !recovering &&
-          previous.size === artifacts.size && [...previous].every(([id, value]) => artifacts.get(id) === value);
-      } finally {
-        if (!unchanged) invalidateImports(server);
-      }
-      if (unchanged) return;
+      if (!await refreshImports(server, file, type)) return;
       server.ws.send({ type: "full-reload" });
       return [];
     },

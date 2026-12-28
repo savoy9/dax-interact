@@ -111,6 +111,48 @@ async function checkFirstQuery(t, pattern) {
   }
 }
 
+test("manual reloads pick up DAX and config edits with HMR disabled", { timeout: 10000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-no-hmr-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "count.dax"), config = join(root, "dax-interact.config.json");
+  const settings = value => JSON.stringify({ queries: {
+    "count.dax": { parameters: { Count: { kind: "scalar", default: value } } },
+  } });
+  writeFileSync(file, 'EVALUATE ROW("Old", @Count)');
+  writeFileSync(config, settings(7));
+  writeFileSync(join(root, "model.json"), JSON.stringify({ tables: [], columns: [], measures: [], relationships: [] }));
+  const edits = new Map();
+  const observer = { name: "observe-edits", enforce: "post", watchChange: {
+    sequential: true, handler(id) { edits.get(id)?.resolve(); },
+  } };
+  const dev = await (await createServer({ root, logLevel: "silent",
+    plugins: [daxPlugin({ schema: "model.json" }), observer], server: { port: 0, hmr: false } })).listen();
+  try {
+    const send = t.mock.method(dev.ws, "send");
+    async function reload() {
+      const result = await dev.transformRequest("/count.dax?interact");
+      return (await import(`data:text/javascript;base64,${Buffer.from(result.code).toString("base64")}`)).default;
+    }
+    async function edit(path, text) {
+      const done = Promise.withResolvers();
+      edits.set(normalizePath(path), done);
+      writeFileSync(path, text);
+      await done.promise;
+    }
+    assert.equal((await reload()).defaultDax, 'EVALUATE ROW("Old", 7)');
+    await edit(file, 'EVALUATE ROW("New", @Count)');
+    const updated = await reload();
+    assert.equal(updated.dax, 'EVALUATE ROW("New", @Count)');
+    assert.equal(updated.defaultDax, 'EVALUATE ROW("New", 7)');
+    await edit(config, settings(9));
+    assert.equal((await reload()).defaultDax, 'EVALUATE ROW("New", 9)');
+    assert.equal(dev.config.server.hmr, false);
+    assert.ok(!send.mock.calls.some(call => call.arguments[0]?.type === "full-reload"));
+  } finally {
+    await dev.close();
+  }
+});
+
 test("flat external includes ignore nested queries and don't reload for excluded additions", { timeout: 10000 }, async t => {
   const project = mkdtempSync(join(tmpdir(), "dax-flat-"));
   t.after(() => rmSync(project, { recursive: true, force: true }));
