@@ -6,7 +6,6 @@ pub(crate) struct HighlightOutput {
     supported: bool,
     pub pair: Option<Id>,
     evaluations: HashSet<Id>,
-    free_members: HashSet<Id>,
 }
 
 pub(crate) struct HighlightPair<'a> {
@@ -20,7 +19,6 @@ pub(super) struct ProjectionFact {
     ordinal: Option<usize>,
     expression: Option<Id>,
     evaluations: HashSet<Id>,
-    free_members: HashSet<Id>,
     role: &'static str,
 }
 
@@ -166,7 +164,7 @@ impl Plan {
             // Output labels do not bind references in their own expressions.
             // Resolve this before filter placement, not just during selection.
             if self.model.schema.is_null() {
-                syntax_measures.extend(c.unresolved.drain());
+                syntax_measures.extend(c.unresolved);
             }
             projections.push(ProjectionFact {
                 name: c.name.to_owned(),
@@ -175,7 +173,6 @@ impl Plan {
                     .expression
                     .filter(|_| !names.contains(&key(&format!("__hl_{}", c.name)))),
                 evaluations: c.evaluations,
-                free_members: c.unresolved,
                 role: c.role,
             });
         }
@@ -191,7 +188,6 @@ impl Plan {
             ordinal,
             expression,
             evaluations,
-            free_members,
             role,
         } in projections
         {
@@ -208,45 +204,62 @@ impl Plan {
                 supported,
                 pair,
                 evaluations,
-                free_members,
             });
         }
     }
 
-    // Column lineage can be unknown for expressions with table arguments.
-    // Follow VAR initializers only from their uses, never from declarations.
-    fn evaluation_tables<'a>(&'a self, output: &HighlightOutput, tables: &mut HashSet<&'a str>) {
+    // Follow VAR initializers only from their uses. Both alias binding and
+    // relationship checks must ignore names in dead declarations.
+    fn live_nodes(&self, mut pending: Vec<Id>) -> impl Iterator<Item = Id> + '_ {
         let ast = &self.ast;
-        let mut pending: Vec<_> = output.evaluations.iter().copied().collect();
         let mut seen = HashSet::new();
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            match ast.kind(id) {
-                VariableExpression => pending.extend(ast.expr(id)),
-                IdentifierName if ast.is_variable(id) => {
-                    if let Some(v) = self.resolve_variable(id, true)
-                        && !self.ignored(v)
-                    {
-                        pending.push(v.expression);
+        std::iter::from_fn(move || {
+            loop {
+                let id = pending.pop()?;
+                if !seen.insert(id) {
+                    continue;
+                }
+                match ast.kind(id) {
+                    VariableExpression => pending.extend(ast.expr(id)),
+                    IdentifierName if ast.is_variable(id) => {
+                        if let Some(v) = self.resolve_variable(id, true)
+                            && !self.ignored(v)
+                        {
+                            pending.push(v.expression);
+                        }
                     }
+                    QualifiedName => {}
+                    _ => pending.extend(ast.children(id)),
                 }
-                QualifiedName | QuotedName => {
-                    tables.insert(ast.name(id));
-                }
-                IdentifierName if self.is_reference(id) && self.table_exists(ast.name(id)) => {
-                    tables.insert(ast.name(id));
-                }
-                BracketedName if output.free_members.contains(&id) => {
-                    if let Lineage::Direct(member) = self.reference(id, None).lineage
-                        && let Some(table) = member.meta["table"].as_str()
-                    {
-                        tables.insert(table);
-                    }
-                }
-                _ => pending.extend(ast.children(id)),
+                return Some(id);
             }
+        })
+    }
+
+    // A table argument (e.g. COUNTROWS) can make column lineage unknown.
+    fn evaluation_table(&self, id: Id) -> Option<&str> {
+        let ast = &self.ast;
+        let name = ast.name(id);
+        match ast.kind(id) {
+            QualifiedName | QuotedName => Some(name),
+            IdentifierName
+                if self.is_reference(id) && !ast.is_variable(id) && self.table_exists(name) =>
+            {
+                Some(name)
+            }
+            BracketedName if ast.is_unqualified_member(id) => {
+                let Lineage::Direct(member) = self.reference(id, None).lineage else {
+                    return None;
+                };
+                if ast.ancestors(id).into_iter().any(|call| {
+                    self.iterator_input(call, id)
+                        .is_some_and(|(input, _)| self.has_alias(input, name, &mut HashSet::new()))
+                }) {
+                    return None;
+                }
+                member.meta["table"].as_str()
+            }
+            _ => None,
         }
     }
 
@@ -277,7 +290,15 @@ impl Plan {
             for reference in highlights {
                 let index = self.output_index(reference, false)?;
                 tables.extend(dependencies(&outputs[index]));
-                self.evaluation_tables(&self.highlight_outputs[index], &mut tables);
+                let roots = self.highlight_outputs[index]
+                    .evaluations
+                    .iter()
+                    .copied()
+                    .collect();
+                tables.extend(
+                    self.live_nodes(roots)
+                        .filter_map(|id| self.evaluation_table(id)),
+                );
             }
         }
         Ok((!tables.is_empty()).then(|| {
@@ -643,19 +664,15 @@ impl Plan {
             let scope = matches!(kind, "SELECTCOLUMNS" | "ADDCOLUMNS").then_some(&shape);
             let mut c = self.projection(ast.unwrap(ast.without_ignore(ast.unwrap(expr))), scope);
             c.evaluations.insert(expr);
-            for id in self.nodes(expr).filter(|&id| ast.is_unqualified_member(id)) {
-                self.bind_member(&mut c, id, scope.or(grouped_input.as_ref()));
-            }
-            // Earlier scalar VARs see the row at their declaration, not the
-            // projection's input. Keep their spans for enclosing GENERATEs.
-            for dep in self.active_dependencies(expr) {
-                if !ast.span(expr).contains(ast.span(dep.declaration))
-                    && !self.is_table(dep.expression)
-                {
-                    c.unresolved.extend(
-                        self.nodes(dep.expression)
-                            .filter(|&id| ast.is_unqualified_member(id)),
-                    );
+            for id in self
+                .live_nodes(vec![expr])
+                .filter(|&id| ast.is_unqualified_member(id))
+            {
+                if ast.span(expr).contains(ast.span(id)) {
+                    self.bind_member(&mut c, id, scope.or(grouped_input.as_ref()));
+                } else {
+                    // Earlier VARs see the row at their declaration.
+                    c.unresolved.insert(id);
                 }
             }
             if kind == "GROUPBY" {

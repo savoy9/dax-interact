@@ -139,6 +139,13 @@ test("replacing probe shapes cannot hide missing source fields or a broken sourc
   assert.equal(standalone.sources[0].code, "schema.missingField");
   assert.match(standalone.sources[0].reason, /trend\.dax.*key/);
   assert.equal(standalone.failed, true);
+  const invalid = { ...page, registry: { trend: [{ queryId: "trend.dax", bindingId: "gone" }] } };
+  const inputs = { queries: { "trend.dax": { schema: incomplete, query: table } } };
+  const expected = (await checkPageCoverage(invalid, inputs)).rows.map(accept);
+  const accepted = await checkPageCoverage({ ...invalid, expected }, inputs);
+  assert.equal(accepted.rows[0].accepted, true);
+  assert.equal(accepted.sources[0].code, "schema.missingField");
+  assert.equal(accepted.failed, true);
 });
 
 test("only a consumed probe bypasses relationship checks, not a default applied alongside injection", async () => {
@@ -180,6 +187,20 @@ test("highlight dependencies follow referenced variables and resolve unqualified
   assert.equal(await check(`${variable} ${disconnected} + N`), "ok");
   assert.equal(await check(`${disconnected} + [Net sales EUR]`), "ok");
   assert.equal(await check(`${disconnected} + 'Invoices'[Net sales EUR]`), "ok");
+});
+
+test("highlight inputs respect alias uses and the declaration scope of table variables", async () => {
+  const configuration = config({ bars, chart: visual });
+  const check = async dax => {
+    const query = { dax, bindings: { revenue: binding } };
+    return (await checkPageCoverage({ configuration }, { queries: { "chart.dax": { schema, query } } })).rows[0].status;
+  };
+  const projected = `EVALUATE SELECTCOLUMNS(ROW("X", [Net sales EUR]), "Amount", VAR N = [X] RETURN COUNTROWS('Budget Rate')`;
+  assert.equal(await check(`${projected})`), "unreachable");
+  assert.equal(await check(`${projected} + N)`), "fallback");
+  const iterated = `EVALUATE VAR T = ROW("X", [Net sales EUR]) RETURN ROW("Amount", COUNTROWS('Budget Rate') + SUMX(T, [X]))`;
+  assert.equal(await check(iterated), "fallback");
+  assert.equal(await check(iterated.replace("[Net sales EUR]", "'Invoices'[Net sales EUR]")), "fallback");
 });
 
 test("relationship evidence distinguishes disconnected placement from refusal and checks selected highlight lineage", async () => {

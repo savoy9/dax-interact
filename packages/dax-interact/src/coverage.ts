@@ -176,14 +176,18 @@ function inventory(page: CoveragePage, inputs: CoverageInputs) {
     if (ids.length > 1) return [{ association: "unresolved" }];
     return [{ queryId, bindingId: ids[0], association: "inferred" }];
   }
-  function lookup({ queryId, bindingId }: Use) {
-    const template = queryId && templates.get(queryId);
+  function templateFor({ queryId }: Use) {
+    return queryId === undefined ? undefined : templates.get(queryId);
+  }
+  function lookup(use: Use) {
+    const { queryId, bindingId } = use;
+    const template = templateFor(use);
     if (!queryId || !template) return { code: "target.unresolved", reason: "No unique target query association." };
     const binding = bindingId && Object.hasOwn(template.bindings, bindingId) ? template.bindings[bindingId] : undefined;
     if (bindingId && !binding) return { code: "binding.unresolved", reason: "Named binding not found." };
     return { queryId, template, binding };
   }
-  return { lookup, resolve };
+  return { lookup, resolve, templateFor };
 }
 
 const scope = "Offline rewrite and relationship checks only. No queries run; numerical results are not verified.";
@@ -211,7 +215,7 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
   for (const key of Object.keys(page.probes ?? {})) {
     if (!Object.hasOwn(sources, key)) throw new Error(`Unknown probe source: ${key}.`);
   }
-  const { lookup, resolve: associations } = inventory(page, inputs);
+  const { lookup, resolve: associations, templateFor } = inventory(page, inputs);
   const fields = page.configuration.fields;
   const engine = await createEngine();
   const report: CoverageReport = { scope, sources: [], rows: [], failed: false };
@@ -251,10 +255,10 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
     if (!omitted.length) return;
     const gaps = new Set<string>();
     for (const use of active.flatMap(associations)) {
-      const { queryId, template } = lookup(use);
-      if (!template?.schema) continue;
-      const missing = missingFields(template.schema, omitted);
-      if (missing.length) gaps.add(`${queryId}: ${missing.join(", ")}`);
+      const schema = templateFor(use)?.schema;
+      if (!schema) continue;
+      const missing = missingFields(schema, omitted);
+      if (missing.length) gaps.add(`${use.queryId}: ${missing.join(", ")}`);
     }
     if (gaps.size) return { code: "schema.missingField", reason: `Fields missing from target schemas: ${[...gaps].join("; ")}.` };
   }
