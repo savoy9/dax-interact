@@ -3069,7 +3069,9 @@ impl Plan {
                 ParenthesizedExpression => self.ast.expr(value)?,
                 IdentifierName => {
                     let v = self.resolve_variable(value, true)?;
-                    if self.visible_uses(v) != [value] || !self.hint(v.declaration).is_empty() {
+                    if self.ast.total_var_uses(v.declaration) != 1
+                        || !self.hint(v.declaration).is_empty()
+                    {
                         return None;
                     }
                     v.expression

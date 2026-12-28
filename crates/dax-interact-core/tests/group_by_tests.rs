@@ -181,7 +181,11 @@ fn bare_group_by_allows_another_summary_reference() {
 #[test]
 fn wrapped_group_by_requires_one_unambiguous_summary_consumer() {
     let query = wrapped_summary();
+    let sorted = format!("{query}\nORDER BY [RowsOfG]");
+    let measure = "MEASURE 'T'[RowsOfG] = COUNTROWS(G)";
     for bad in [
+        sorted.replace("DEFINE", &format!("DEFINE\n{measure}")),
+        sorted.replace("EVALUATE", &format!("{measure}\nEVALUATE")),
         query.replace(
             "GROUPBY(G,",
             "GROUPBY(/* @dax-interact: ignore-filters */ G,",
