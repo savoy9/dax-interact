@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import type { Bar } from "./report";
+import type { Bar, Controls } from "./report";
 import type { Charts, Series } from "./chartModel";
 import { load } from "./load";
 
-export function Highlights() {
+export function Highlights({ slicers, onReset }: { slicers?: Controls; onReset?: () => void }) {
   const [bar, select] = useState<Bar>();
   const [charts, setCharts] = useState<Charts>();
   const [error, setError] = useState<string>();
@@ -12,12 +12,12 @@ export function Highlights() {
     let current = true;
     setBusy(true);
     setError(undefined);
-    load(bar).then(
+    load(bar, slicers).then(
       data => { if (current) setCharts(data); },
       cause => { if (current) setError(String(cause)); },
     ).finally(() => { if (current) setBusy(false); });
     return () => { current = false; };
-  }, [bar]);
+  }, [bar, slicers]);
 
   function chart(title: string, { all, highlighted }: Series, field?: Bar["field"]) {
     return <section aria-label={title}>
@@ -36,7 +36,7 @@ export function Highlights() {
 
   return <main aria-busy={busy}>
     <h1>SpaceParts | Sales / highlighted Sales</h1>
-    <button onClick={() => select(undefined)}>Reset</button>
+    <button onClick={() => { select(undefined); onReset?.(); }}>Reset</button>
     {error && <p role="alert">{error}</p>}
     {charts && <>
       {chart("Key Accounts", charts.accounts, "KeyAccount")}

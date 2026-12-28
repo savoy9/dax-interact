@@ -39,7 +39,19 @@ export type Binding = { onEmpty?: "elide" | "useDefault" | "error" } & (
   | { kind: "filterTable" | "filterSlot"; column?: Field; columns?: readonly Field[]; default?: Predicate | Values }
   | { kind: "scalar"; column?: Field; default?: Scalar }
 );
-export interface QueryConfig { parameters?: Record<string, Binding> }
+/** A named use of prepared outputs, independent of parameter bindings and interaction routing. */
+export interface QueryBinding {
+  componentIds?: readonly string[];
+  groupingKeys: readonly OutputReference[];
+  highlightOutputs: readonly [HighlightSelection, ...HighlightSelection[]];
+}
+export type HighlightSelection = OutputReference & { missing?: 0 | null };
+export interface QueryConfig {
+  parameters?: Record<string, Binding>;
+  bindings?: Record<string, QueryBinding>;
+  /** Reviewed snapshot of a complete analysis.outputColumns, in order. */
+  expectedOutputs?: readonly OutputColumn[];
+}
 export interface BindingSuggestion {
   name: string;
   binding: { kind: "filterValues" | "scalar"; column: Field };
@@ -69,10 +81,14 @@ export interface SlicerQuery {
   /** Returned columns in order; use their values as the next cursor. */
   cursorFields: Field[];
 }
+/** Identity in the prepared output, before any sort helpers or pairs are added. */
+export type OutputReference = { name: string; ordinal?: number } | { name?: string; ordinal: number };
 export interface InteractionRequest {
   /** Collect shareable planner decisions for this rewrite only. */
   explain?: boolean;
   filters?: readonly Predicate[]; highlights?: readonly Predicate[];
+  /** Required and nonempty for active highlights, including separate-query modes. */
+  highlightOutputs?: readonly OutputReference[];
   highlightMode?: "auto" | "singleQuery" | "dualQuery" | "highlightOnly"; baselineCached?: boolean;
   orderBy?: readonly SortKey[]; startAt?: Cursor;
   parameters?: Record<string, Scalar | Values | Predicate>; config?: QueryConfig;
@@ -98,15 +114,23 @@ export interface OutputIdentity {
 }
 export interface OutputColumn extends OutputIdentity {
   role: "column" | "groupingKey" | "measure" | "expression" | "sortHelper" | "rollupFlag" | "unknown";
+  /** For sortHelper outputs, whether the original projection was a grouping key. */
+  isGroupingKey?: boolean;
   lineage: OutputLineage; dataType?: string;
 }
-export interface AddedOutputColumn extends OutputIdentity { role: "sortHelper" | "highlight" }
+export type AddedOutputColumn = OutputIdentity & (
+  /** A grouping addition carries the backing model type when known. */
+  | { role: "sortHelper"; dataType?: string }
+  | { role: "highlight"; baseline: OutputIdentity }
+);
 export interface QueryAnalysis {
   tier: "Canonical" | "Hybrid" | "Parameterized" | "Incompatible";
   capabilities: Capabilities; variables: VariableAnalysis[]; diagnostics: Diagnostic[];
   outputColumns: OutputColumn[];
   /** All output positions are known; individual lineages may still be unknown. */
   outputColumnsComplete: boolean;
+  /** True only when grouping keys and rollup flags establish the full row identity. */
+  groupingKeysComplete?: boolean;
 }
 export interface TimingMetrics {
   wasmBootMs: number; schemaWaitMs: number; prepareMs: number; rewriteMs: number; totalMs: number;

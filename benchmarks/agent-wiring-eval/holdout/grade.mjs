@@ -15,15 +15,17 @@ const templates = Object.fromEntries([...overview, ...detail]
 // of source order. Keep the surrounding DAX intact so misplaced predicates still fail.
 const set = /TREATAS \( \{ (?:("[^"]*"(?: , "[^"]*")*) )?\} , '[^']+' \[[^\]]+\] \)/;
 const definition = new RegExp(`^VAR (__ix_f\\d+) = (${set.source}) `);
+const highlightDefinition = new RegExp(`^VAR (__ix_(?:f|hl)\\d+) = (${set.source}) `);
 const argumentsList = new RegExp(`${set.source}(?: , ${set.source})*`, "g");
 
-function normalize(query) {
+export function normalize(query, highlight = false) {
+  if (typeof query !== "string") return null;
   let dax = compact(query);
   if (dax.startsWith("DEFINE ")) {
     dax = dax.slice("DEFINE ".length);
     const variables = new Map();
     while (dax.startsWith("VAR ")) {
-      const match = definition.exec(dax);
+      const match = (highlight ? highlightDefinition : definition).exec(dax);
       if (!match || variables.has(match[1])) return null;
       variables.set(match[1], match[2]);
       dax = dax.slice(match[0].length);
@@ -41,10 +43,11 @@ function normalize(query) {
     .replace(argumentsList, args => args.split(/ , (?=TREATAS )/).sort().join(" , "));
 }
 
-function expected(id, { month, systems, productTypes, account, type, drill }) {
+function expected(id, { month, systems, productTypes, account, type, drill }, trend) {
   const raw = templates[id];
   if (lists.includes(id)) return [raw];
   const filters = [];
+  const forms = args => id === "trend" && trend ? trend(args) : render(id, raw, args);
   function add(field, values) {
     if (values?.length) filters.push(compact(`TREATAS({${[...values].sort().map(v => `"${v}"`).join(",")}},${field})`));
   }
@@ -59,12 +62,12 @@ function expected(id, { month, systems, productTypes, account, type, drill }) {
   if (peer && productTypes?.length) {
     // Only these two sources share a field. A disjoint intersection is still active.
     const value = productTypes.includes(product) ? `"${product}"` : "";
-    alternatives.push(...render(id, raw, [...filters, compact(`TREATAS({${value}},${field})`)]));
+    alternatives.push(...forms([...filters, compact(`TREATAS({${value}},${field})`)]));
   }
   if (peer) add(field, [product]);
   add(field, productTypes);
-  if (!filters.length) return [raw];
-  return [...render(id, raw, filters), ...alternatives];
+  if (!filters.length && !(id === "trend" && trend)) return [raw];
+  return [...forms(filters), ...alternatives];
 }
 
 function render(id, raw, filters) {
@@ -86,12 +89,12 @@ export function grade(steps) {
   return gradeTrace(steps).errors;
 }
 
-export function gradeTrace(steps) {
+export function gradeTrace(steps, { trend } = {}) {
   const errors = [];
   let previous = {};
   const trace = steps.map(step => {
     const targets = step.drill ? detail : overview;
-    const allowed = Object.fromEntries(targets.map(id => [id, expected(id, step)]));
+    const allowed = Object.fromEntries(targets.map(id => [id, expected(id, step, trend)]));
     // Separate slicer and bar predicates can change while their intersection stays the same.
     const missing = new Set(targets.filter(id => !previous[id]?.some(form => allowed[id].includes(form))));
     const seen = new Set();

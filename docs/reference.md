@@ -48,7 +48,53 @@ Use `/` in project-relative patterns. `*` and `?` match within a path segment, `
 
 Settings apply in order: project defaults (`schema`, `strict`, `parameters`), matching `queries` globs, exact file entries, then explicit options. Each named model selects **one** schema instead of the default; no model is inferred from DAX and no execution routing is performed. Omit the schema for syntax-only analysis. Ordinary queries need no entry. Parameter maps combine by case-insensitive name, replacing the entire typed binding for an overridden name. Same-priority declarations may agree or set different fields, but cannot disagree on a model, strictness or binding.
 
-`--schema` overrides all selected schemas, `--strict` forces strictness on, and `--config` replaces the entire parameter configuration for one explicit file. CLI paths are relative to the working directory. In Node build tools, `await resolveProject(root, { strict, schema })` from `dax-interact/build` discovers upward from the supplied root (for example, a Vite root). Both overrides are optional; an explicit schema path is relative to `root`. Each result has an absolute `path`, optional absolute `schema`, `strict` and optional `config` (query configuration JSON text, preserving large numeric defaults). Resolution does not run analysis or load the schemas.
+`--schema` overrides all selected schemas, `--strict` forces strictness on, and `--config` replaces the entire query configuration (`parameters`, `bindings`, `expectedOutputs`) for one explicit file. CLI paths are relative to the working directory. In Node build tools, `await resolveProject(root, { strict, schema })` from `dax-interact/build` discovers upward from the supplied root (for example, a Vite root). Both overrides are optional; an explicit schema path is relative to `root`. Each result has an absolute `path`, optional absolute `schema`, `strict` and optional `config` (query configuration JSON text, preserving large numeric defaults). Resolution does not run analysis or load the schemas.
+
+### Named query bindings
+
+Use `bindings` on an exact `queries` path to describe uses of the [prepared outputs](#prepared-output-columns), not `@` parameters. For example, `detail.dax` might project `ID` and `Type` from `Account`, a `Sales` measure and a calculated `Ratio` using `SELECTCOLUMNS`. `total.dax` returns a single row. Neither file needs annotations.
+
+Omit `bindings` when no uses are configured. An explicit `bindings: {}` still requires preparation on clear, just as it does when supplied directly to the SDK.
+
+For `bindings` and `expectedOutputs`, escape literal metacharacters as `[[]`, `[]]`, `[*]` or `[?]`. For example, `reports/[[]Sales].dax` names the file `reports/[Sales].dax`; the unescaped `[Sales]` matches a single character instead. Escaped patterns retain glob priority for `model`, `strict` and `parameters`.
+
+```json
+{
+  "schema": "models/sales.json",
+  "queries": {
+    "detail.dax": {
+      "bindings": {
+        "amounts": {
+          "componentIds": ["summary", "details"],
+          "groupingKeys": [{ "name": "ID" }],
+          "highlightOutputs": [{ "name": "Sales", "missing": 0 }]
+        },
+        "rates": {
+          "groupingKeys": [{ "ordinal": 0 }, { "name": "Type" }],
+          "highlightOutputs": [{ "name": "Ratio", "ordinal": 3, "missing": null }]
+        }
+      }
+    },
+    "total.dax": {
+      "bindings": {
+        "grandTotal": {
+          "componentIds": ["summary"],
+          "groupingKeys": [],
+          "highlightOutputs": [{ "name": "Total" }]
+        }
+      }
+    }
+  }
+}
+```
+
+Binding IDs are case-sensitive and unique within a project. Optional `componentIds` record associations only: `summary` uses two queries, and `amounts` serves two components. Matching names never imply an association. Interaction Manager owns routing. Filter-only queries need no binding.
+
+Use explicit prepared references, not connector headers, strings or `all` shorthand. Names match case-insensitively; use a zero-based ordinal to disambiguate, and supply both to check both. Include all known grouping keys (even sort helpers marked `isGroupingKey`) and rollup flags. Direct columns can supply additional identity; `[]` asserts a single row. The host must still check uniqueness in actual results. Select at least one distinct recalculable measure or expression. `missing` is `null` (default) or `0` for absent groups only. A binding never implicitly activates or selects highlights.
+
+If a proposed key has role `unknown`, analysis could not classify it. Supply the model schema or project a column with a known role. An ordinal disambiguates a name but cannot establish a key's role.
+
+**Pin a projection (optional).** Run `dax-interact check detail.dax --json` with the intended schema. When `analysis.outputColumnsComplete` is true, copy the first result's `analysis.outputColumns` array into `queries["detail.dax"].expectedOutputs`, alongside `bindings`. This exact snapshot also works without bindings. It guards order, names, qualifiers, roles, known types and lineage, including a different source measure behind an unchanged alias. It cannot detect changes that leave the metadata identical. `check` reports `DAXR2025_QUERY_BINDING` for drift, incomplete projections with expectations, or incompatible bindings, and never rewrites the contract. Review intentional changes before replacing the array.
 
 ### Explain a diagnostic
 
@@ -131,11 +177,13 @@ For `EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month], "Sales", [Net sales EUR
 
 Check actual headers and positions against your connector. Do not strip brackets or assume all connectors qualify names alike. For example, `SELECTCOLUMNS('Account', "Customer", 'Account'[Key])` produces an unqualified `Customer` with `role: "column"` and `lineage: {kind: "direct", source: {kind: "column", table: "Account", name: "Key"}}`. Only a direct **column** source identifies a candidate model field. `derived.dependencies` lists explicit model references in first-use order, not filter targets or the internals of measures. Constants have no dependencies. `dataType` is optional and comes from known schema types (including optional measure `dataType` or INFO.VIEW `DataType`).
 
-`SUMMARIZECOLUMNS` reports grouping keys, `ROLLUPADDISSUBTOTAL` flags (`rollupFlag`) and named expressions. A projected backing column for another projected field's `sortByColumn` is a `sortHelper`. `ROW`, `SELECTCOLUMNS`, `ADDCOLUMNS`, table variables and shape-preserving wrappers such as `TOPN` retain proven references. `outputColumnsComplete` means the full **shape** is known, not that every lineage is known. Ambiguous names, missing schema or unsupported expressions can yield `lineage: {kind: "unknown"}`; a role can also be `unknown`. `UNION` can keep first-input names without promising lineage. Joins and unknown inherited table widths can give incomplete lists and `null` ordinals. Require an explicit mapping when facts are missing; this metadata never gates rewriting.
+`SUMMARIZE` and `SUMMARIZECOLUMNS` report grouping keys (including keys inside `ROLLUP` and `ROLLUPGROUP`), subtotal flags (`rollupFlag` for `ISSUBTOTAL` and `ROLLUPADDISSUBTOTAL`) and named expressions. Grouping keys and flags are not highlight targets. A projected backing column for another projected field's `sortByColumn` is a `sortHelper`. `ROW`, `SELECTCOLUMNS`, `ADDCOLUMNS`, table variables and shape-preserving wrappers such as `TOPN` retain proven references. `outputColumnsComplete` means the full **shape** is known, not that every lineage is known. Ambiguous names, missing schema or unsupported expressions can yield `lineage: {kind: "unknown"}`; a role can also be `unknown`. `UNION` can keep first-input names without promising lineage. Joins and unknown inherited table widths can give incomplete lists and `null` ordinals. Require an explicit mapping when facts are missing; active highlights must resolve against the known outputs.
+
+`groupingKeysComplete: true` means the published grouping keys and rollup flags identify the full prepared grouping. This is separate from `outputColumnsComplete`: `SELECTCOLUMNS` can project a complete list of columns but omit an identifying key. When the proof is absent, supply explicit keys for highlight normalization (`[]` only for a single-row KPI). A `sortHelper` in `outputColumns` with `isGroupingKey: true` remains part of both inferred and explicit keys. Reclassifying it for sorting neither establishes nor invalidates the grouping proof. In `addedOutputColumns`, a `sortHelper` with a `table` extends the grouping. Normalization adds it to inferred keys and nonempty lists of prepared references. Connector overrides, including mixed lists, must supply it explicitly. A sort alias without a `table` only extends the projection.
 
 A variation such as `'Invoices'[Billing Date].[Date]` groups by the variation, not the base column. Filters on `'Invoices'[Billing Date]` preserve the suffix. The Model Schema does not describe the variation's output name, so the grouping makes `outputColumnsComplete` false and does not establish that the base column is available for sorting.
 
-Preparation caches the analysis. Successful rewrites report only additions as `addedOutputColumns` (omitted when unchanged). Insert these identities at their **final** ordinals in ascending order: a backing grouping column can come first, whereas a generated sort alias or an existing `singleQuery` highlight pair is appended. For example, sorting the summary above by Year Month adds `{"name":"Month Start","table":"Trend Date","role":"sortHelper","ordinal":0}`. In `dualQuery` the same additions apply to both outputs. No lineage pass runs on the rewritten DAX.
+Preparation caches the analysis. Successful rewrites report only additions as `addedOutputColumns` (omitted when unchanged). Insert these identities at their **final** ordinals in ascending order: a backing grouping column can come first, whereas a generated sort alias or an existing `singleQuery` highlight pair is appended. For example, sorting the summary above by Year Month adds `{"name":"Month Start","table":"Trend Date","role":"sortHelper","ordinal":0,"dataType":"DateTime"}`. In the SDK and both CLIs' `rewrite --json`, a grouping sort helper includes the optional `dataType` only when its backing model column and type are known. Projection-only aliases omit it. In `dualQuery` the same additions apply to both outputs. No lineage pass runs on the rewritten DAX.
 
 ### Request example
 
@@ -148,6 +196,7 @@ Preparation caches the analysis. Successful rewrites report only additions as `a
   "highlights": [
     {"kind":"text","column":{"table":"Products","column":"Product Name"},"operator":"startsWith","value":"A"}
   ],
+  "highlightOutputs":[{"name":"Twice"}],
   "highlightMode":"auto",
   "baselineCached":false
 }
@@ -162,9 +211,13 @@ Preparation caches the analysis. Successful rewrites report only additions as `a
 - Automatic `UNION` placement is limited to the [sparse countries](https://github.com/savoy9/AlexsPublicPowerBIStuff/blob/5aed888a0551fd473b4846f44a4ca3444a771635/Rayfin%20Performance/Query%20Reduction/01-sharing-01-wide/month/02-sparse-countries.dax) shape: a title/count header and a ranked body with matching `__slot` and `__part` 0/1. Both summaries must share one literal `TREATAS` period VAR. One grouped summary feeds `TOPN`, and only `COUNTROWS` and the body consume that ranked VAR. `keepFilters` intersects both summaries before ranking; selecting a different month intentionally empties the body rather than replacing the authored month. Use a bound parameter for period switching in a separately parameterized query. This automatic shape supports dual-query, not paired, highlights and does not support `nonVisual`, dynamic sorting or per-visual routing. Syntax-only analysis assumes measure identity; matching labels alone never establish shared scope.
 - `GENERATE` and `GENERATEALL` receive slicers and cross-filters before iteration. Both inline arguments, including local `VAR` definitions and `TOPN` rankings, inherit that filter context without turning the outer row into an extra filter. Earlier `VAR` inputs are filtered at their definitions. Put placement hints on the iterator, not inside its arguments. When the inner expression produces no rows, `GENERATE` drops the outer row and `GENERATEALL` retains it. Neither operator provides a safe paired `singleQuery` highlight projection.
 - A result `FILTER` that checks `NOT ISBLANK([alias])` over `CALCULATETABLE(SUMMARIZECOLUMNS(...), ...)` can receive filters before aggregation. Distinct keys from one table can group a single `SUM('T'[X])` or `CALCULATE([Measure], 'T'[Flag] = "a")` with a literal equality on a non-key column. Outer bounds and literal `IN` lists stay in place. For these extended forms, automatic placement targets the summary once. On `CALCULATETABLE`, `ignore-filters` excludes the subtree and `filter-target` targets the wrapper instead. A different table or a column overridden by the calculation is refused even with explicit targeting. Use `dualQuery` for highlights. Without schema, measure identity is assumed, not verified.
+- A projected date window can combine comparisons with `&&` and use a literal, `DATE` with literal arguments or `TODAY()`, directly or through a scalar VAR, with a constant day offset. When a projection feeds `ADDCOLUMNS`, only the keys are narrowed, leaving rolling lookbacks intact. The projection and its bound table inputs must each have a single use. References in query-defined measures count even when the measure precedes the `VAR` in `DEFINE`. Ambiguous aliases and model-dependent bounds are refused.
 - For `SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= TODAY()), "Day", 'T'[D])`, interactions on `'T'[D]` intersect the enumerated keys directly, so `ALL` cannot clear them. Ambiguous inputs and interactions on a different enumeration column are refused.
 - For automatic placement in `GROUPBY(G, 'T'[D], "N", SUMX(CURRENTGROUP(), IF([V] > 0, 1, 0)))`, `G` must resolve to one `SUMMARIZECOLUMNS` variable. Filters apply inside that summary before `G` is materialized, so filtering a finer key such as `'T'[K]` can change `N` even though the output omits `K`. Ambiguous inputs are refused. An explicit `filter-target` on `GROUPBY` instead applies filter context around that expression; it does not refilter a previously materialized variable.
-- `singleQuery` requires schema and adds `__hl_` projections using the same parameter substitutions and elisions as the baseline. It uses `IGNORE` in `SUMMARIZECOLUMNS` so highlights cannot keep otherwise blank rows. Precomputed measures and inherited measure columns (including those passed through by `ADDCOLUMNS` or joins) prevent pairing; fixed `TREATAS` and `FILTER(ALL(...), ...)` variables used only as filters do not. `highlightOnly` returns the subset in `dax`; `dualQuery` also returns `highlightDax` alongside the baseline. `auto` prefers paired measures for ranked or uncached queries, otherwise a cached-baseline subset; unsupported pairing falls back with a warning.
+- **Breaking change:** every active highlight requires nonempty `highlightOutputs`, even for separate queries. Use prepared output names (not connector headers) or zero-based ordinals. Names match case-insensitively. For duplicates use `{"ordinal":2}` or `{"name":"Twice","ordinal":2}`; when supplied, both must match. Unknown, ambiguous, repeated and non-recalculable outputs (such as grouping keys and constants) are refused. There is no wildcard or implicit selection. A clear (`highlights: []`) needs no selection and produces no pairs or highlight mode.
+- `singleQuery` requires schema and appends only the selected measures or recalculable expressions, in request order. It recalculates the entire expression (including a ratio such as `DIVIDE([Sales], [Units])`) with the same parameter substitutions and elisions as the baseline. `IGNORE` in `SUMMARIZECOLUMNS` keeps blank suppression unchanged. For the example above, `addedOutputColumns` contains `{"role":"highlight","name":"__hl_Twice","ordinal":3,"baseline":{"name":"Twice","ordinal":2}}`. Use the returned alias, not a guessed prefix. `baseline.ordinal` refers to the prepared output, before sort additions; unknown positions are `null`.
+- A key-only or whole-table query without a calculated output cannot highlight. Ordinals distinguish repeated labels such as two qualified keys, not invalid duplicate extension aliases. For incomplete joins, `GENERATE` and `GROUPBY`, select a unique published calculation by name. Calculations that depend on materialized input aliases, conflict with inherited names or risk changing row context (for example `COUNTROWS` in `ADDCOLUMNS`) require a separate query.
+- `capabilities.singleQueryHighlight` means **at least one** output can be paired, not that every selection is safe. A precomputed value cannot be recalculated at the projection. Inside `ADDCOLUMNS` or `SELECTCOLUMNS`, a `CALCULATE` with filter arguments requires a separate query: pairing would turn the current row into a filter before evaluating those arguments. If any selected output cannot be paired, forced `singleQuery` refuses with `DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT`. `auto` (default) prefers pairs for ranked or uncached queries and `highlightOnly` for an unranked cached baseline. Unsafe pairing falls back with a warning. `highlightOnly` returns the subset in `dax`; `dualQuery` returns `highlightDax` alongside the baseline. Both retain the full projection, including unselected outputs. Follow `appliedStrategy.highlightMode`.
 - `orderBy` takes keys with `alias` or `column` and optional `direction`. Include a unique tie-breaker. Aligned secondary keys are retained on ranked queries. For uncapped queries pass the returned `stateHash` with ordered values as `startAt: {"values":[100,42],"stateHash":"..."}`. A changed query (including either half of a dual query) drops the cursor. `START AT` is inclusive. Matching cursors on capped queries are refused (`DAXR2032_CAPPED_CURSOR`): an outer cursor cannot advance an inner `TOPN` window, so `topNPaging` is false. Backing sort columns can add output columns.
 
 For `EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS(@Types, 'Account'[Account Type]))`:

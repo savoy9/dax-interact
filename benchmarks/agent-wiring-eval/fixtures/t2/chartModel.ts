@@ -5,7 +5,7 @@ export type Series = { all: DataTable; highlighted?: DataTable };
 export type Charts = Record<"accounts" | "types" | "trend", Series>;
 
 // Small display projection for local development, not a DAX evaluator.
-export async function executeQuery({ query }: { query: string }): Promise<DataTable> {
+export async function executeQuery({ query, highlight }: { query: string; highlight?: boolean }): Promise<DataTable> {
   const result = await displayQuery({ query });
   if (result.status === "error") throw new Error(result.error.message);
   const columns = [{ name: "Group" }, { name: "Sales" }];
@@ -15,5 +15,5 @@ export async function executeQuery({ query }: { query: string }): Promise<DataTa
     columns: [...columns, { name: "__hl_Sales" }],
     rows: rows.map(([label, value]) => [label, value, subset.get(label) ?? null]),
   };
-  return { columns, rows: /TREATAS\s*\(/i.test(query) ? [...subset] : rows };
+  return { columns, rows: (highlight ?? /TREATAS\s*\(/i.test(query)) ? [...subset] : rows };
 }

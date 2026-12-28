@@ -175,7 +175,7 @@ fn grouped_result_intersects_summary_once_before_scoped_aggregation() {
             assert_eq!(expected, grouped_rows(result["dax"].as_str().unwrap()));
             let dual = run_rewrite(
                 query,
-                &json!({"highlightMode":"dualQuery","highlights":[since_january()]}),
+                &json!({"highlightMode":"dualQuery","highlightOutputs": [{"name":"V"}], "highlights":[since_january()]}),
                 schema,
             );
             assert_eq!(query, dual["dax"]);
@@ -213,7 +213,7 @@ fn result_wrapper_hints_control_filter_and_dual_placement() {
         let target = query.replace("ignore-filters", "filter-target");
         for request in [
             json!({"filters":[selection]}),
-            json!({"highlights":[selection],"highlightMode":"dualQuery"}),
+            json!({"highlightOutputs": [{"name":"V"}], "highlights":[selection],"highlightMode":"dualQuery"}),
         ] {
             let ignored = run_rewrite(&query, &request, None);
             assert!(
@@ -258,7 +258,7 @@ fn grouped_result_rejects_uncertain_keys_and_context_overrides() {
     for query in [GROUPED, &targeted] {
         let result = run_rewrite(
             query,
-            &json!({"highlightMode":"dualQuery","highlights":[conflict]}),
+            &json!({"highlightMode":"dualQuery","highlightOutputs": [{"name":"V"}], "highlights":[conflict]}),
             None,
         );
         assert!(
@@ -274,8 +274,18 @@ fn grouped_result_rejects_uncertain_keys_and_context_overrides() {
 fn date_keys(query: &str) -> Vec<NaiveDate> {
     let tree = parse_query_ok(query);
     let vars = query_var_initializers(&tree, query);
-    let today = d(2024, 1, 3);
-    let all: Vec<NaiveDate> = (-3..=1_i64)
+    let rolling = vars.contains_key("AnchorDay");
+    let today = if rolling {
+        assert_eq!(
+            "DATE(2024, 1, 31)",
+            tree.trimmed_span(vars["AnchorDay"]).text(query)
+        );
+        d(2024, 1, 31)
+    } else {
+        d(2024, 1, 3)
+    };
+    let days = if rolling { -10..=4_i64 } else { -3..=1 };
+    let all: Vec<NaiveDate> = days
         .map(|delta| today + chrono::Duration::days(delta))
         .collect();
 
@@ -314,7 +324,9 @@ fn date_keys(query: &str) -> Vec<NaiveDate> {
             if tree.trimmed_span(left).text(query) == "'T'[D]" {
                 let r_text = tree.trimmed_span(right).text(query);
                 return match op {
-                    "<=" if r_text == "TODAY()" => date <= today,
+                    "<=" if matches!(r_text, "TODAY()" | "AnchorDay") => date <= today,
+                    ">=" if r_text == "AnchorDay - 6" => date >= today - chrono::Duration::days(6),
+                    "<" => date < bound(tree, query, right),
                     "<=" => date <= bound(tree, query, right),
                     ">=" => date >= bound(tree, query, right),
                     ">" => date > bound(tree, query, right),
@@ -368,6 +380,11 @@ fn date_keys(query: &str) -> Vec<NaiveDate> {
                 let right = keys(tree, query, vars, args[1], context, all, today);
                 left.into_iter().filter(|dt| right.contains(dt)).collect()
             }
+            "ADDCOLUMNS" => {
+                assert_eq!(3, args.len());
+                assert_eq!(ROLLING, tree.trimmed_span(args[2]).text(query));
+                keys(tree, query, vars, args[0], context, all, today)
+            }
             "KEEPFILTERS" | "SELECTCOLUMNS" => {
                 keys(tree, query, vars, args[0], context, all, today)
             }
@@ -389,6 +406,137 @@ fn date_keys(query: &str) -> Vec<NaiveDate> {
     }
 
     keys(&tree, query, &vars, evaluate_expr(&tree), &all, &all, today)
+}
+
+const ROLLING: &str = "VAR CurrentDay = [AsOfDay] RETURN CALCULATE([Amount], DATESINPERIOD('T'[D], CurrentDay, -3, DAY))";
+
+#[test]
+fn rolling_window_respects_ignored_projection_inside_parentheses() {
+    let projection = r#"SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] <= TODAY()), "AsOfDay", 'T'[D])"#;
+    let query = format!(
+        "DEFINE VAR DayKeys = (/* @dax-interact: ignore-filters */ {projection})\nEVALUATE ADDCOLUMNS(DayKeys, \"Rolling\", {ROLLING})"
+    );
+    for request in [
+        json!({"filters":[since_january()]}),
+        json!({"highlights":[since_january()], "highlightMode":"dualQuery", "highlightOutputs":[{"name":"Rolling"}]}),
+    ] {
+        let result = run_rewrite(&query, &request, None);
+        let output = if request["highlights"].is_array() {
+            assert_eq!(query, result["dax"]);
+            &result["highlightDax"]
+        } else {
+            &result["dax"]
+        };
+        assert!(
+            output.as_str().is_some_and(|dax| dax.contains(projection)),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn rolling_window_rejects_shared_keys_in_query_measures() {
+    let mut selection = since_january();
+    selection["lower"] = json!("2024-01-29");
+    let tables = r#"VAR AllDays = ALL('T'[D])
+VAR Days = FILTER(AllDays, 'T'[D] >= DATE(2024, 1, 25) && 'T'[D] <= DATE(2024, 1, 31))
+VAR DayKeys = SELECTCOLUMNS(Days, "AsOfDay", 'T'[D])"#;
+    for shared in ["DayKeys", "Days", "AllDays"] {
+        let measure = format!("MEASURE 'T'[KeyCount] = COUNTROWS({shared})");
+        for definitions in [
+            format!("{tables}\n{measure}"),
+            format!("{measure}\n{tables}"),
+        ] {
+            let query =
+                format!("DEFINE\n{definitions}\nEVALUATE ADDCOLUMNS(DayKeys, \"N\", [KeyCount])");
+            for request in [
+                json!({"filters":[selection]}),
+                json!({"highlights":[selection], "highlightMode":"dualQuery", "highlightOutputs":[{"name":"N"}]}),
+            ] {
+                let result = run_rewrite(&query, &request, None);
+                assert!(
+                    result["dax"].is_null()
+                        && result["highlightDax"].is_null()
+                        && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET")
+                        && !has_diag(&result, "DAXR2001_INVALID_REQUEST"),
+                    "{query}: {result}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rolling_window_restricts_only_the_enumerated_dates() {
+    let mut model = date_model();
+    model["measures"] = json!([{ "table": "T", "name": "Amount" }]);
+    let query = format!(
+        r#"DEFINE VAR AnchorDay = DATE(2024, 1, 31)
+VAR DayKeys = SELECTCOLUMNS(FILTER(ALL('T'[D]), 'T'[D] >= AnchorDay - 6 && 'T'[D] <= AnchorDay), "AsOfDay", 'T'[D])
+EVALUATE ADDCOLUMNS(DayKeys, "Rolling", {ROLLING})"#
+    );
+    // Synthetic Amount is the day of month. The full calendar supplies the lookback.
+    let rows = |q: &str| {
+        date_keys(q)
+            .into_iter()
+            .map(|day| {
+                let amount: u32 = (0..3)
+                    .map(|n| chrono::Datelike::day(&(day - chrono::Duration::days(n))))
+                    .sum();
+                (day, amount)
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut selection = since_january();
+    for (lower, upper, inclusive, expected) in [
+        (
+            "2024-01-29",
+            "2024-02-02",
+            true,
+            vec![(29, 84), (30, 87), (31, 90)],
+        ),
+        ("2024-01-26", "2024-01-29", false, vec![(27, 78), (28, 81)]),
+        ("2024-02-01", "2024-02-03", true, vec![]),
+        ("2024-01-29", "2024-01-29", false, vec![]),
+    ] {
+        selection["lower"] = json!(lower);
+        selection["upper"] = json!(upper);
+        selection["includeLower"] = json!(inclusive);
+        selection["includeUpper"] = json!(inclusive);
+        let suffix = if inclusive { "=" } else { "" };
+        let reference = query.replace(
+            "<= AnchorDay)",
+            &format!(
+                r#"<= AnchorDay && 'T'[D] >{suffix} dt"{lower}" && 'T'[D] <{suffix} dt"{upper}")"#
+            ),
+        );
+        let expected = expected
+            .into_iter()
+            .map(|(day, n)| (d(2024, 1, day), n))
+            .collect::<Vec<_>>();
+        assert_eq!(expected, rows(&reference));
+        let result = success(&query, &json!({"filters":[selection]}), Some(&model));
+        assert_eq!(expected, rows(result["dax"].as_str().unwrap()));
+        let dual = success(
+            &query,
+            &json!({"highlights":[selection], "highlightMode":"dualQuery", "highlightOutputs":[{"name":"Rolling"}]}),
+            Some(&model),
+        );
+        assert_eq!(query, dual["dax"]);
+        assert_eq!(expected, rows(dual["highlightDax"].as_str().unwrap()));
+    }
+    for bad in [
+        query.replace("DATE(2024, 1, 31)", "MAX('T'[D])"),
+        query.replace("AnchorDay - 6", "AnchorDay - [Amount]"),
+        query.replace("AnchorDay - 6", "OtherDay - 6"),
+        query.replace("&&", "||"),
+        query.replace("\"Rolling\"", "\"asofday\""),
+        query.replace("AsOfDay", "Amount"),
+        query.replace(ROLLING, "COUNTROWS(DayKeys)"),
+    ] {
+        let result = run_rewrite(&bad, &json!({"filters":[selection]}), Some(&model));
+        assert!(result["dax"].is_null(), "{bad}: {result}");
+    }
 }
 
 #[test]

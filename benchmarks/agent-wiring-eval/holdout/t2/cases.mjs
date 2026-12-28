@@ -23,3 +23,15 @@ export const cases = [
   { name: "product", ...engine },
   { name: "reset", click: "Reset" },
 ];
+
+// T3 visits Highlight twice, returning with an active account and then after Reset.
+export const slicers = { month: "2022-06", systems: ["West"], productTypes: ["Engine", "Other"] };
+export const narrowed = { ...slicers, productTypes: ["Engine"] };
+export const retainedHighlights = [
+  cases[0], cases[1], { name: "overlapping product", ...engine }, { ...cases[1], name: "back to account" },
+].map(spec => ({ ...spec, ...slicers }));
+export const resetHighlights = [
+  { name: "narrowed highlight", ...narrowed },
+  { name: "disjoint product", ...narrowed, type: "Other", subset: { accounts: {}, trend: {} } },
+  { name: "reset populated highlight", click: "Reset" },
+];

@@ -126,17 +126,17 @@ EVALUATE VAR a = 1 VAR a = 2 RETURN ROW("N", a)
 
 **Severity:** error
 
-The request forces singleQuery but the planner cannot safely pair the projected measures.
+The request forces singleQuery but the planner cannot safely pair every selected output.
 
 **Example** (`rewrite`)
 
 ```dax
-EVALUATE ROW("N", 1)
+EVALUATE ROW("N", COUNTROWS('Item'))
 ```
 
-`request`: `{"highlightMode":"singleQuery","highlights":[{"kind":"set","column":{"table":"Item","column":"Color"},"values":["Red"]}]}`
+`request`: `{"highlightMode":"singleQuery","highlightOutputs":[{"name":"N"}],"highlights":[{"kind":"set","column":{"table":"Item","column":"Color"},"values":["Red"]}]}`
 
-**Fix:** Supply a schema and project direct measures on a supported output.
+**Fix:** Supply a schema and select independently recalculable measures or expressions.
 
 **Escape hatch:** Choose dualQuery or auto and handle the returned highlight mode.
 
@@ -223,6 +223,24 @@ EVALUATE ROW("N", @N)
 **Fix:** Declare N explicitly as a scalar rather than relying on inference.
 
 **Escape hatch:** For a column-based threshold, compare the placeholder directly with a qualified column and review the new suggestion.
+
+## DAXR2025_QUERY_BINDING
+
+**Severity:** error
+
+A named query binding or checked-in output contract disagrees with the prepared projection.
+
+**Example** (`check`)
+
+```dax
+EVALUATE ROW("N", 1)
+```
+
+`config`: `{"bindings":{"total":{"groupingKeys":[],"highlightOutputs":[{"name":"N"}]}}}`
+
+**Fix:** Use outputColumns to identify grouping keys and rollup flags. Select recalculable measures or expressions, not constants. Use ordinals for duplicate names.
+
+**Escape hatch:** Omit bindings for filter-only use. If the projection changed intentionally, review the new outputColumns before replacing expectedOutputs.
 
 ## DAXR2030_SORT
 
@@ -332,7 +350,7 @@ EVALUATE ROW("N", COUNTROWS(ALL('Item')))
 
 **Severity:** info
 
-Analysis cannot prove that a single query can return both baseline and highlighted measures.
+Analysis cannot prove that a single query can pair any output with its highlighted value.
 
 **Example** (`check`)
 
@@ -342,7 +360,7 @@ EVALUATE ROW("N", 1)
 
 `schema`: `{"tables":[],"columns":[],"measures":[],"relationships":[]}`
 
-**Fix:** Expose direct measures with model metadata if paired highlighting is required.
+**Fix:** Expose recalculable measures or expressions with model metadata if paired highlighting is required.
 
 **Escape hatch:** Use dualQuery for separate results. No change is necessary if the visual does not highlight.
 
@@ -358,9 +376,9 @@ Automatic highlighting selected a separate highlight query or highlight-only res
 EVALUATE ROW("N", COUNTROWS('Item'))
 ```
 
-`request`: `{"highlights":[{"kind":"set","column":{"table":"Item","column":"Color"},"values":["Red"]}]}`
+`request`: `{"highlightOutputs":[{"name":"N"}],"highlights":[{"kind":"set","column":{"table":"Item","column":"Color"},"values":["Red"]}]}`
 
-**Fix:** Supply the model schema and expose a direct measure for the count to enable pairing on supported shapes.
+**Fix:** Supply the model schema and select only outputs that can be recalculated at the projection.
 
 **Escape hatch:** Handle the actual appliedStrategy.highlightMode or explicitly request dualQuery and handle both outputs.
 
