@@ -38,7 +38,7 @@ Build dependent `ready-for-agent` slices as one linear GitHub-native PR stack, p
 
 Every open blocker must be implemented by a pushed `factory` PR lower in the same stack. The current top must also be a `factory` PR. Base the next slice on its latest pushed head. Assess the top and each prerequisite against what the slice needs:
 
-- **Tightly coupled:** Normally wait for clean automated review, green `rust` and `sdk` checks, and no conflicts or unresolved threads on the current heads.
+- **Tightly coupled:** Normally wait for [CI and independent review](#ci-and-independent-review) to pass on the current heads, with no conflicts or unresolved threads.
 - **Loosely coupled:** Work such as skills, docs or examples can start before those checks settle if the pushed parent already provides the needed behavior and the work does not depend on an open design decision.
 
 Record the parent SHA and any provisional assumptions on the issue or PR. Human review alone need not delay the start.
@@ -47,19 +47,29 @@ Record the parent SHA and any provisional assumptions on the issue or PR. Human 
 
 Before declaring a layer ready for review:
 
-1. Sync bottom-up through that layer. Verify that each parent's current pushed head is an ancestor of its child's pushed head.
+1. Verify that each parent's current pushed head is an ancestor of its child's pushed head. If needed, sync bottom-up through that layer and recheck ancestry.
 2. Resolve provisional assumptions against the final lower-layer contracts. Rerun all affected checks, examples and packaging tests against those contracts and require them to pass.
 3. Record the results on the PR with the exact parent and child head SHAs.
 
 Repeat validation for affected layers whenever a relevant lower contract changes, even if the child diff is unchanged.
 
-Apply the [review gate](triage-labels.md#before-merge-who-reviews-the-implementation) to each layer and batch human review requests across the stack. Merge manually, bottom-up, using only GitHub's stack merge, never `gh pr merge` or auto-merge.
+Apply the [review gate](triage-labels.md#before-merge-who-reviews-the-implementation) as each layer becomes ready. Merge only the approved, ready prefix manually, bottom-up, using GitHub's native stack merge. If it cannot land just those layers, stop. Never use `gh pr merge` or auto-merge for a stack.
+
+## CI and independent review
+
+Run full GitHub CI (`rust` and `sdk`) on **every pushed head**, including repairs and restacks. Require green results for that exact head. Local checks and prior runs cannot substitute for them.
+
+Get one comprehensive independent automated review per layer. On subsequent heads, independently review only the delta since the last verified review and affected contracts, including interactions with changes in the base. For each review, record the base and head SHAs, coverage, findings and dispositions on the PR.
+
+For a mechanical restack, run `git range-diff oldBase..oldHead newBase..newHead`. Record all four SHAs, the comparison and the changed-base interaction checks on the PR. Reuse review evidence only for changes verified equivalent in the new context. Review any changed or uncertain portions and revalidate affected contracts. Equivalence never carries over CI or formal approvals; verify all required approvals against the current head.
 
 ## Factory repairs
 
-On `factory` PRs, automatically investigate new findings and repair reproducible, in-scope defects unless an explicit stop applies. Record failed repairs on the PR by root cause, not as a PR-wide count. Reviews, syncs and repairs for unrelated defects do not consume a defect's attempts.
+On `factory` PRs, automatically investigate new findings and repair reproducible, in-scope defects unless an explicit stop applies. A finding blocks review only if it demonstrates a defect, regression or unmet acceptance criterion. Deduplicate nonblocking concerns by root cause. Reply to each thread with evidence and a disposition (fixed, duplicate, deferred or not applicable), linking duplicates to the original. Resolve threads when addressed and authorized; all mandatory gates still apply.
 
-Stop and escalate to the maintainer after two failed repairs of the same defect, or sooner if semantics are ambiguous, scope would expand materially or cumulative cost is excessive. Include the reproduction, attempted fixes and remaining blocker.
+Batch fixes locally. Validate the settled batch, push it once, then sync affected dependents once in bottom-up order. Each new head follows the [CI and independent review](#ci-and-independent-review) rules.
+
+Record failed repairs on the PR by root cause, not as a PR-wide count. Reviews, syncs and repairs for unrelated defects do not consume a defect's attempts. Stop and escalate to the maintainer after two failed repairs of the same defect, or sooner if semantics are ambiguous, scope would expand materially or cumulative cost is excessive. Include the reproduction, attempted fixes and remaining blocker.
 
 ## Pull requests as a triage surface
 
