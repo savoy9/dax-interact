@@ -248,6 +248,62 @@ test("interactive imports reject lossy defaults but accept equivalent decimal no
   }
 });
 
+test("Vite locates the first character while diagnostics keep one-based columns", async t => {
+  const { root } = buildProject(t, "{}", "");
+  const dax = 'EVALUATE ROW("N", [Missing])';
+  const file = join(root, "query.dax");
+  writeFileSync(file, dax);
+  writeFileSync(join(root, "model.json"), JSON.stringify({ tables: [{ name: "T" }],
+    columns: [{ table: "T", name: "Id" }], measures: [], relationships: [] }));
+  const plugin = daxPlugin({ schema: "model.json", strict: true });
+  plugin.configResolved({ root });
+  await assert.rejects(plugin.buildStart.call({ addWatchFile() {} }), error => {
+    assert.match(error.message, /query\.dax:1:19 error DAXR1002_UNKNOWN_REFERENCE/);
+    assert.deepEqual(error.loc, { file, line: 1, column: dax.indexOf("[") });
+    return true;
+  });
+});
+
+test("dev declarations omit denied selected paths and real targets without changing build settings", async t => {
+  const project = mkdtempSync(join(tmpdir(), "dax-declarations-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const root = join(project, "app"), sibling = join(project, "sibling");
+  mkdirSync(root);
+  mkdirSync(sibling);
+  symlinkSync(sibling, join(root, "outside"), "junction");
+  const queries = {};
+  for (const [file, value] of [["app/ok.dax", "LOCAL_VALUE"], ["app/blocked.dax", "DENIED_NAME"],
+    ["sibling/hidden.dax", "DENIED_PATH"], ["app/outside/link.dax", "DENIED_TARGET"]]) {
+    writeFileSync(join(project, file), 'EVALUATE ROW("N", @P)');
+    queries[file] = { parameters: { P: { kind: "scalar", default: value } } };
+  }
+  const config = join(project, "dax-interact.config.json");
+  const settings = JSON.stringify({ include: Object.keys(queries), queries });
+  writeFileSync(config, settings);
+  const types = () => readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
+  const plugin = daxPlugin();
+  plugin.configResolved({ root });
+  await plugin.buildStart.call({ addWatchFile() {}, warn() {} });
+  for (const query of Object.values(queries)) assert.ok(types().includes(query.parameters.P.default));
+  const start = async () => (await createServer({ root, logLevel: "silent", plugins: [daxPlugin()],
+    server: { port: 0, fs: { allow: [root], deny: ["**/blocked.dax"] } } })).listen();
+  writeFileSync(config, '{"unknownKey":true}');
+  const invalid = await start();
+  try {
+    assert.doesNotMatch(types(), /DENIED_/);
+  } finally {
+    await invalid.close();
+  }
+  writeFileSync(config, settings);
+  const dev = await start();
+  try {
+    assert.match(types(), /LOCAL_VALUE/);
+    assert.doesNotMatch(types(), /DENIED_/);
+  } finally {
+    await dev.close();
+  }
+});
+
 test("dev imports respect Vite's file policy for both selected paths and real targets", async t => {
   const project = mkdtempSync(join(tmpdir(), "dax-policy-"));
   t.after(() => rmSync(project, { recursive: true, force: true }));
@@ -362,6 +418,17 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       "app/*.dax": { model: "sales" },
       "app/count.dax": settings(value),
       "app/required.dax": { parameters: { Count: { kind: "scalar", onEmpty: "error" } } },
+      "app/slots.dax": { strict: false, parameters: {
+        Slot: { kind: "filterSlot", column: { table: "T", column: "Id" }, onEmpty: "error" },
+        Other: { kind: "filterTable", onEmpty: "error" },
+        Preset: { kind: "filterSlot", column: { table: "T", column: "Id" }, default: [1] },
+        Configured: { kind: "filterTable", default: { kind: "range", column: { table: "T", column: "Id" }, lower: 0 } },
+        Empty: { kind: "filterTable", default: { kind: "set", column: { table: "T", column: "Id" }, values: [] } },
+      } },
+      "app/dates.dax": { strict: false, parameters: {
+        Day: { kind: "scalar", column: { table: "T", column: "Day" }, onEmpty: "error" },
+        Time: { kind: "scalar", column: { table: "T", column: "Mixed", dataType: "datetime" } },
+      } },
       "app/inputs.dax": { strict: false, parameters: {
         Day: { kind: "scalar", column: { table: "T", column: "Day", dataType: "boolean" }, default: 45000 },
         Pair: { kind: "filterValues", columns: [{ table: "T", column: "Day" }, { table: "T", column: "Id" }] },
@@ -384,6 +451,8 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
   writeFileSync(file, dax);
   writeFileSync(join(root, "plain.dax"), 'EVALUATE ROW("N", 1)');
   writeFileSync(join(root, "required.dax"), dax);
+  writeFileSync(join(root, "slots.dax"), 'EVALUATE SUMMARIZECOLUMNS(@Slot, @Other, @Preset, @Configured, @Empty, "N", 1)');
+  writeFileSync(join(root, "dates.dax"), 'EVALUATE ROW("D", @Day, "T", @Time)');
   writeFileSync(join(root, "inputs.dax"),
     `EVALUATE CALCULATETABLE(ROW("D", @Day), TREATAS(@Pair, 'T'[Day], 'T'[Id]), TREATAS(@Ids, 'T'[Id]))`);
   writeFileSync(join(root, "filters.dax"),
@@ -436,6 +505,8 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       import type { Parameters as Plain } from "./plain.dax?interact";
       import filters, { type Parameters as Filters } from "./filters.dax?interact";
       import type { Parameters as RequiredInput } from "./required.dax?interact";
+      import type { Parameters as Dates } from "./dates.dax?interact";
+      import type { Parameters as Slots } from "./slots.dax?interact";
       import inputs, { type Parameters as Inputs } from "./inputs.dax?interact";
       import bound from "./bound.dax?interact";
       const plugin = daxPlugin();
@@ -450,6 +521,29 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       const selections: Filters = { Count: 1, Ids: [1, [2], null, [null]], Mixed: null };
       const singleton: Filters = { Count: 1, Mixed: [["two"], [1]] };
       const set = { kind: "set", column: { table: "T", column: "Id" }, values: [1] } as const;
+      const serials: Dates = { Day: 45000, Time: 45000.5 };
+      const iso: Dates = { Day: "2025-01-01", Time: "2025-01-01T12:00:00" };
+      // @ts-expect-error a date is not a boolean
+      const badDate: Dates = { Day: true, Time: 1 };
+      const freeText: Filters = { Count: "seven" };
+      const freeBool: Filters = { Count: true };
+      const range = { kind: "range", column: set.column, lower: 0 } as const;
+      const slots: Slots = { Slot: [1], Other: range, Preset: { ...range, mode: "replace" },
+        Configured: { ...set, mode: "replace" } };
+      const nonempty: Slots = { Slot: { ...set, operator: "notIn" }, Other: set, Empty: { ...range, mode: "nonVisual" } };
+      const optional: Filters = { Count: 1, Slot: { ...set, values: [] }, Other: range };
+      // @ts-expect-error a required bound slot cannot be an empty list
+      const noRows: Slots = { Slot: [], Other: range };
+      // @ts-expect-error a required slot cannot be an empty set
+      const noSlot: Slots = { Slot: { ...set, values: [] }, Other: range };
+      // @ts-expect-error a required table cannot be an empty set
+      const noTable: Slots = { Slot: [1], Other: { ...set, values: [] } };
+      // @ts-expect-error a range cannot replace a missing default
+      const replaceSlot: Slots = { Slot: { ...range, mode: "replace" }, Other: set };
+      // @ts-expect-error a set cannot replace a missing default
+      const replaceTable: Slots = { Slot: [1], Other: { ...set, mode: "replace" } };
+      // @ts-expect-error an empty default set does not enable replacement
+      const replaceEmpty: Slots = { Slot: [1], Other: set, Empty: { ...range, mode: "replace" } };
       const columns = [set.column, { table: "T", column: "Day" }] as const;
       const defaults: Inputs = { Day: inputs.parameters.Day.default, Ids: [1], Pair: [["2025-01-01", 1]] };
       const reordered: Inputs = { Day: "2025-01-01", Ids: set,

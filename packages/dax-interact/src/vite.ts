@@ -41,6 +41,13 @@ function devSource(path: string) {
   return process.platform === "win32" && target.startsWith("\\\\") ? realpathSync(path) : target;
 }
 
+// Standalone SDK consumers need no Vite installation.
+async function devSourcePolicy(config: ViteDevServer["environments"]["client"]["config"]) {
+  const { isFileLoadingAllowed, normalizePath } = await import("vite");
+  return ({ path, source }: Input) =>
+    isFileLoadingAllowed(config, normalizePath(path)) && isFileLoadingAllowed(config, normalizePath(source));
+}
+
 function outside(root: string, path: string) {
   const child = relative(root, path);
   return child === ".." || child.startsWith(".." + sep) || isAbsolute(child);
@@ -96,7 +103,7 @@ function compile(engine: WasmEngine, input: Input, warn: (message: string) => vo
       const span = diagnostics[0]?.span;
       const message = diagnostics.map(d => describe(path, d)).join("\n") || `Incompatible DAX: ${path}`;
       throw Object.assign(new Error(message), {
-        id: path, loc: span && { file: path, line: span.line, column: span.col },
+        id: path, loc: span && { file: path, line: span.line, column: span.col - 1 },
       });
     }
     for (const d of analysis.diagnostics) if (d.severity === "warning") warn(describe(path, d));
@@ -120,25 +127,39 @@ function compile(engine: WasmEngine, input: Input, warn: (message: string) => vo
   }
 }
 
-function scalarType(dataType?: string) {
+function scalarTypes(dataType?: string) {
   switch (dataType?.toLowerCase()) {
-    case "integer": case "int64": case "number": case "double": case "decimal": case "currency": return "number";
-    case "string": case "text": case "date": case "datetime": case "date/time": return "string";
-    case "boolean": case "true/false": return "boolean";
+    case "integer": case "int64": case "number": case "double": case "decimal": case "currency": return ["number"];
+    case "string": case "text": return ["string"];
+    case "date": case "datetime": case "date/time": return ["string", "number"];
+    case "boolean": case "true/false": return ["boolean"];
   }
 }
 
+function valueList(row: string, required: boolean) {
+  return required ? `readonly [${row}, ...(${row})[]]` : `readonly (${row})[]`;
+}
+
 function filterValuesType(row: string, binding: Extract<Binding, { kind: "filterValues" }>) {
-  const values = binding.onEmpty === "error" ? `readonly [${row}, ...(${row})[]]` : `readonly (${row})[]`;
+  const values = valueList(row, binding.onEmpty === "error");
   const mode = binding.default?.length ? '"keepFilters" | "replace"' : '"keepFilters"';
   return `${values} | (import("dax-interact").Predicate & { kind: "set"; operator?: "in" | "tupleSet"; mode?: ${mode}; values: ${values} })`;
 }
 
 function parameterType(binding: Binding, model?: ModelSchema) {
   if (binding.kind !== "scalar" && binding.kind !== "filterValues") {
-    const predicate = 'import("dax-interact").Predicate';
-    if (binding.column || binding.columns?.length) return `${predicate} | import("dax-interact").Values`;
-    return binding.onEmpty === "error" ? predicate : `${predicate} | readonly []`;
+    const required = binding.onEmpty === "error";
+    const values = valueList('import("dax-interact").Values[number]', required);
+    const base = 'import("dax-interact").Predicate';
+    let predicate = required
+      ? `(Exclude<${base}, { kind: "set" }> | (${base} & { kind: "set"; values: ${values} }))`
+      : base;
+    const preset = binding.default;
+    const hasDefault = preset && ("kind" in preset
+      ? preset.kind !== "set" || preset.values.length > 0 : preset.length > 0);
+    if (!hasDefault) predicate += ' & { mode?: "keepFilters" | "nonVisual" }';
+    if (binding.column || binding.columns?.length) return `${predicate} | ${values}`;
+    return required ? predicate : `${predicate} | readonly []`;
   }
   if (binding.kind === "filterValues" && binding.columns && binding.columns.length > 1) {
     // Predicates can reorder columns, but each row must still match the binding's width.
@@ -152,19 +173,20 @@ function parameterType(binding: Binding, model?: ModelSchema) {
     modelType = model.columns.find(c => identifierKey(c.table) === table && identifierKey(c.name) === column)?.dataType;
   }
   // Core recognizes binary, but it has no corresponding SDK scalar type.
-  let type: string | undefined = scalarType(modelType);
-  if (!type && modelType?.toLowerCase() !== "binary") type = scalarType(field?.dataType);
-  const types = new Set<string>();
-  if (type) types.add(type);
-  const defaults = binding.kind === "scalar" ? [binding.default] : binding.default?.flat() ?? [];
-  for (const value of defaults) if (value != null) types.add(typeof value);
-  type = [...types].join(" | ") || 'NonNullable<import("dax-interact").Scalar>';
+  const types = new Set(scalarTypes(modelType) ??
+    (modelType?.toLowerCase() !== "binary" ? scalarTypes(field?.dataType) : undefined));
+  if (types.size) {
+    const defaults = binding.kind === "scalar" ? [binding.default] : binding.default?.flat() ?? [];
+    for (const value of defaults) if (value != null) types.add(typeof value);
+  }
+  const type = [...types].join(" | ") || 'NonNullable<import("dax-interact").Scalar>';
   if (binding.kind === "scalar") return type;
   const cell = `${type} | null`;
   return filterValuesType(`${cell} | readonly [${cell}]`, binding);
 }
 
 const banner = "// Generated by dax-interact. Do not edit.\n";
+const declarationsFile = "dax-interact.generated.d.ts";
 const interactiveImport = /^(.+\.dax)\?interact$/i;
 
 export function queryDeclarations(artifacts: Iterable<Artifact>) {
@@ -204,9 +226,9 @@ export function queryDeclarations(artifacts: Iterable<Artifact>) {
   return text;
 }
 
-function writeTypes(root: string, artifacts: Map<string, Artifact>) {
-  const text = queryDeclarations(artifacts.values());
-  const file = join(root, "dax-interact.generated.d.ts");
+function writeTypes(root: string, artifacts: Iterable<Artifact>) {
+  const text = queryDeclarations(artifacts);
+  const file = join(root, declarationsFile);
   if (existsSync(file)) {
     const previous = readFileSync(file, "utf8");
     if (!previous.startsWith(banner)) throw new Error(`Refusing to overwrite ${file}.`);
@@ -254,6 +276,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
   async function refresh(trackFile: (file: string) => void, warn: (message: string) => void) {
     const engine = await createEngine();
     try {
+      const allowed = server && await devSourcePolicy(server.environments.client.config);
       dependencies.clear();
       function track(file: string) {
         dependencies.add(key(file));
@@ -285,7 +308,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
           previous.input.config === config && previous.input.model === model && previous.input.strict === input.strict
           ? previous : compile(engine, input, warn));
       }
-      writeTypes(root, next);
+      writeTypes(root, allowed ? [...next.values()].filter(({ input }) => allowed(input)) : next.values());
       artifacts = next;
       failure = undefined;
     } catch (error) {
@@ -332,6 +355,9 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       try { await refresh(file => this.addWatchFile(file), message => this.warn(message)); }
       catch (error) {
         if (!server || !failure) throw error;
+        // A prior production build may have emitted settings outside this dev server's policy.
+        const file = join(root, declarationsFile);
+        if (existsSync(file) && readFileSync(file, "utf8").startsWith(banner)) publish(file, banner);
         // Keep the dev server alive even when the first project check fails.
         server.ws.send({ type: "error", err: { ...failure, message: failure.message, stack: failure.stack ?? "" } });
       }
@@ -353,12 +379,9 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       const artifact = artifacts.get(key(match[1]));
       if (!artifact) throw new Error(`${match[1]} is not selected by ${configName}.`);
       if (server) {
-        // Standalone SDK consumers need no Vite installation. Check the cached source as well as its alias.
-        const { isFileLoadingAllowed, normalizePath } = await import("vite");
+        const allowed = await devSourcePolicy(this.environment.config);
         const { path, source } = artifact.input;
-        const { config } = this.environment;
-        if (!isFileLoadingAllowed(config, normalizePath(path)) || !isFileLoadingAllowed(config, normalizePath(source)) ||
-            devSource(path) !== source)
+        if (!allowed(artifact.input) || devSource(path) !== source)
           throw new Error("Cannot serve this DAX query under Vite's server.fs policy.");
       }
       if (artifact.unsafeNumber) throw new Error(`${match[1]}: query configuration contains an unsafe JavaScript integer, non-finite number or lossy decimal.`);
