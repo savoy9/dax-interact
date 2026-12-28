@@ -216,11 +216,14 @@ export function queryDeclarations(artifacts: Iterable<Artifact>, allowed?: (inpu
   }
   // TypeScript allows only one wildcard and breaks equal-prefix ties by declaration order.
   if (needsFallback) patterns.set("*.dax?interact", undefined);
+  const models = new Map<string, ModelSchema>();
   let text = banner;
   for (const [pattern, artifact] of patterns) {
     // An ambient wildcard cannot distinguish two relative imports with the same basename.
     const { dax, defaultDax, ...config } = artifact?.query ?? { dax: "" };
-    const model = artifact?.input.model && JSON.parse(artifact.input.model);
+    const raw = artifact?.input.model;
+    const model: ModelSchema | undefined = raw ? models.get(raw) ?? JSON.parse(raw) : undefined;
+    if (raw && model) models.set(raw, model);
     const fields = Object.entries(artifact?.query.parameters ?? {}).map(([name, binding]) => {
       if (artifact?.unused.has(`Unused binding @${name}.`)) return `${JSON.stringify(name)}?: never`;
       const required = binding.onEmpty === "error" ||
@@ -261,6 +264,7 @@ function invalidateImports(server: ViteDevServer) {
 export function projectPlugin(options: ProjectOptions): { name: string } {
   let root = process.cwd(), server: ViteDevServer | undefined;
   let artifacts = new Map<string, Artifact>();
+  let selection: { project: string; queries: ProjectQuery[] } | undefined;
   const dependencies = new Set<string>();
   const dependencyWatches = new Map<string, () => void>();
   const directories = new Map<string, { watcher: FSWatcher; recursive: boolean }>();
@@ -287,7 +291,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
     }
   }
 
-  async function refresh(trackFile: (file: string) => void, warn: (message: string) => void) {
+  async function refresh(trackFile: (file: string) => void, warn: (message: string) => void, updatedFile?: string) {
     const engine = await createEngine();
     try {
       const allowed = server && await devSourcePolicy(server.environments.client.config);
@@ -316,7 +320,11 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       track(project ?? join(root, configName));
       if (server && project && server.config.server.watch !== null)
         watchQueryDirectories(server, queryDirectories(engine, root, project));
-      const queries = settings(engine, root, options);
+      // A directory link can be retargeted under an existing query name, changing its siblings too.
+      const cached = updatedFile && !failure && selection && selection.project === project && artifacts.has(key(updatedFile)) &&
+        [...artifacts.values()].every(({ input }) => existsSync(input.path) && devSource(input.path) === input.source)
+        ? selection.queries : undefined;
+      const queries = cached ?? settings(engine, root, options);
       const overrides = new Map(Object.entries(options.configs ?? {}).map(([file, value]) => [key(resolve(root, file)), value]));
       const models = new Map<string, string>();
       const next = new Map<string, Artifact>();
@@ -331,15 +339,16 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         const config = typeof override === "string" ? read(resolve(root, override)) : override ? configJson(override) : query.config;
         const model = query.schema && (models.get(query.schema) ?? read(query.schema));
         if (query.schema && model !== undefined) models.set(query.schema, model);
-        const source = server ? devSource(query.path) : query.path;
-        const input = { ...query, config, model, source, dax: read(source) };
         const previous = artifacts.get(id);
+        const source = cached && previous ? previous.input.source : server ? devSource(query.path) : query.path;
+        const input = { ...query, config, model, source, dax: read(source) };
         next.set(id, previous && previous.input.source === source && previous.input.dax === input.dax &&
           previous.input.config === config && previous.input.model === model && previous.input.strict === input.strict
           ? previous : compile(engine, input, warn, allowed));
       }
       writeTypes(root, queryDeclarations(next.values(), allowed));
       artifacts = next;
+      selection = project ? { project, queries } : undefined;
       failure = undefined;
       for (const [id, stop] of dependencyWatches) {
         if (dependencies.has(id)) continue;
@@ -365,7 +374,8 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
     const previous = artifacts, recovering = !!failure;
     let unchanged = false;
     try {
-      await refresh(path => dev.watcher.add(path), message => dev.config.logger.warn(message));
+      await refresh(path => dev.watcher.add(path), message => dev.config.logger.warn(message),
+        type === "update" ? file : undefined);
       // A directory watch also sees excluded files. Let Core decide whether anything changed.
       unchanged = type === "create" && outside(root, file) && !recovering &&
         previous.size === artifacts.size && [...previous].every(([id, value]) => artifacts.get(id) === value);
@@ -382,6 +392,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       root = config.root;
       server = undefined;
       artifacts.clear();
+      selection = undefined;
     },
     configureServer(dev) { server = dev; },
     closeBundle() {

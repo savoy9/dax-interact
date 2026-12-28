@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -235,6 +236,48 @@ async function checkDependencyRecovery(t, hmr) {
     await dev.close();
   }
 }
+
+test("query edits reuse selection and parse a shared model once, but retargeting refreshes membership", async t => {
+  const { root } = buildProject(t, JSON.stringify({ include: ["selected/*.dax"], schema: "model.json" }), "");
+  const selected = join(root, "selected"), first = join(root, "first"), second = join(root, "second");
+  mkdirSync(first);
+  mkdirSync(second);
+  symlinkSync(first, selected, "junction");
+  const model = JSON.stringify({ tables: [{ name: "T" }], columns: [], measures: [], relationships: [] });
+  writeFileSync(join(root, "model.json"), model);
+  for (const dir of [first, second]) {
+    writeFileSync(join(dir, "count.dax"), 'EVALUATE ROW("Count", 1)');
+    writeFileSync(join(dir, dir === first ? "old.dax" : "new.dax"), 'EVALUATE ROW("N", 2)');
+  }
+  const dev = await createServer({ root, logLevel: "silent", server: { watch: null } });
+  t.after(() => dev.close());
+  const plugin = daxPlugin();
+  plugin.configResolved({ root });
+  plugin.configureServer(dev);
+  await plugin.buildStart.call({ addWatchFile() {}, warn() {} });
+  const file = join(selected, "count.dax");
+  const update = () => plugin.hotUpdate.call({ environment: dev.environments.client },
+    { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
+  writeFileSync(file, 'EVALUATE ROW("Count", 3)');
+  const list = t.mock.method(fs, "readdirSync"), parse = t.mock.method(JSON, "parse");
+  syncBuiltinESMExports();
+  try {
+    await update();
+    assert.equal(list.mock.calls.filter(call => call.arguments[0] === root).length, 0);
+    assert.equal(parse.mock.calls.filter(call => call.arguments[0] === model).length, 1);
+  } finally {
+    list.mock.restore();
+    parse.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.match(await plugin.load.call({ environment: dev.environments.client }, file + "?interact"), /Count.*3/);
+  fs.unlinkSync(selected);
+  symlinkSync(second, selected, "junction");
+  await update();
+  const types = readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
+  assert.match(types, /new\.dax\?interact/);
+  assert.doesNotMatch(types, /old\.dax\?interact/);
+});
 
 test("a single HMR-off change event covers a truncate-then-write save", async t => {
   const root = mkdtempSync(join(tmpdir(), "dax-coalesced-"));
