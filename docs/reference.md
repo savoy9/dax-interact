@@ -50,6 +50,8 @@ Settings apply in order: project defaults (`schema`, `strict`, `parameters`), ma
 
 `--schema` overrides all selected schemas, `--strict` forces strictness on, and `--config` replaces the entire query configuration (`parameters`, `bindings`, `expectedOutputs`) for one explicit file. CLI paths are relative to the working directory. In Node build tools, `await resolveProject(root, { strict, schema })` from `dax-interact/build` discovers upward from the supplied root (for example, a Vite root). Both overrides are optional; an explicit schema path is relative to `root`. Each result has an absolute `path`, optional absolute `schema`, `strict` and optional `config` (query configuration JSON text, preserving large numeric defaults). Resolution does not run analysis or load the schemas.
 
+With [configured Vite imports](../packages/dax-interact/README.md#configured-vite-imports), `daxPlugin()` starts the same project search at the Vite root. `?interact` loads a selected file as an `InteractiveQuery`; `?raw` still loads text. `daxPlugin(files, options)` remains an explicit check-only list.
+
 ### Named query bindings
 
 Use `bindings` on an exact `queries` path to describe uses of the [prepared outputs](#prepared-output-columns), not `@` parameters. For example, `detail.dax` might project `ID` and `Type` from `Account`, a `Sales` measure and a calculated `Ratio` using `SELECTCOLUMNS`. `total.dax` returns a single row. Neither file needs annotations.

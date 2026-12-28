@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import type { Diagnostic, QueryAnalysis, RewriteResult } from "./contracts.js";
 import { createEngine } from "./engine.js";
-import { initProject, queryPaths, resolveQueries } from "./project.js";
+import { initProject, queryPaths, read, resolveQueries } from "./project.js";
 import { importSchema } from "./schema-import.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 
@@ -29,15 +29,6 @@ function parse([command, ...args]: string[]) {
     else throw new Error(`Invalid or incomplete option: ${flag}`);
   }
   return { command, path, options, diff };
-}
-
-function read(path: string) {
-  try { return readFileSync(path, "utf8").replace(/^\uFEFF/, ""); }
-  catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT")
-      throw new Error(`File not found: ${path}`, { cause: error });
-    throw error;
-  }
 }
 
 function print(diagnostics: Diagnostic[]) {

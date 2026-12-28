@@ -64,7 +64,6 @@ const query = defineInteractiveQuery({
     Types: { kind: "filterValues", column: { table: "Account", column: "Type" },
       default: ["Retail"], onEmpty: "useDefault" },
   },
-  defaultDax: `EVALUATE CALCULATETABLE(ROW("Sales", [Sales]), TREATAS({"Retail"}, 'Account'[Type]))`,
 });
 const initial = await client.rewrite(query);
 if (initial.status !== "refused") await connector.executeQuery({ query: initial.dax });
@@ -77,7 +76,7 @@ if (result.status === "refused") throw new Error(JSON.stringify(result.diagnosti
 await connector.executeQuery({ query: result.dax });
 ```
 
-`client.rewrite` accepts a DAX string or a query definition. With no active interactions, parameters, sort or cursor, a plain query bypasses WASM completely. For templates, generate `defaultDax` at build time with `client.rewrite(templateWithoutDefaultDax)` and keep it synchronized with the template. Never supply untrusted DAX. A bypass does not lint or produce a cursor hash.
+`client.rewrite` accepts a DAX string or a query definition. With no active interactions, parameters, sort or cursor, a plain query bypasses WASM completely. For templates, the [Vite plugin](#configured-vite-imports) can generate `defaultDax` from the template and its settings. Don't maintain a second DAX string by hand. Never supply untrusted DAX. A bypass does not lint or produce a cursor hash.
 
 `const prepared = await client.prepare(query)` returns a `PreparedQuery` with `analysis` and `metrics`. Reuse `await prepared.rewrite(request)` to force the engine path, including for the first page. Pass the returned `stateHash` with `startAt.values` for inclusive paging. A capped `TOPN` supports dynamic ordering but refuses a matching cursor; use an uncapped template for `START AT`.
 
@@ -392,6 +391,34 @@ if (colors && authorApproved(colors)) {
 `authorApproved` is your application's review step. Suggestions never register bindings or choose defaults, empty-selection behavior, replacement or scope. `filterValues` requires a direct single-column `TREATAS` constructor; `scalar` requires a direct comparison with a qualified column on either side. Spans refer to the original placeholders (one-based line/column, UTF-16 length). `schemaConfirmed` includes a known `column.dataType`; `syntaxOnly` omits it when the schema or type is unavailable. Missing or ambiguous columns and unsupported positions get no suggestion. Conflicting references or configuration yield diagnostics, never an override.
 
 ## Dev and build checks
+
+### Configured Vite imports
+
+Use `plugins: [daxPlugin()]` in your Vite config, importing `daxPlugin` from `dax-interact/build`. It finds the nearest `dax-interact.config.json` starting at the Vite root. Like `dax-interact check`, it checks **all** selected queries, even those not imported. Project paths are relative to the config. Explicit `daxPlugin({ schema, strict, configs })` options win; paths in these options are relative to the Vite root. Each `configs` entry replaces the whole configuration for that file.
+
+```ts
+import query, { type Parameters } from "./queries/top.dax?interact";
+import source from "./queries/top.dax?raw"; // still just text
+
+const parameters: Parameters = { TopCount: 20 };
+const result = await client.rewrite(query, { parameters });
+```
+
+The default export is an `InteractiveQuery` with the original `dax`, configured parameters, named bindings and expected outputs. The plugin runs a prepared rewrite with no interaction and includes `defaultDax` only for an `ok` result eligible for the SDK's fast path. Missing required values, degraded rewrites, named bindings and checked output contracts use normal preparation. Model snapshots are build inputs, not bundled schemas; supply the model to your runtime client as usual. Imports reject unsafe JavaScript integers and JSON numbers that overflow, underflow to zero or lose decimal precision on a JavaScript round trip.
+
+Start Vite or run a build before type-checking and include `dax-interact.generated.d.ts` from the Vite root in your TypeScript project. This disposable file describes the imports and `Parameters`. For a known parameterless query, `Parameters` accepts `{}` but rejects supplied keys. Known model types take precedence over field hints. Date and datetime inputs accept ISO strings or numeric serials, even without a default. Inferred types include configured defaults, but a default alone does not narrow an untyped scalar. Duplicate basenames use the general SDK types. If any basename contains a literal `*`, the generator adds a general `*.dax?interact` fallback after the specific declarations. There are no generated result-row types.
+
+Optional parameters accept `null` to clear the input. A scalar with `onEmpty: "elide"` requires an explicit value even if it has a default. `filterValues` accepts included set predicates or value lists. A `filterSlot` or `filterTable` without bound fields needs a predicate for nonempty input. For all three filter bindings, single-column lists accept scalar cells and singleton rows. Multi-column rows must match the configured width, but predicates can reorder columns. `onEmpty: "error"` requires at least one row in a list or set, and `mode: "replace"` requires a nonempty configured default. Unused bindings remain in the query configuration but are not valid rewrite inputs.
+
+When the only bound parameter is a `filterValues` input, the plugin also checks Core's empty rewrite. For example, `EVALUATE TREATAS(@Ids, 'T'[Id])` without a default requires nonempty `Ids`: Core cannot remove the entire result. The same `TREATAS` in a removable filter argument can stay optional. With multiple bound parameters, the plugin does not guess which one caused an elision refusal.
+
+In development, edits to DAX, config or model snapshots refresh the imports. With `server.hmr: false` and file watching enabled, reload the page manually to see the changes. Because Vite skips `node_modules` by default, the plugin polls only selected inputs there, unless you disable watching or set custom `server.watch.ignored` rules. If removing a polled query or model makes the project invalid, imports report the error instead of serving stale results. Restoring the file triggers another check without a restart.
+
+New queries matching project include patterns also refresh imports and declarations, even in sibling directories outside the Vite root. An empty sibling directory still produces the CLI's no-match diagnostic; adding the first matching query clears it without restarting Vite.
+
+Vite's `server.fs` policy must allow both the selected path and its real target for `?interact` imports. Denied queries are still checked, but their dev declarations use general SDK types without literal settings. If a denied query fails validation, the overlay directs you to run `dax-interact check` locally. Allowed diagnostics retain their details and one-based columns, as in the CLI. Correct any errors shown in the Vite overlay to resume. Production builds fail on incompatible queries or strict warnings.
+
+### Explicit file checks
 
 Use `analyzeQuery(query, client)` or `checkQueries({name: query}, client)` for in-memory diagnostics. The Node-only `checkFiles(files, options)` helper and Vite plugin throw on incompatible files and, in strict mode, warnings. Set `cli` to an executable path instead of loading WASM. Each `configs` entry accepts a binding config object or a JSON file path.
 

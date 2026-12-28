@@ -1,4 +1,5 @@
 import type { AddedOutputColumn, AppliedStrategy, HighlightSelection, OutputIdentity, OutputReference, QueryAnalysis } from "./contracts.js";
+import { identifierKey } from "./identifiers.js";
 
 type Column = { name: string };
 export interface HighlightTable<C extends Column = Column> {
@@ -153,17 +154,6 @@ function connectorHeader({ analysis, addedOutputColumns: added = [], connectorMa
   };
 }
 
-// Match Core's identifier key: simple uppercase, without expansions or non-ASCII to ASCII folding.
-function outputKey(name: string) {
-  return Array.from(name, c => {
-    const upper = c.toUpperCase();
-    if (c <= "\x7f") return upper;
-    if (/^[\u1f80-\u1f87\u1f90-\u1f97\u1fa0-\u1fa7]$/.test(c)) return String.fromCharCode(c.charCodeAt(0) + 8);
-    if (/^[\u1fb3\u1fc3\u1ff3]$/.test(c)) return String.fromCharCode(c.charCodeAt(0) + 9);
-    return upper > "\x7f" && [...upper].length === 1 ? upper : c;
-  }).join("");
-}
-
 function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightTable, subset: HighlightTable | undefined,
   column: ColumnLookup, source: ColumnLookup, mode: Mode) {
   const { analysis, highlightOutputs, groupingKeys, addedOutputColumns: added = [] } = options;
@@ -177,9 +167,9 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
     throw new Error("Expected exactly the selected highlight pairs in result.addedOutputColumns for singleQuery only.");
   const header = connectorHeader(options, baseline, subset);
   function resolve(ref: OutputReference, role: string) {
-    const name = ref.name === undefined ? undefined : outputKey(ref.name);
+    const name = ref.name === undefined ? undefined : identifierKey(ref.name);
     const matches = outputs.filter(o =>
-      (name === undefined || name === outputKey(o.name)) &&
+      (name === undefined || name === identifierKey(o.name)) &&
       (ref.ordinal === undefined || (complete && ref.ordinal === o.ordinal)));
     if ((ref.name === undefined && ref.ordinal === undefined) || matches.length !== 1)
       throw new Error(`Missing or ambiguous prepared ${role}. Supply a unique name or prepared ordinal.`);
