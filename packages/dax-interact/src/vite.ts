@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync, unwatchFile, watch, watchFile, writeFileSync, type FSWatcher, type Stats } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Plugin, ViteDevServer } from "vite";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
@@ -207,11 +207,11 @@ const interactiveImport = /^(.+\.dax)\?interact$/i;
 
 export function queryDeclarations(artifacts: Iterable<Artifact>, allowed?: (input: Input) => boolean) {
   const patterns = new Map<string, Artifact | undefined>();
-  let needsFallback = false;
+  const fallbacks = new Set<string>();
   for (const artifact of artifacts) {
     const name = basename(artifact.input.path);
     if (name.includes("*")) {
-      needsFallback = true;
+      fallbacks.add(`*${extname(name)}?interact`);
       continue;
     }
     const pattern = `*/${name}?interact`;
@@ -220,7 +220,7 @@ export function queryDeclarations(artifacts: Iterable<Artifact>, allowed?: (inpu
     patterns.set(pattern, generic ? undefined : artifact);
   }
   // TypeScript allows only one wildcard and breaks equal-prefix ties by declaration order.
-  if (needsFallback) patterns.set("*.dax?interact", undefined);
+  for (const fallback of fallbacks) patterns.set(fallback, undefined);
   const models = new Map<string, ModelSchema>();
   let text = banner;
   for (const [pattern, artifact] of patterns) {

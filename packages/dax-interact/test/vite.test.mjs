@@ -15,7 +15,7 @@ import { daxPlugin } from "dax-interact/build";
 import { WasmEngine } from "../dist/dax_interact_wasm.js";
 import { queryDeclarations } from "../dist/vite.js";
 
-test("literal stars share one SDK fallback without widening ordinary imports", t => {
+test("literal stars share an SDK fallback per extension spelling without widening ordinary imports", t => {
   const root = mkdtempSync(join(tmpdir(), "dax-types-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "node_modules"));
@@ -24,16 +24,26 @@ test("literal stars share one SDK fallback without widening ordinary imports", t
   const artifact = name => ({ input: { path: `/queries/${name}` }, query: { dax: 'EVALUATE ROW("N", 1)' } });
   const ordinary = artifact("plain.dax");
   assert.doesNotMatch(queryDeclarations([ordinary]), /"\*\.dax\?interact"/);
-  writeFileSync(join(root, "queries.d.ts"), queryDeclarations([artifact("star*.dax"), ordinary, artifact("a*b.dax")]));
+  writeFileSync(join(root, "queries.d.ts"), queryDeclarations([
+    artifact("star*.dax"), artifact("Upper*.DAX"), artifact("mixed*.DaX"),
+    ordinary, artifact("a*b.dax"), artifact("Plain.DAX"),
+  ]));
   writeFileSync(join(root, "consumer.ts"), `
     import query, { type Parameters } from "./star*.dax?interact";
     import type { Parameters as Other } from "./a*b.dax?interact";
+    import type { Parameters as Upper } from "./Upper*.DAX?interact";
+    import type { Parameters as Mixed } from "./mixed*.DaX?interact";
     import type { Parameters as Plain } from "./plain.dax?interact";
+    import type { Parameters as PlainUpper } from "./Plain.DAX?interact";
     const ready: import("dax-interact").InteractiveQuery = query;
     const input: Parameters = { Count: 7 };
     const other: Other = input;
+    const upper: Upper = input;
+    const mixed: Mixed = input;
     // @ts-expect-error the ordinary parameterless import stays specific
     const wrong: Plain = { Count: 7 };
+    // @ts-expect-error the uppercase fallback also follows specific declarations
+    const wrongUpper: PlainUpper = { Count: 7 };
   `);
   execFileSync(process.execPath, [fileURLToPath(import.meta.resolve("typescript/bin/tsc")),
     "--strict", "--noEmit", "--module", "nodenext", "consumer.ts", "queries.d.ts"], { cwd: root, stdio: "inherit" });
