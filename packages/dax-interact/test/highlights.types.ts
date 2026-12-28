@@ -1,4 +1,4 @@
-import { normalizeHighlightResult, type HighlightOptions, type HighlightResult, type HighlightTable,
+import { defineInteractiveQuery, normalizeHighlightResult, type HighlightOptions, type HighlightResult, type HighlightTable,
   type PreparedQuery, type RewriteResult } from "dax-interact";
 
 const options = { groupingKeys: [], measures: [{ name: "Sales" }] };
@@ -63,6 +63,19 @@ normalizeHighlightResult({ ...options, appliedStrategy: { highlightMode: "highli
 normalizeHighlightResult({ ...typed, measures: [{ name: "Sales", missingValue: 0 }] });
 
 declare const prepared: PreparedQuery, rewrite: RewriteResult;
+const named = defineInteractiveQuery({
+  dax: "EVALUATE ROW(\"Sales\", [Sales])",
+  bindings: {
+    total: { componentIds: ["summary"], groupingKeys: [], highlightOutputs: [{ ordinal: 0, missing: 0 }] },
+  },
+  expectedOutputs: prepared.analysis.outputColumns,
+});
+prepared.rewrite({ highlightOutputs: named.bindings.total.highlightOutputs });
+normalizeHighlightResult({ ...named.bindings.total, analysis: prepared.analysis, appliedStrategy: rewrite.appliedStrategy, table });
+// @ts-expect-error A named use must select at least one output.
+defineInteractiveQuery({ dax: named.dax, bindings: { total: { groupingKeys: [], highlightOutputs: [] } } });
+// @ts-expect-error A replacement is either BLANK or zero.
+defineInteractiveQuery({ dax: named.dax, bindings: { total: { groupingKeys: [], highlightOutputs: [{ name: "Sales", missing: 1 }] } } });
 const selected = {
   analysis: prepared.analysis, addedOutputColumns: rewrite.addedOutputColumns,
   highlightOutputs: [{ ordinal: 0, missing: 0 }], connectorMapping: "ordinal",

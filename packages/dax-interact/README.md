@@ -99,7 +99,7 @@ if (explanation) {
 
 Share **only `explanation`**, not the result, diagnostics or applied strategy. Decisions use stable `code` values and structural `role`s, with one-based `span.line` and `span.col` and a UTF-16 `length` in the original template. `binding.filter` marks a consumed parameter; `filter.evaluation`, `filter.reachable`, `filter.syntax`, `filter.intersect`, `filter.rank` and `filter.hint` identify actual placements. `output` distinguishes `dax` from `highlightDax`. Highlight choices carry `highlightMode`, including `DAXR3012_HIGHLIGHT_FALLBACK`. Read `reason` for guidance, not as a machine identifier. A reset is a possible context change, not a prediction of results. On refusal, earlier decisions describe attempted work only; `DAXR2004_AMBIGUOUS_FILTER_TARGET` explains how to disambiguate. A cold bypass has no planner decisions. Input errors before planning may have no explanation.
 
-Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDax` always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
+Required (`onEmpty: "error"`) bindings, unresolved placeholders in `defaultDax`, named query bindings and expected output contracts always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
 
 `fromFabric(fields, selection)` also accepts a single `SemanticSelection`. Multiple selections in a contribution are ORed, predicates within a selection are ANDed, and separate sources intersect. Positive exact selections use identity keys and preserve tuple correlations. Other same-table alternatives use `anyOf`; an active empty Fabric set matches no rows, unlike a cleared source. Top N retains the incoming ranking scope and an ascending entity tie-breaker. Pass normalized model dates or timezone-free timestamps with up to millisecond precision. For active highlights, [supply the target's output selection](#cross-highlight-results) alongside the predicates returned by `fromFabric`.
 
@@ -259,6 +259,28 @@ Omitted effects mean `none`. Sources with no fields or no enabled targets produc
 
 Storage is caller-owned. Save `JSON.stringify(plan)` at any path and pass the parsed object back to `expandVerificationPlan`. Keep plans and logical mapping documents apart from reviewed probes and sensitive captures. For a split layout, store `{ version, interactions }` and `scenarios` separately and reassemble with `{ ...header, scenarios }`; a private bundle can instead contain `{ plan, probes }`. Don't serialize `getCase` results or resolved states into public reports: they contain selections. The plan and coverage contain IDs, effects, steps and any public exclusion reasons, not probe values or observed rows.
 
+## Named query bindings
+
+`InteractiveQuery` and `QueryConfig` accept the same `bindings` and optional `expectedOutputs` as an [exact project query](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#named-query-bindings). A binding names a use of prepared output, not an `@` parameter or routing rule. `componentIds` are optional associations, never inferred from binding IDs. No project or binding is required for filter-only use.
+
+```ts
+const query = defineInteractiveQuery({
+  dax: `EVALUATE SUMMARIZECOLUMNS('Account'[Key], "Sales", [Net sales EUR], "Twice", 2 * [Net sales EUR])`,
+  bindings: {
+    amounts: { componentIds: ["summary"], groupingKeys: [{ name: "Key" }], highlightOutputs: [{ name: "Sales" }] },
+    doubled: { groupingKeys: [{ ordinal: 0 }], highlightOutputs: [{ name: "Twice", missing: 0 }] },
+  },
+});
+const prepared = await client.prepare(query);
+const { groupingKeys, highlightOutputs } = query.bindings.doubled;
+const result = await prepared.rewrite({ ...fromFabric(fields, state), highlightOutputs });
+// Pass groupingKeys and highlightOutputs to normalizeHighlightResult after execution.
+```
+
+Preparation checks every binding. Choose one explicitly per use; the SDK maps prepared key references through added columns when using `connectorMapping: "ordinal"`. For grouping keys, `name` or `ordinal` takes precedence over any `baseline` and `highlight` metadata. Use `{ baseline, highlight }` alone for an explicit connector mapping.
+
+To pin the full ordered projection, review and save `analysis.outputColumns` as `expectedOutputs` only when `analysis.outputColumnsComplete` is `true`. A null ordinal is valid in incomplete analysis but not in a pinned snapshot. Compare the snapshot on subsequent preparations, not by regenerating it on each load. Inspect `analysis.diagnostics` for `DAXR2025_QUERY_BINDING`; incompatible plans refuse rewrites.
+
 ## Cross-highlight results
 
 **Breaking change:** choose the outputs to recalculate on each active highlight, including an active empty Fabric set. `fromFabric` supplies predicates, not this choice. Clearing the highlight needs no selection.
@@ -310,7 +332,7 @@ return { all, highlighted }; // Interaction Manager target data; already aligned
 - The SDK infers keys only when `analysis.groupingKeysComplete` is `true`. `outputColumnsComplete` alone proves column positions, not row identity. For example, `SELECTCOLUMNS` can drop a hidden ID even when each ranked result has just one row. Supply `groupingKeys` explicitly when identity is unproven. If the connector cannot return a stable identity, expose it in the query. Use `groupingKeys: []` only to assert a single-row KPI. Duplicate identities in either table throw.
 - Inferred keys include authored grouping columns even when their role is `sortHelper`. Overrides must pair every proven `groupingKey` (including hidden IDs) and `rollupFlag` with its counterpart in the subset. Include original `sortHelper` outputs unless `isGroupingKey` is `false`.
 - Pass `result.addedOutputColumns` even for separate queries. When `outputColumnsComplete` is `true`, both name and ordinal mapping require each table to contain exactly the prepared columns plus the reported additions. A width mismatch throws before matching rows, even with explicit keys.
-- A `sortHelper` with a `table` in `addedOutputColumns` is a grouping column added by `SUMMARIZECOLUMNS`: the SDK includes it in inferred keys and requires it in overrides. Its optional `dataType` comes from the backing model column when known. For example, `Month Start` can distinguish subtotals when `Year Month` is BLANK. A `SELECTCOLUMNS` sort alias has no `table` or `dataType` and is not required as a key.
+- A `sortHelper` with a `table` in `addedOutputColumns` is a grouping column added by `SUMMARIZECOLUMNS`. The SDK includes it automatically for inferred keys and nonempty lists of prepared `{ name }` or `{ ordinal }` references. If any key uses a connector header, position or `{ baseline, highlight }` mapping, include the helper explicitly. Its optional `dataType` comes from the backing model column when known. For example, `Month Start` can distinguish subtotals when `Year Month` is BLANK. A `SELECTCOLUMNS` sort alias has no `table` or `dataType` and is not required as a key.
 - The default matches unique headers such as `Sales`, `[Sales]` or `Item[ID]` for a qualified key. For reordered tables, use exact names or zero-based positions, e.g. `["Month", { baseline: 2, highlight: "ID" }]`. Ambiguous or missing proven keys throw; use ordinal mapping if a connector renames them but preserves order. On selected outputs, e.g. `{ ordinal: 2, baseline: 3, highlight: "Amount" }`, `highlight` addresses the paired alias or the separate subset value.
 - For repeated headers on an order-preserving connector, set `connectorMapping: "ordinal"`. This requires complete analysis and the full rewritten width. The SDK translates prepared positions through **all** additions, including leading sort helpers, and uses final positions for pairs. Do not pre-shift `highlightOutputs`. Explicit connector mappings must agree with the final positions.
 

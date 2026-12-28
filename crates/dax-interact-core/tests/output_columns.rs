@@ -4,6 +4,127 @@ use common::*;
 use serde_json::{Value, json};
 
 #[test]
+fn named_bindings_use_prepared_identities_and_require_all_proven_keys() {
+    let dax = r#"EVALUATE SUMMARIZECOLUMNS('Account'[Key], 'Customers'[Key], "Sales", [Net sales EUR], "Ratio", DIVIDE([Net sales EUR], [Invoiced EUR]), "Constant", 1)"#;
+    let schema = schema_value();
+    let keys = json!([{"name":"key","ordinal":0},{"ordinal":1}]);
+    let selection = json!([{"name":"ratio","missing":null},{"ordinal":2,"missing":0}]);
+    let config = |keys: &Value, outputs: &Value| json!({"bindings":{"details":{"groupingKeys":keys,"highlightOutputs":outputs}}});
+    let valid = config(&keys, &selection);
+    let unbound = run_analyze(dax, None, Some(&schema));
+    assert_eq!(unbound["tier"], "Canonical");
+    assert_eq!(run_analyze(dax, Some(&valid), Some(&schema)), unbound);
+    for invalid in [
+        config(&json!([{"name":"Key"},{"ordinal":1}]), &selection),
+        config(&json!([{"ordinal":1}]), &selection),
+        config(
+            &json!([{"ordinal":0},{"ordinal":1},{"ordinal":0}]),
+            &selection,
+        ),
+        config(
+            &json!([{"ordinal":0},{"ordinal":1},{"name":"Sales"}]),
+            &selection,
+        ),
+        config(&keys, &json!([{"name":"Sales","ordinal":3}])),
+        config(&keys, &json!([{"name":"Sales"},{"ordinal":2}])),
+        config(&keys, &json!([{"name":"Key"}])),
+        config(&keys, &json!([{"ordinal":0}])),
+        config(&keys, &json!([{"name":"Constant"}])),
+    ] {
+        let analysis = run_analyze(dax, Some(&invalid), Some(&schema));
+        assert_eq!(analysis["tier"], "Incompatible", "{invalid}");
+        assert!(
+            analysis["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "DAXR2025_QUERY_BINDING"
+                    && d["message"].as_str().unwrap().contains("details"))
+        );
+    }
+    let rollup = r#"EVALUATE SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL('Trend Date'[Year Month], "Total", 'Trend Date'[Month Start], "Subtotal"), "Sales", [Net sales EUR])"#;
+    let outputs = json!([{"name":"Sales"}]);
+    for (keys, tier) in [
+        (
+            vec!["Year Month", "Month Start", "Total", "Subtotal"],
+            "Canonical",
+        ),
+        (vec!["Year Month", "Month Start", "Total"], "Incompatible"),
+        (vec!["Year Month", "Total", "Subtotal"], "Incompatible"),
+    ] {
+        let refs = Value::Array(keys.into_iter().map(|name| json!({"name":name})).collect());
+        let a = run_analyze(rollup, Some(&config(&refs, &outputs)), Some(&schema));
+        assert_eq!(a["tier"], tier, "{a}");
+    }
+}
+
+#[test]
+fn binding_keys_distinguish_unclassified_outputs_from_known_non_keys() {
+    let dax =
+        r#"EVALUATE SELECTCOLUMNS('Account', "ID", 'Account'[Key], "Sales", [Net sales EUR])"#;
+    let config = |name: &str| {
+        json!({"bindings":{"detail":{
+            "groupingKeys":[{"name":name}],"highlightOutputs":[{"name":"Sales"}]
+        }}})
+    };
+    fn binding_error(analysis: &Value) -> &str {
+        assert_eq!(analysis["tier"], "Incompatible");
+        diagnostics(analysis)
+            .iter()
+            .find(|d| d["code"] == "DAXR2025_QUERY_BINDING")
+            .unwrap()["message"]
+            .as_str()
+            .unwrap()
+    }
+    let unknown = run_analyze(dax, Some(&config("ID")), None);
+    assert_eq!(unknown["outputColumns"][0]["role"], "unknown");
+    let message = binding_error(&unknown);
+    assert!(
+        message.contains("ID") && message.contains("schema") && message.contains("classified"),
+        "{message}"
+    );
+
+    let schema = schema_value();
+    assert_eq!(
+        run_analyze(dax, Some(&config("ID")), Some(&schema))["tier"],
+        "Canonical"
+    );
+    let measure = run_analyze(dax, Some(&config("Sales")), Some(&schema));
+    assert!(binding_error(&measure).contains("not a grouping column"));
+}
+
+#[test]
+fn checked_in_outputs_detect_shape_and_lineage_drift_without_binding_intent() {
+    let dax = r#"EVALUATE SUMMARIZECOLUMNS('Account'[Key], "Sales", [Net sales EUR])"#;
+    let schema = schema_value();
+    let seed = run_analyze(dax, None, Some(&schema));
+    let config = json!({"expectedOutputs":seed["outputColumns"]});
+    assert_eq!(run_analyze(dax, Some(&config), Some(&schema)), seed);
+    for changed in [
+        dax.replace("'Account'[Key], ", ""),
+        dax.replace("Sales", "Revenue"),
+        dax.replace("[Net sales EUR]", "[Invoiced EUR]"),
+        dax.replace("[Net sales EUR]", "2 * [Net sales EUR]"),
+        dax.replace(
+            "[Net sales EUR]",
+            "[Net sales EUR], \"Other\", [Net quantity]",
+        ),
+        "EVALUATE 'Account'".into(),
+    ] {
+        let result = run_rewrite(&changed, &json!({"config":config}), Some(&schema));
+        assert_eq!(result["status"], "refused", "{changed}");
+        assert!(
+            result["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "DAXR2025_QUERY_BINDING"
+                    && d["message"].as_str().unwrap().contains("expectedOutputs"))
+        );
+    }
+}
+
+#[test]
 fn prepared_highlights_pair_only_selected_outputs_without_reranking() {
     let dax = r#"EVALUATE TOPN(5, SUMMARIZECOLUMNS('Account'[Key], "Sales", [Net sales EUR], "Ratio", DIVIDE([Net sales EUR], [Invoiced EUR]), "Other", [Net quantity]), [Sales], DESC) ORDER BY [Sales] DESC"#;
     let plan = run_prepare(dax, None, Some(&schema_value()));

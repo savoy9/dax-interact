@@ -39,7 +39,19 @@ export type Binding = { onEmpty?: "elide" | "useDefault" | "error" } & (
   | { kind: "filterTable" | "filterSlot"; column?: Field; columns?: readonly Field[]; default?: Predicate | Values }
   | { kind: "scalar"; column?: Field; default?: Scalar }
 );
-export interface QueryConfig { parameters?: Record<string, Binding> }
+/** A named use of prepared outputs, independent of parameter bindings and interaction routing. */
+export interface QueryBinding {
+  componentIds?: readonly string[];
+  groupingKeys: readonly OutputReference[];
+  highlightOutputs: readonly [HighlightSelection, ...HighlightSelection[]];
+}
+export type HighlightSelection = OutputReference & { missing?: 0 | null };
+export interface QueryConfig {
+  parameters?: Record<string, Binding>;
+  bindings?: Record<string, QueryBinding>;
+  /** Reviewed snapshot of a complete analysis.outputColumns, in order. */
+  expectedOutputs?: readonly OutputColumn[];
+}
 export interface BindingSuggestion {
   name: string;
   binding: { kind: "filterValues" | "scalar"; column: Field };

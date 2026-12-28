@@ -206,6 +206,123 @@ impl Plan {
         }
     }
 
+    fn output_index(&self, reference: &Value, grouping: bool) -> Result<usize, &'static str> {
+        let name = reference["name"].as_str();
+        let ordinal = reference.get("ordinal");
+        if name.is_none() && ordinal.is_none()
+            || name.is_some_and(|s| s.trim().is_empty() || s == "*")
+        {
+            return Err(if grouping {
+                "Expected an explicit grouping key name or ordinal."
+            } else {
+                "Expected an explicit highlight output name or ordinal."
+            });
+        }
+        let mut matches = self.highlight_outputs.iter().enumerate().filter(|(_, o)| {
+            name.is_none_or(|s| eq(s, &o.name))
+                && ordinal.is_none_or(|n| o.ordinal.is_some_and(|i| n == i))
+        });
+        let (index, _) = matches.next().ok_or(if grouping {
+            "Grouping key not found."
+        } else {
+            "Highlight output not found."
+        })?;
+        if matches.next().is_some() {
+            return Err(if grouping {
+                "Ambiguous grouping key name."
+            } else {
+                "Ambiguous highlight output name."
+            });
+        }
+        Ok(index)
+    }
+
+    fn binding_keys(&self, refs: &Value, columns: &[Value]) -> Result<(), String> {
+        let mut keys = HashSet::new();
+        for reference in list(refs) {
+            let index = self
+                .output_index(reference, true)
+                .map_err(|e| format!("{reference}: {e}"))?;
+            if !keys.insert(index) {
+                return Err(format!("Repeated grouping key {reference}."));
+            }
+            match columns[index]["role"].as_str() {
+                Some("column" | "groupingKey" | "rollupFlag" | "sortHelper") => {}
+                Some("unknown") => {
+                    return Err(format!(
+                        "Cannot determine the role of grouping key {reference}. Supply a model schema or use a projection with classified keys."
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "{reference} is not a grouping column or rollup flag."
+                    ));
+                }
+            }
+        }
+        for (index, column) in columns.iter().enumerate() {
+            if (matches!(column["role"].as_str(), Some("groupingKey" | "rollupFlag"))
+                || column["isGroupingKey"] == true)
+                && !keys.contains(&index)
+            {
+                return Err(format!(
+                    "Missing grouping key {} at output index {index}.",
+                    column["name"]
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_outputs(&mut self, config: &Value, columns: &[Value], complete: bool) {
+        let node = self.evaluate.unwrap_or(self.ast.root());
+        if let Some(bindings) = config["bindings"].as_object() {
+            for (id, binding) in bindings {
+                let result = self
+                    .binding_keys(&binding["groupingKeys"], columns)
+                    .and_then(|()| {
+                        self.select_highlights(&binding["highlightOutputs"])
+                            .map_err(|e| {
+                                format!(
+                                    "highlightOutputs {}: {}",
+                                    binding["highlightOutputs"], e.message
+                                )
+                            })
+                    });
+                if let Err(error) = result {
+                    self.diagnostic(
+                        "DAXR2025_QUERY_BINDING",
+                        &format!("Binding '{id}': {error}"),
+                        "Include all grouping keys and flags. Select distinct recalculable outputs; use ordinals for duplicate names.",
+                        node, "error",
+                    );
+                }
+            }
+        }
+        if let Some(expected) = config["expectedOutputs"].as_array() {
+            let difference = if !complete {
+                Some("Cannot verify expectedOutputs against an incomplete projection.".to_owned())
+            } else {
+                (0..expected.len().max(columns.len()))
+                    .find(|&i| expected.get(i) != columns.get(i))
+                    .map(|i| {
+                        format!(
+                            "expectedOutputs[{i}] differs: expected {}, found {}.",
+                            expected.get(i).unwrap_or(&Value::Null),
+                            columns.get(i).unwrap_or(&Value::Null)
+                        )
+                    })
+            };
+            if let Some(message) = difference {
+                self.diagnostic(
+                    "DAXR2025_QUERY_BINDING", &message,
+                    "Compare outputColumns with the checked-in contract. Restore the projection or review and explicitly update expectedOutputs.",
+                    node, "error",
+                );
+            }
+        }
+    }
+
     pub(crate) fn select_highlights(
         &self,
         refs: &Value,
@@ -223,25 +340,8 @@ impl Plan {
         let mut pairs = Vec::new();
         let mut aliases = HashSet::new();
         for reference in list(refs) {
-            let name = reference["name"].as_str();
-            let ordinal = reference.get("ordinal");
-            if name.is_none() && ordinal.is_none()
-                || name.is_some_and(|s| s.trim().is_empty() || s == "*")
-            {
-                return Err(invalid(
-                    "Expected an explicit highlight output name or ordinal.",
-                ));
-            }
-            let mut matches = self.highlight_outputs.iter().enumerate().filter(|(_, o)| {
-                name.is_none_or(|s| eq(s, &o.name))
-                    && ordinal.is_none_or(|n| o.ordinal.is_some_and(|i| n == i))
-            });
-            let Some((index, output)) = matches.next() else {
-                return Err(invalid("Highlight output not found."));
-            };
-            if matches.next().is_some() {
-                return Err(invalid("Ambiguous highlight output name."));
-            }
+            let index = self.output_index(reference, false).map_err(invalid)?;
+            let output = &self.highlight_outputs[index];
             if !selected.insert(index) {
                 return Err(invalid("Repeated highlight output."));
             }

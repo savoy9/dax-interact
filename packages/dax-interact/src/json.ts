@@ -1,4 +1,5 @@
-import type { Binding, Field, InteractionRequest, ModelSchema, Predicate, QueryConfig, Scalar, SlicerOptions, Values } from "./contracts.js";
+import type { Binding, Field, HighlightSelection, InteractionRequest, ModelSchema, OutputColumn, OutputLineage, OutputReference,
+  OutputSource, Predicate, QueryBinding, QueryConfig, Scalar, SlicerOptions, Values } from "./contracts.js";
 
 // JSON.stringify would otherwise silently turn non-finite numbers into DAX blanks.
 function finiteNumbers(_key: string, value: unknown) {
@@ -25,6 +26,8 @@ export function schemaJson(s: ModelSchema) {
 }
 
 // Read by index into a plain array: subclasses can override both iteration and toJSON.
+export function copy<T, U>(input: readonly [T, ...T[]], project: (item: T) => U): [U, ...U[]];
+export function copy<T, U>(input: readonly T[], project: (item: T) => U): U[];
 export function copy<T, U>(input: readonly T[], project: (item: T) => U): U[] {
   if (!Array.isArray(input)) throw new TypeError("Expected an array.");
   const result: U[] = [];
@@ -117,14 +120,14 @@ function bindingDefault(b: Binding, width: number) {
 }
 
 type ConfigMode = "runtime" | "analysis" | "inspection";
-function binding(b: Binding, mode: ConfigMode) {
+function binding(b: Binding, mode: "runtime" | "analysis") {
   const column = b.column == null ? undefined : field(b.column);
   const columns = "columns" in b ? optional(b.columns, field) : undefined;
   const common = { kind: b.kind, onEmpty: b.onEmpty, column, columns };
   // Analysis must see incomplete bindings so Core can locate diagnostics in the DAX.
   if (mode !== "runtime") {
     const input = b.default;
-    return { ...common, default: input === undefined ? undefined : value(input, mode !== "inspection") };
+    return { ...common, default: input === undefined ? undefined : value(input) };
   }
   if (column) checkField(column);
   columns?.forEach(checkField);
@@ -132,9 +135,102 @@ function binding(b: Binding, mode: ConfigMode) {
   return { ...common, default: bindingDefault(b, width) };
 }
 
-function projectConfig({ parameters }: QueryConfig, mode: ConfigMode): QueryConfig {
-  return { parameters: parameters &&
-    Object.fromEntries(Object.entries(parameters).map(([name, b]) => [name, binding(b, mode) as Binding])) };
+function outputReference({ name, ordinal }: OutputReference): OutputReference {
+  if (name !== undefined && typeof name !== "string") throw new TypeError("Expected an output name string.");
+  if (ordinal !== undefined && !Number.isSafeInteger(ordinal)) throw new TypeError("Expected an integer output ordinal.");
+  if (name !== undefined) return { name, ordinal };
+  if (ordinal !== undefined) return { ordinal };
+  throw new TypeError("Expected an output name or ordinal.");
+}
+
+// A malformed object in a scalar slot has no contract fields to expose to inspection.
+function inspectedScalar<T>(input: T) {
+  return input !== null && typeof input === "object" ? {} : input;
+}
+
+function inspectedReference(ref: OutputReference) {
+  if (!ref || typeof ref !== "object") return ref;
+  return { name: inspectedScalar(ref.name), ordinal: inspectedScalar(ref.ordinal) };
+}
+
+function projectConfig({ parameters, bindings, expectedOutputs }: QueryConfig, mode: ConfigMode) {
+  const validate = mode !== "inspection";
+  // Retain malformed values at their own position, never fall back to enclosing host objects.
+  function project<T, U>(input: T, convert: (value: T) => U) {
+    if (!validate && (input === null || typeof input !== "object")) return input;
+    return convert(input);
+  }
+  function list<T, U>(input: readonly T[], convert: (value: T) => U) {
+    if (!validate && !Array.isArray(input)) return inspectedScalar(input);
+    return copy(input, item => project(item, convert));
+  }
+  function text(value: string | undefined) {
+    if (validate && value !== undefined && typeof value !== "string") throw new TypeError("Expected a string.");
+    return validate ? value : inspectedScalar(value);
+  }
+  const reference = (ref: OutputReference) => validate ? outputReference(ref) : inspectedReference(ref);
+  function selection(ref: HighlightSelection) {
+    const { missing } = ref;
+    if (validate && missing !== undefined && missing !== null && missing !== 0)
+      throw new TypeError("Missing replacement must be null or 0.");
+    return { ...reference(ref), missing: validate ? missing : inspectedScalar(missing) };
+  }
+  function queryBinding({ componentIds, groupingKeys, highlightOutputs }: QueryBinding) {
+    return {
+      componentIds: componentIds === undefined ? undefined : list(componentIds, text),
+      groupingKeys: list(groupingKeys, reference),
+      highlightOutputs: list(highlightOutputs, selection),
+    };
+  }
+  function outputSource({ kind, table, name }: OutputSource) {
+    return { kind: text(kind), table: text(table), name: text(name) };
+  }
+  function outputLineage(lineage: OutputLineage) {
+    const { kind } = lineage;
+    switch (kind) {
+      case "direct": return { kind, source: project(lineage.source, outputSource) };
+      case "derived": return { kind, dependencies: list(lineage.dependencies, outputSource) };
+      case "unknown": return { kind };
+      default:
+        if (!validate) return { kind: inspectedScalar(kind) };
+        throw new TypeError("Unknown output lineage kind.");
+    }
+  }
+  function expectedOutput({ ordinal, name, table, role, isGroupingKey, dataType, lineage }: OutputColumn) {
+    if (validate && ordinal === null)
+      throw new TypeError("expectedOutputs cannot contain a null ordinal. Copy outputColumns from a complete analysis (outputColumnsComplete: true).");
+    if (validate && !Number.isSafeInteger(ordinal)) throw new TypeError("Expected an integer output ordinal.");
+    if (validate && isGroupingKey !== undefined && typeof isGroupingKey !== "boolean")
+      throw new TypeError("Expected a boolean isGroupingKey.");
+    return { ordinal: validate ? ordinal : inspectedScalar(ordinal), name: text(name), table: text(table),
+      role: text(role), isGroupingKey: validate ? isGroupingKey : inspectedScalar(isGroupingKey),
+      dataType: text(dataType), lineage: project(lineage, outputLineage) };
+  }
+  function parameter(b: Binding) {
+    if (mode !== "inspection") return binding(b, mode);
+    const { kind, onEmpty, column, default: input } = b;
+    const columns = "columns" in b ? b.columns : undefined;
+    const common = { kind: inspectedScalar(kind), onEmpty: inspectedScalar(onEmpty),
+      column: column === undefined ? undefined : project(column, field),
+      columns: columns === undefined ? undefined : list(columns, field) };
+    try { return { ...common, default: input === undefined ? undefined : value(input, false) }; }
+    catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      return { ...common, default: input };
+    }
+  }
+  return {
+    bindings: bindings === undefined ? undefined : project(bindings, entries => {
+      if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
+        if (!validate) return inspectedScalar(entries);
+        throw new TypeError("Expected a bindings object.");
+      }
+      return Object.fromEntries(Object.entries(entries).map(([id, b]) => [id, project(b, queryBinding)]));
+    }),
+    expectedOutputs: expectedOutputs === undefined ? undefined : list(expectedOutputs, expectedOutput),
+    parameters: parameters && Object.fromEntries(Object.entries(parameters).map(([name, b]) =>
+      [name, project(b, parameter)])),
+  };
 }
 
 export function configJson(config: QueryConfig, runtime = false) {
@@ -161,16 +257,12 @@ export function slicerJson(o: SlicerOptions, request: InteractionRequest) {
   }, finiteNumbers);
 }
 
-function projectRequest(r: InteractionRequest, explain: boolean | undefined, validate = true): InteractionRequest {
+function projectRequest(r: InteractionRequest, explain: boolean | undefined, validate = true) {
   const filter = validate ? predicate : (p: Predicate) => predicate(p, false);
   return {
     explain,
     filters: optional(r.filters, filter), highlights: optional(r.highlights, filter),
-    highlightOutputs: optional(r.highlightOutputs, ({ name, ordinal }) => {
-      if (name !== undefined) return { name, ordinal };
-      if (ordinal !== undefined) return { ordinal };
-      throw new TypeError("Expected a highlight output name or ordinal.");
-    }),
+    highlightOutputs: optional(r.highlightOutputs, ref => validate ? outputReference(ref) : inspectedReference(ref)),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
     orderBy: optional(r.orderBy, key => ({ direction: key.direction,
       ...(key.alias !== undefined ? { alias: key.alias } : { column: field(key.column) }) })),
@@ -205,17 +297,16 @@ function plainData(value: unknown, seen = new WeakMap<object, object>()): unknow
 }
 
 export function refusedInput(request: InteractionRequest, query: QueryConfig): { input: InteractionRequest } & QueryConfig {
-  let input: InteractionRequest, parameters: QueryConfig["parameters"];
+  let input: InteractionRequest | ReturnType<typeof projectRequest>;
   try {
     input = projectRequest(request, request.explain, false);
-    if (request.config) input.config = projectConfig(request.config, "inspection");
-    parameters = projectConfig(query, "inspection").parameters;
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
     // Malformed JavaScript inputs (e.g. an unknown predicate) can fail projection itself.
-    const { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters: values, config } = request;
-    input = { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters: values, config };
-    parameters = query.parameters;
+    const { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters } = request;
+    input = { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters };
   }
-  return structuredClone(plainData({ input, parameters })) as { input: InteractionRequest } & QueryConfig;
+  const config = request.config && projectConfig(request.config, "inspection");
+  const snapshot = plainData({ input: { ...input, config }, ...projectConfig(query, "inspection") });
+  return structuredClone(snapshot) as { input: InteractionRequest } & QueryConfig;
 }
