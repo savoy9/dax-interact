@@ -65,7 +65,7 @@ For a mechanical restack, run `git range-diff oldBase..oldHead newBase..newHead`
 
 ## Factory repairs
 
-On `factory` PRs, automatically investigate new findings and repair reproducible, in-scope defects unless an explicit stop applies. A finding blocks review only if it demonstrates a defect, regression or unmet acceptance criterion. Deduplicate nonblocking concerns by root cause. Reply to each thread with evidence and a disposition (fixed, duplicate, deferred or not applicable), linking duplicates to the original. Resolve threads when addressed and authorized; all mandatory gates still apply.
+On `factory` PRs, automatically investigate new findings and repair reproducible, in-scope defects unless an explicit stop applies. A finding blocks review only if it demonstrates a defect, regression or unmet acceptance criterion. For each actionable nonblocking root cause, search open and closed GitHub issues, reuse a matching issue or file one scoped follow-up, and link that issue in each related thread's disposition. Reply to each thread with evidence and a disposition (fixed, duplicate, deferred or not applicable), linking duplicates to the original. Resolve threads when addressed and authorized; all mandatory gates still apply.
 
 Batch fixes locally. Validate the settled batch, push it once, then sync affected dependents once in bottom-up order. Each new head follows the [CI and independent review](#ci-and-independent-review) rules.
 
