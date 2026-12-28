@@ -5,9 +5,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DaxClient } from "dax-interact";
+import { DaxClient, normalizeHighlightResult } from "dax-interact";
 import { daxPlugin, resolveProject } from "dax-interact/build";
-import { path, read, schema } from "./fixtures.mjs";
+import { path, read, request, schema } from "./fixtures.mjs";
 
 function cli(status, ...args) {
   const child = spawnSync(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), ...args],
@@ -39,7 +39,9 @@ test("prepared output identity matches a synthetic connector result and both JSO
   assert.equal(analysis.outputColumns[1].dataType, "Currency");
   assert.equal(analysis.outputColumns[2].lineage.kind, "derived");
   const { addedOutputColumns } = await plan.rewrite(request);
-  assert.deepEqual(addedOutputColumns, [{ ordinal: 0, table: "Trend Date", name: "Month Start", role: "sortHelper" }]);
+  assert.deepEqual(addedOutputColumns, [
+    { ordinal: 0, table: "Trend Date", name: "Month Start", role: "sortHelper", dataType: "DateTime" },
+  ]);
   assert.equal((await plan.rewrite()).addedOutputColumns, undefined);
   plan.release();
   for (const [command, extra] of [["check", []], ["rewrite", ["--request", input]]]) {
@@ -71,6 +73,74 @@ function projectCheck(cwd, status, ...args) {
   }
   return status === 2 ? node.stderr : JSON.parse(node.stdout);
 }
+
+test("project resolution preserves explicit empty bindings on clear", async t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-empty-bindings-"));
+  const client = new DaxClient();
+  t.after(() => { client.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const dax = "EVALUATE ROW(";
+  const settings = { bindings: {} };
+  writeFileSync(join(root, "dax-interact.config.json"), JSON.stringify({ queries: { "bound.dax": settings } }));
+  for (const file of ["bound.dax", "plain.dax"]) writeFileSync(join(root, file), dax);
+  const [bound, plain] = await resolveProject(root);
+  assert.equal(plain.config, undefined);
+  const direct = await client.rewrite({ dax, ...settings });
+  assert.equal(direct.status, "refused");
+  const resolved = bound.config && JSON.parse(bound.config);
+  assert.equal((await client.rewrite({ dax, ...resolved })).status, direct.status);
+  assert.deepEqual(resolved, settings);
+});
+
+test("named uses share a template and consumer without inferring routing or overwriting expectations", async t => {
+  const root = mkdtempSync(join(tmpdir(), "dax-bindings-"));
+  const client = new DaxClient({ schema });
+  t.after(() => { client.dispose(); rmSync(root, { recursive: true, force: true }); });
+  const dax = `EVALUATE SELECTCOLUMNS('Account', "ID", 'Account'[Key], "Type", 'Account'[Account Type],
+    "Sales", [Net sales EUR], "Ratio", DIVIDE([Net sales EUR], [Invoiced EUR]))`;
+  const file = join(root, "detail.dax"), config = join(root, "dax-interact.config.json");
+  const bindings = {
+    amounts: { componentIds: ["summary", "detail"], groupingKeys: [{ name: "ID" }], highlightOutputs: [{ name: "Sales" }] },
+    rates: { groupingKeys: [{ ordinal: 0 }, { name: "type" }], highlightOutputs: [{ ordinal: 3, missing: 0 }] },
+  };
+  const total = { componentIds: ["summary"], groupingKeys: [], highlightOutputs: [{ name: "Total" }] };
+  const seed = await client.analyzeQuery(dax);
+  const settings = { bindings, expectedOutputs: seed.outputColumns };
+  const raw = JSON.stringify({ schema: "schema.json", queries: {
+    "detail.dax": settings, "total.dax": { bindings: { grandTotal: total } },
+  } });
+  writeFileSync(config, raw);
+  writeFileSync(join(root, "schema.json"), JSON.stringify(schema));
+  writeFileSync(file, dax);
+  writeFileSync(join(root, "total.dax"), 'EVALUATE ROW("Total", [Net sales EUR])');
+  writeFileSync(join(root, "filter.dax"), dax);
+  const [detail, filter, totals] = await resolveProject(root);
+  assert.deepEqual(JSON.parse(detail.config), settings);
+  assert.equal(filter.config, undefined);
+  assert.deepEqual(JSON.parse(totals.config), { bindings: { grandTotal: total } });
+  assert.deepEqual(projectCheck(root, 0)[0].analysis, seed);
+  const plan = await client.prepare({ dax, ...settings });
+  assert.deepEqual(plan.analysis, seed);
+  assert.equal((await plan.rewrite({ highlights: request.filters })).status, "refused");
+  const table = { columns: seed.outputColumns, rows: [[1, "A", 20, 2]] };
+  for (const [use, expected] of [[bindings.amounts, [1, "A", null, 2]], [bindings.rates, [1, "A", 20, 0]]]) {
+    const { groupingKeys, highlightOutputs } = use;
+    const result = await plan.rewrite({ highlights: request.filters, highlightOutputs, highlightMode: "dualQuery" });
+    assert.equal(result.dax, dax);
+    const aligned = normalizeHighlightResult({ analysis: plan.analysis, groupingKeys, highlightOutputs,
+      appliedStrategy: result.appliedStrategy, table, highlightTable: { ...table, rows: [] } });
+    assert.deepEqual(aligned.highlighted.rows, [expected]);
+  }
+  plan.release();
+  const changed = dax.replace('"Ratio"', '"Rate"');
+  writeFileSync(file, changed);
+  const mismatch = projectCheck(root, 1, "detail.dax")[0].analysis;
+  assert.match(mismatch.diagnostics.find(d => d.code === "DAXR2025_QUERY_BINDING").message, /expectedOutputs\[3\]/);
+  assert.deepEqual(await client.analyzeQuery({ dax: changed, ...settings }), mismatch);
+  assert.equal((await client.rewrite({ dax: changed, defaultDax: dax, ...settings })).status, "refused");
+  assert.equal((await client.rewrite(changed, { config: settings })).status, "refused");
+  assert.equal(readFileSync(config, "utf8"), raw);
+  assert.equal(readFileSync(file, "utf8"), changed);
+});
 
 test("init produces repeatable, unassigned projects in both CLIs", async t => {
   const root = mkdtempSync(join(tmpdir(), "dax-init-"));

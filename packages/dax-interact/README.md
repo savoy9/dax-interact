@@ -99,9 +99,9 @@ if (explanation) {
 
 Share **only `explanation`**, not the result, diagnostics or applied strategy. Decisions use stable `code` values and structural `role`s, with one-based `span.line` and `span.col` and a UTF-16 `length` in the original template. `binding.filter` marks a consumed parameter; `filter.evaluation`, `filter.reachable`, `filter.syntax`, `filter.intersect`, `filter.rank` and `filter.hint` identify actual placements. `output` distinguishes `dax` from `highlightDax`. Highlight choices carry `highlightMode`, including `DAXR3012_HIGHLIGHT_FALLBACK`. Read `reason` for guidance, not as a machine identifier. A reset is a possible context change, not a prediction of results. On refusal, earlier decisions describe attempted work only; `DAXR2004_AMBIGUOUS_FILTER_TARGET` explains how to disambiguate. A cold bypass has no planner decisions. Input errors before planning may have no explanation.
 
-Required (`onEmpty: "error"`) bindings and unresolved placeholders in `defaultDax` always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
+Required (`onEmpty: "error"`) bindings, unresolved placeholders in `defaultDax`, named query bindings and expected output contracts always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
 
-`fromFabric(fields, selection)` also accepts a single `SemanticSelection`. Multiple selections in a contribution are ORed, predicates within a selection are ANDed, and separate sources intersect. Positive exact selections use identity keys and preserve tuple correlations. Other same-table alternatives use `anyOf`; an active empty Fabric set matches no rows, unlike a cleared source. Top N retains the incoming ranking scope and an ascending entity tie-breaker. Pass normalized model dates or timezone-free timestamps with up to millisecond precision. `singleQuery` emits paired `__hl_` measures; for `dualQuery` execute `highlightDax` separately.
+`fromFabric(fields, selection)` also accepts a single `SemanticSelection`. Multiple selections in a contribution are ORed, predicates within a selection are ANDed, and separate sources intersect. Positive exact selections use identity keys and preserve tuple correlations. Other same-table alternatives use `anyOf`; an active empty Fabric set matches no rows, unlike a cleared source. Top N retains the incoming ranking scope and an ascending entity tie-breaker. Pass normalized model dates or timezone-free timestamps with up to millisecond precision. For active highlights, [supply the target's output selection](#cross-highlight-results) alongside the predicates returned by `fromFabric`.
 
 The connector returns `{table}` with row objects, `{rows}` or `{columns: [{name}], rows: [...]}` for positional rows. Supply one cell per declared column, including on object rows, using `null` for allowed blanks. Return complete `INFO.VIEW` results or reject the request: the SDK cannot distinguish unmarked omissions from legitimate schema removals.
 
@@ -295,37 +295,84 @@ Omitted effects mean `none`. Sources with no fields or no enabled targets produc
 
 Storage is caller-owned. Save `JSON.stringify(plan)` at any path and pass the parsed object back to `expandVerificationPlan`. Keep plans and logical mapping documents apart from reviewed probes and sensitive captures. For a split layout, store `{ version, interactions }` and `scenarios` separately and reassemble with `{ ...header, scenarios }`; a private bundle can instead contain `{ plan, probes }`. Don't serialize `getCase` results or resolved states into public reports: they contain selections. The plan and coverage contain IDs, effects, steps and any public exclusion reasons, not probe values or observed rows.
 
+## Named query bindings
+
+`InteractiveQuery` and `QueryConfig` accept the same `bindings` and optional `expectedOutputs` as an [exact project query](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#named-query-bindings). A binding names a use of prepared output, not an `@` parameter or routing rule. `componentIds` are optional associations, never inferred from binding IDs. No project or binding is required for filter-only use.
+
+```ts
+const query = defineInteractiveQuery({
+  dax: `EVALUATE SUMMARIZECOLUMNS('Account'[Key], "Sales", [Net sales EUR], "Twice", 2 * [Net sales EUR])`,
+  bindings: {
+    amounts: { componentIds: ["summary"], groupingKeys: [{ name: "Key" }], highlightOutputs: [{ name: "Sales" }] },
+    doubled: { groupingKeys: [{ ordinal: 0 }], highlightOutputs: [{ name: "Twice", missing: 0 }] },
+  },
+});
+const prepared = await client.prepare(query);
+const { groupingKeys, highlightOutputs } = query.bindings.doubled;
+const result = await prepared.rewrite({ ...fromFabric(fields, state), highlightOutputs });
+// Pass groupingKeys and highlightOutputs to normalizeHighlightResult after execution.
+```
+
+Preparation checks every binding. Choose one explicitly per use; the SDK maps prepared key references through added columns when using `connectorMapping: "ordinal"`. For grouping keys, `name` or `ordinal` takes precedence over any `baseline` and `highlight` metadata. Use `{ baseline, highlight }` alone for an explicit connector mapping.
+
+To pin the full ordered projection, review and save `analysis.outputColumns` as `expectedOutputs` only when `analysis.outputColumnsComplete` is `true`. A null ordinal is valid in incomplete analysis but not in a pinned snapshot. Compare the snapshot on subsequent preparations, not by regenerating it on each load. Inspect `analysis.diagnostics` for `DAXR2025_QUERY_BINDING`; incompatible plans refuse rewrites.
+
 ## Cross-highlight results
 
-Use `normalizeHighlightResult` in a highlight-capable Interaction Manager target loader after a successful rewrite. Pass the **applied** strategy, not the requested `auto`. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column. Use exact connector column names, including brackets when present.
+**Breaking change:** choose the outputs to recalculate on each active highlight, including an active empty Fabric set. `fromFabric` supplies predicates, not this choice. Clearing the highlight needs no selection.
+
+```ts
+const highlightOutputs = [{ name: "Sales" }, { name: "Units", missing: 0 }] as const;
+const result = await prepared.rewrite({
+  ...fromFabric(fields, state),
+  highlightOutputs,
+});
+```
+
+Use `prepared.analysis.outputColumns` names, not connector headers. Use `{ ordinal: 2 }` or `{ name: "Sales", ordinal: 2 }` to disambiguate duplicates by zero-based prepared position. Missing, empty, ambiguous, repeated, wildcard and unsupported selections are refused. `singleQuery` appends only the selected measures or recalculable expressions (including ratios). Read each `role: "highlight"` entry in `result.addedOutputColumns` for its generated `name`, final `ordinal` and original `baseline` identity. `dualQuery` and `highlightOnly` retain every original output. `auto` chooses the strategy; forcing unsafe pairing refuses rather than returning partial pairs.
+
+Key-only and whole-table queries without a selectable calculation cannot highlight. Duplicate extension aliases are invalid DAX; ordinals do not make them valid. For incomplete shapes, use a unique published name, not a guessed position.
+
+Use `normalizeHighlightResult` after a successful rewrite. Pass the same selection, the Prepared Query's analysis and the **applied** strategy, not the requested `auto`. Only `name` and `ordinal` go to the engine; `missing` and connector mappings are for normalization. The host executes the DAX and owns any cached baseline. Each table has `columns: [{ name, ...metadata }]` and positional `rows` with one cell per column.
 
 ```ts
 import { normalizeHighlightResult } from "dax-interact";
 
 // Inside the loader, after checking result.status !== "refused":
-const { all, highlighted, matched } = normalizeHighlightResult({
+const { all, highlighted, matched, extraSubsetRows } = normalizeHighlightResult({
+  analysis: prepared.analysis,
+  highlightOutputs,
   appliedStrategy: result.appliedStrategy,
+  addedOutputColumns: result.addedOutputColumns,
   table: (await connector.executeQuery({ query: result.dax })).table,
   highlightTable: result.highlightDax === undefined ? undefined
     : (await connector.executeQuery({ query: result.highlightDax })).table,
-  groupingKeys: ["Month", "ProductID"], // include hidden IDs, not just display labels
-  measures: [
-    { name: "Sales", paired: "__hl_Sales", highlight: "Sales", missing: null },
-    { name: "Units", missing: 0 },
-  ],
   cachedBaseline,     // { id, table } saved by the host
   expectedBaselineId, // independent ID for the baseline this load needs
 });
 return { all, highlighted }; // Interaction Manager target data; already aligned
 ```
 
-`all` is the baseline without paired projections. `highlighted` has the same columns, metadata, row order and non-measure values, with mapped measures replaced. Return the pair directly, without a second `createHighlightData` pass. The adapter does not rescale or replace the baseline. `matched` is `null` when there is no highlight (`highlighted === all`); otherwise it has one boolean per baseline row. An active empty subset yields all `false`. Only absent groups use each measure's `missing` value (`null` by default or `0`); matched BLANKs (`null`) and numeric zeroes are preserved.
+`all` is the baseline without the actual `role: "highlight"` projections. `highlighted` has the same columns, metadata and row order. Only selected values change: unselected measures, authored `__hl_` columns and sort helpers retain their baseline values. Return the pair directly, without a second `createHighlightData` pass. TypeScript infers metadata from the baseline (`cachedBaseline.table` for `highlightOnly`, otherwise `table`).
 
-TypeScript infers table metadata such as `all.caption` and `highlighted.caption` from the baseline (`cachedBaseline.table` for `highlightOnly`, otherwise `table`), not from the subset.
+`matched` is `null` on a clear (`highlighted === all`). During an active highlight each baseline row has an entry: `true` for present, `false` for absent, `null` for unknown. **Only absent groups** use the selected output's `missing` replacement (`null` by default or `0`). Returned BLANKs and zeroes are preserved.
 
-- `singleQuery`: map every paired alias. By default `paired` prefixes the measure name with `__hl_` inside any connector brackets (`[Sales]` becomes `[__hl_Sales]`). Declared grouping keys and baseline measures can themselves start with `__hl_`. A paired row is present by default: all-BLANK measures alone cannot prove absence. If the host knows membership, supply `pairedPresence: boolean[]` in result order, or use a separate subset when membership matters.
+- `singleQuery`: the SDK matches each pair's `baseline` identity to the selection. Without independent `pairedPresence: boolean[]` in result order, **every** row has unknown membership (`null`) and keeps its paired values. Even a non-BLANK result such as `COALESCE([Sales], 0)` can come from an excluded group. Use a separate subset if you need membership and lack that evidence.
 - `dualQuery`: pass the `highlightDax` result as `highlightTable`. `highlightOnly`: `table` itself is the subset; supply a cached baseline with a nonempty `id` matching `expectedBaselineId`. Scope that ID to the query, model/data version, permissions, parameters, filters, sort and page, excluding the highlight. Do not use the rewrite's cursor `stateHash` as a baseline identity.
-- Separate results use `highlight` (default `name`) for the subset measure column and match the full ordered `groupingKeys` tuple by value and type (strings, finite numbers, booleans and `null`). Use `[]` for a single-row KPI. Subset-only groups are ignored. Duplicate keys, ambiguous mappings, missing columns, malformed rows and stale identities throw errors.
+- Separate results match the full grouping tuple by value and type (strings, safe integers, finite fractions, booleans and `null`). An active empty subset yields all `false`. Subset-only groups never extend the baseline; `extraSubsetRows` reports their zero-based subset indices.
+
+**Keys and connector mappings**
+
+- Unsafe integer grouping keys throw. For Int64 IDs outside JavaScript's safe integer range, have the connector return exact strings in both tables. Converting a rounded number to a string cannot recover the original ID.
+- For keys identified as `Currency` by prepared outputs or rewrite-added grouping columns, both tables reject numbers whose four-decimal ticks exceed the safe integer range or collide with an adjacent tick. Return exact, consistently formatted strings in both tables for those keys. When a key's type is unknown or cannot be mapped, the connector is responsible for preserving precision.
+- The SDK infers keys only when `analysis.groupingKeysComplete` is `true`. `outputColumnsComplete` alone proves column positions, not row identity. For example, `SELECTCOLUMNS` can drop a hidden ID even when each ranked result has just one row. Supply `groupingKeys` explicitly when identity is unproven. If the connector cannot return a stable identity, expose it in the query. Use `groupingKeys: []` only to assert a single-row KPI. Duplicate identities in either table throw.
+- Inferred keys include authored grouping columns even when their role is `sortHelper`. Overrides must pair every proven `groupingKey` (including hidden IDs) and `rollupFlag` with its counterpart in the subset. Include original `sortHelper` outputs unless `isGroupingKey` is `false`.
+- Pass `result.addedOutputColumns` even for separate queries. When `outputColumnsComplete` is `true`, both name and ordinal mapping require each table to contain exactly the prepared columns plus the reported additions. A width mismatch throws before matching rows, even with explicit keys.
+- A `sortHelper` with a `table` in `addedOutputColumns` is a grouping column added by `SUMMARIZECOLUMNS`. The SDK includes it automatically for inferred keys and nonempty lists of prepared `{ name }` or `{ ordinal }` references. If any key uses a connector header, position or `{ baseline, highlight }` mapping, include the helper explicitly. Its optional `dataType` comes from the backing model column when known. For example, `Month Start` can distinguish subtotals when `Year Month` is BLANK. A `SELECTCOLUMNS` sort alias has no `table` or `dataType` and is not required as a key.
+- The default matches unique headers such as `Sales`, `[Sales]` or `Item[ID]` for a qualified key. For reordered tables, use exact names or zero-based positions, e.g. `["Month", { baseline: 2, highlight: "ID" }]`. Ambiguous or missing proven keys throw; use ordinal mapping if a connector renames them but preserves order. On selected outputs, e.g. `{ ordinal: 2, baseline: 3, highlight: "Amount" }`, `highlight` addresses the paired alias or the separate subset value.
+- For repeated headers on an order-preserving connector, set `connectorMapping: "ordinal"`. This requires complete analysis and the full rewritten width. The SDK translates prepared positions through **all** additions, including leading sort helpers, and uses final positions for pairs. Do not pre-shift `highlightOutputs`. Explicit connector mappings must agree with the final positions.
+
+Calls without `analysis` retain the legacy `groupingKeys` and `measures` interface: unique headers, `paired` defaulting to a `__hl_` prefix inside connector brackets, and paired rows considered present unless `pairedPresence` says otherwise. Use the analysis-aware interface for selected outputs and unknown membership.
 
 ## Suggest bindings at authoring time
 

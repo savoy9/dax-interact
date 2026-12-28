@@ -22,8 +22,11 @@ interface Registration {
 function template(query: Query): InteractiveQuery {
   return typeof query === "string" ? { dax: query } : query;
 }
+function hasConfig(query: QueryConfig) {
+  return !!query.parameters || query.bindings !== undefined || query.expectedOutputs !== undefined;
+}
 function config(query: QueryConfig, runtime = false) {
-  return query.parameters ? project(() => configJson(query, runtime)) : null;
+  return hasConfig(query) ? project(() => configJson(query, runtime)) : null;
 }
 
 function project(serialize: () => string) {
@@ -154,10 +157,10 @@ function inspection(query: InteractiveQuery, request: InteractionRequest, result
     let input: InteractionRequest;
     if (json === undefined && result.status === "refused") {
       // SDK refusals can include values (e.g. NaN) that cannot cross the JSON boundary.
-      const projected = refusedInput(request, query);
-      input = projected.input;
-      if (projected.parameters) original.parameters = projected.parameters;
-      else if (entry?.settings && !request.config) original.parameters = JSON.parse(entry.settings).parameters;
+      const { input: refused, ...projected } = refusedInput(request, query);
+      input = refused;
+      if (entry?.settings && !request.config) Object.assign(original, JSON.parse(entry.settings));
+      else if (hasConfig(projected)) Object.assign(original, projected);
     } else {
       // Reuse projected inputs rather than cloning host methods or reactive proxies.
       input = JSON.parse(json ?? requestJson(request));
@@ -165,7 +168,7 @@ function inspection(query: InteractiveQuery, request: InteractionRequest, result
       else input.explain = request.explain;
       const settings = entry ? entry.settings : config(request.config ?? query, true);
       if (request.config) input.config = settings ? JSON.parse(settings) : {};
-      else if (settings) original.parameters = JSON.parse(settings).parameters;
+      else if (settings) Object.assign(original, JSON.parse(settings));
     }
     return { query: original, request: input, result: snapshot };
   } catch {
@@ -442,8 +445,9 @@ export class DaxClient {
     const start = now(), timing = metrics();
     const settings = request.config;
     const q = template(query);
-    if (settings && q.parameters) throw new Error("Supply config once, before preparation.");
-    const base = settings ? { dax: q.dax, defaultDax: q.defaultDax, parameters: settings.parameters } : q;
+    if (settings && hasConfig(q)) throw new Error("Supply config once, before preparation.");
+    const base = settings ? { dax: q.dax, defaultDax: q.defaultDax, parameters: settings.parameters,
+      bindings: settings.bindings, expectedOutputs: settings.expectedOutputs } : q;
     if (absentOrEmpty(request.filters) && absentOrEmpty(request.highlights) && absentOrEmpty(request.orderBy) &&
         !request.startAt && !Object.keys(request.parameters ?? {}).length &&
         canBypass(base)) {

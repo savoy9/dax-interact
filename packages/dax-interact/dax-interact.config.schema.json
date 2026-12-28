@@ -24,17 +24,74 @@
     "queries": {
       "description": "Group globs and exact files, relative to this configuration.",
       "type": "object", "propertyNames": { "$ref": "#/$defs/pattern" },
-      "additionalProperties": {
-        "type": "object", "additionalProperties": false,
-        "properties": {
-          "model": { "$ref": "#/$defs/name" },
-          "strict": { "type": "boolean" },
-          "parameters": { "$ref": "#/$defs/parameters" }
-        }
-      }
+      "patternProperties": {
+        "^(?:[^*?\\[]|\\[[\\[\\]*?]\\])*$": { "$ref": "#/$defs/query" }
+      },
+      "additionalProperties": { "$ref": "#/$defs/query", "not": { "anyOf": [{ "required": ["bindings"] }, { "required": ["expectedOutputs"] }] } }
     }
   },
   "$defs": {
+    "query": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "model": { "$ref": "#/$defs/name" },
+        "strict": { "type": "boolean" },
+        "parameters": { "$ref": "#/$defs/parameters" },
+        "bindings": {
+          "type": "object", "propertyNames": { "$ref": "#/$defs/name" },
+          "additionalProperties": { "$ref": "#/$defs/queryBinding" }
+        },
+        "expectedOutputs": {
+          "description": "Reviewed copy of analysis.outputColumns from a complete projection.",
+          "type": "array", "items": { "$ref": "#/$defs/outputColumn" }
+        }
+      }
+    },
+    "queryBinding": {
+      "type": "object", "additionalProperties": false, "required": ["groupingKeys", "highlightOutputs"],
+      "properties": {
+        "componentIds": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/name" } },
+        "groupingKeys": {
+          "type": "array", "items": { "$ref": "#/$defs/outputReference", "unevaluatedProperties": false }
+        },
+        "highlightOutputs": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/outputReference", "unevaluatedProperties": false,
+            "properties": { "missing": { "enum": [null, 0] } }
+          }
+        }
+      }
+    },
+    "outputReference": {
+      "type": "object", "anyOf": [{ "required": ["name"] }, { "required": ["ordinal"] }],
+      "properties": {
+        "name": { "$ref": "#/$defs/name", "not": { "const": "*" } },
+        "ordinal": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "outputColumn": {
+      "type": "object", "additionalProperties": false, "required": ["ordinal", "name", "role", "lineage"],
+      "properties": {
+        "ordinal": { "type": "integer", "minimum": 0 }, "name": { "type": "string" },
+        "table": { "type": "string" }, "dataType": { "type": "string" }, "isGroupingKey": { "type": "boolean" },
+        "role": { "enum": ["column", "groupingKey", "measure", "expression", "sortHelper", "rollupFlag", "unknown"] },
+        "lineage": {
+          "type": "object", "required": ["kind"], "unevaluatedProperties": false,
+          "oneOf": [
+            { "properties": { "kind": { "const": "unknown" } } },
+            { "properties": { "kind": { "const": "direct" }, "source": { "$ref": "#/$defs/outputSource" } }, "required": ["source"] },
+            { "properties": { "kind": { "const": "derived" }, "dependencies": { "type": "array", "items": { "$ref": "#/$defs/outputSource" } } }, "required": ["dependencies"] }
+          ]
+        }
+      }
+    },
+    "outputSource": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "table", "name"],
+      "properties": {
+        "kind": { "enum": ["column", "measure"] }, "table": { "type": "string" }, "name": { "type": "string" }
+      }
+    },
     "name": { "type": "string", "pattern": "\\S" },
     "pattern": {
       "type": "string",
