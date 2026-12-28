@@ -1,0 +1,5 @@
+EVALUATE
+SUMMARIZECOLUMNS(
+    'Orders'[Product],
+    "Sales", [Net sales]
+)

@@ -1,6 +1,22 @@
 # dax-interact
 
-ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. Only the offline `/verification/fabric` entry imports the optional `@microsoft/fabric-interaction-manager` ^1.5.0 peer at runtime.
+ESM SDK for preparing, analyzing and rewriting interactive Fabric DAX. It does not execute visual queries. The core SDK does not require `@microsoft/fabric-interaction-manager`. The offline `/verification/fabric` entry and the packaged [Rayfin helper](skills/dax-interact/targets.mjs) import this optional peer (^1.5.0) at runtime.
+
+## Rayfin agent skill
+
+Point your project agent at [`node_modules/dax-interact/skills/dax-interact/SKILL.md`](skills/dax-interact/SKILL.md) for query setup, diagnostics and [filter and cross-highlight examples](skills/dax-interact/examples.md). Install the tested tarball with `npm install ./dax-interact.tgz` and use the app's Interaction Manager v1.5. No global skill installation is needed.
+
+The package declares a `rayfinDocs` guide. To check discovery in the app, run `npx rayfin docs search dax-interact --no-cache --json` and look for `dax-interact:SKILL.md` and `dax-interact:examples.md`, not just keyword hits. **Rayfin CLI 2.1.0 searches a trusted catalog that excludes this package.** Use the direct links above. A host that has reviewed the package can verify the installed guide separately with `@microsoft/rayfin-docs` 2.1.0:
+
+```js
+import { DocsService } from "@microsoft/rayfin-docs";
+
+const docs = new DocsService({
+  cache: false,
+  discover: { from: process.cwd(), candidates: ["dax-interact"], trust: name => name === "dax-interact" },
+});
+console.log(docs.searchDocs("dax-interact").map(hit => hit.id));
+```
 
 ## Node CLI
 

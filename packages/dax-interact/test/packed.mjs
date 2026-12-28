@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export function installPacked(root) {
@@ -10,12 +10,18 @@ export function installPacked(root) {
   const modules = ["build", "bypass", "cli", "contracts", "dax_interact_wasm", "engine", "fabric",
     "highlights", "identifiers", "index", "json", "project", "react", "runtime", "schema-import", "schema-provider", "target", "verification", "verification-fabric", "vite"];
   const expected = ["LICENSE", "README.md", "package.json", "dax-interact.config.schema.json", "dist/dax_interact_wasm_bg.wasm",
+    "skills/dax-interact/SKILL.md", "skills/dax-interact/examples.md",
+    "skills/dax-interact/targets.mjs", "skills/dax-interact/sales.dax",
     "dist/THIRD-PARTY-NOTICES.txt", "dist/COPYRIGHT-library.html", "dist/diagnostics.json",
     "dist/dax_interact_wasm_bg.wasm.d.ts", ...modules.flatMap(name => [`dist/${name}.js`, `dist/${name}.d.ts`])];
   assert.deepEqual(pack.files.map(file => file.path).sort(), expected.sort());
 
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "vite-example", type: "module" }));
   npm(root, "install", "--offline", "--no-audit", "--no-fund", "./" + pack.filename);
+  const installed = join(root, "node_modules", "dax-interact");
+  const { rayfinDocs } = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
+  for (const page of ["SKILL.md", "examples.md"])
+    assert.match(readFileSync(join(installed, rayfinDocs.dir, page), "utf8"), /^# .*dax-interact/m);
   writeFileSync(join(root, "query.dax"), 'EVALUATE ROW("Value", 1)');
   writeFileSync(join(root, "request.json"), "{}");
   const cli = (...args) => JSON.parse(npm(root, "exec", "--offline", "--", "dax-interact", ...args));

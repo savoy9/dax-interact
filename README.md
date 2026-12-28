@@ -133,6 +133,7 @@ Before deploying a model change, run [`npx dax-interact schema diff old.json new
 
 ## Learn more
 
+- [Rayfin agent skill](packages/dax-interact/skills/dax-interact/SKILL.md) and [filter and highlight examples](packages/dax-interact/skills/dax-interact/examples.md): included in the SDK tarball.
 - [Interaction requests and rewrite behavior](docs/reference.md): predicates, bindings, highlighting, paging and diagnostics.
 - [Diagnostic reference](docs/diagnostics.md): causes, examples and fixes. Run `npx dax-interact explain DAXR3010_FILTER_RESET` for one code.
 - [TypeScript SDK and Node CLI](packages/dax-interact/README.md): browser setup, Fabric adapter, highlight results and build checks.
