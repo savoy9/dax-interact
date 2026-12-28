@@ -272,6 +272,11 @@ test("retargeted selected ancestors refresh membership even when all existing fi
   const file = join(selected, "nested", "count.dax");
   writeFileSync(file, 'EVALUATE ROW("Count", 1)');
   writeFileSync(join(second, "new.dax"), 'EVALUATE ROW("New", 1)');
+  const extra = join(second, "extra"), empty = join(root, "empty"), populated = join(root, "populated");
+  mkdirSync(empty);
+  mkdirSync(populated);
+  symlinkSync(empty, extra, "junction");
+  writeFileSync(join(populated, "added.dax"), 'EVALUATE ROW("Added", 1)');
   const dev = await createServer({ root, logLevel: "silent", server: { watch: null } });
   t.after(() => dev.close());
   const plugin = daxPlugin();
@@ -280,9 +285,16 @@ test("retargeted selected ancestors refresh membership even when all existing fi
   await plugin.buildStart.call({ addWatchFile() {}, warn() {} });
   fs.unlinkSync(selected);
   symlinkSync(second, selected, "junction");
-  await plugin.hotUpdate.call({ environment: dev.environments.client },
+  const update = () => plugin.hotUpdate.call({ environment: dev.environments.client },
     { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
-  assert.match(readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8"), /new\.dax\?interact/);
+  const types = () => readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
+  await update();
+  assert.match(types(), /new\.dax\?interact/);
+  assert.doesNotMatch(types(), /added\.dax\?interact/);
+  fs.unlinkSync(extra);
+  symlinkSync(populated, extra, "junction");
+  await update();
+  assert.match(types(), /added\.dax\?interact/);
 });
 
 test("query edits reuse selection and parse a shared model once, but retargeting refreshes membership", async t => {

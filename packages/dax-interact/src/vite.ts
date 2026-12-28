@@ -8,7 +8,7 @@ import { canBypass } from "./bypass.js";
 import { createEngine } from "./engine.js";
 import { identifierKey } from "./identifiers.js";
 import { configJson } from "./json.js";
-import { configName, discover, read, resolveInventory, resolveQueries, type ProjectQuery } from "./project.js";
+import { configName, discover, read, resolveInventory, resolveQueries, type InventoryOptions, type ProjectQuery } from "./project.js";
 import { publish } from "./schema-import.js";
 
 export interface ProjectOptions {
@@ -17,8 +17,9 @@ export interface ProjectOptions {
   configs?: Record<string, QueryConfig | string>;
 }
 
-function settings(engine: WasmEngine, root: string, options: Pick<ProjectOptions, "schema" | "strict">, vite = false) {
-  return resolveQueries(engine, root, { vite }).map(query => ({
+function settings(engine: WasmEngine, root: string, options: Pick<ProjectOptions, "schema" | "strict">,
+  inventory?: InventoryOptions) {
+  return resolveQueries(engine, root, inventory).map(query => ({
     ...query, strict: options.strict ?? query.strict,
     schema: options.schema === undefined ? query.schema : resolve(root, options.schema),
   }));
@@ -41,15 +42,20 @@ function devSource(path: string) {
   return process.platform === "win32" && target.startsWith("\\\\") ? realpathSync(path) : target;
 }
 
-function selectedDirectories(project: string, queries: ProjectQuery[]) {
+function directorySource(path: string) {
+  return existsSync(path) ? devSource(path) : undefined;
+}
+
+function selectedDirectories(project: string, queries: ProjectQuery[], links: Set<string>) {
   const root = dirname(project);
-  const paths = new Map<string, string>();
+  const paths = new Map<string, string | undefined>();
   for (const query of queries) {
     for (let dir = dirname(query.path); !paths.has(dir); dir = dirname(dir)) {
       paths.set(dir, devSource(dir));
       if (dir === root) break;
     }
   }
+  for (const link of links) if (!paths.has(link)) paths.set(link, directorySource(link));
   return paths;
 }
 
@@ -281,7 +287,7 @@ function invalidateImports(server: ViteDevServer) {
 export function projectPlugin(options: ProjectOptions): { name: string } {
   let root = process.cwd(), server: ViteDevServer | undefined;
   let artifacts = new Map<string, Artifact>();
-  let selection: { project: string; queries: ProjectQuery[]; directories: Map<string, string> } | undefined;
+  let selection: { project: string; queries: ProjectQuery[]; directories: Map<string, string | undefined> } | undefined;
   const dependencies = new Set<string>();
   const dependencyWatches = new Map<string, () => void>();
   const directories = new Map<string, { watcher: FSWatcher; recursive: boolean }>();
@@ -339,10 +345,14 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         watchQueryDirectories(server, queryDirectories(engine, root, project));
       // A directory link can be retargeted under an existing query name, changing its siblings too.
       const cached = updatedFile && !failure && selection && selection.project === project && artifacts.has(key(updatedFile)) &&
-        [...selection.directories].every(([path, source]) => existsSync(path) && devSource(path) === source) &&
+        [...selection.directories].every(([path, source]) => directorySource(path) === source) &&
         [...artifacts.values()].every(({ input }) => existsSync(input.path) && devSource(input.path) === input.source)
         ? selection : undefined;
-      const queries = cached?.queries ?? settings(engine, root, options, true);
+      // A previously empty linked subtree has no selected file to check.
+      const links = new Set<string>();
+      const queries = cached?.queries ?? settings(engine, root, options, {
+        foldExtension: true, onDirectoryLink: path => links.add(path),
+      });
       const overrides = new Map(Object.entries(options.configs ?? {}).map(([file, value]) => [key(resolve(root, file)), value]));
       const models = new Map<string, string>();
       const next = new Map<string, Artifact>();
@@ -366,7 +376,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       }
       writeTypes(root, queryDeclarations(next.values(), allowed));
       artifacts = next;
-      selection = server && project ? cached ?? { project, queries, directories: selectedDirectories(project, queries) } : undefined;
+      selection = server && project ? cached ?? { project, queries, directories: selectedDirectories(project, queries, links) } : undefined;
       failure = undefined;
       for (const [id, stop] of dependencyWatches) {
         if (dependencies.has(id)) continue;

@@ -79,7 +79,12 @@ function prefix(path: string) {
   return path.endsWith(sep) || path.endsWith("/") ? path : path + sep;
 }
 
-function collectQueries(path: string, files: string[], ancestors: Set<string>, foldExtension: boolean) {
+export interface InventoryOptions {
+  foldExtension?: boolean;
+  onDirectoryLink?: (path: string) => void;
+}
+
+function collectQueries(path: string, files: string[], ancestors: Set<string>, options: InventoryOptions) {
   // Only suppress cycles; distinct aliases must each appear under their original path.
   const target = realpathSync.native(path);
   if (ancestors.has(target)) return;
@@ -88,19 +93,20 @@ function collectQueries(path: string, files: string[], ancestors: Set<string>, f
   for (const entry of readdirSync(path, { withFileTypes: true })) {
     const child = base + entry.name;
     const info = entry.isSymbolicLink() ? linkTarget(child) : entry;
-    if (info?.isDirectory()) collectQueries(child, files, ancestors, foldExtension);
+    if (entry.isSymbolicLink() && (!info || info.isDirectory())) options.onDirectoryLink?.(child);
+    if (info?.isDirectory()) collectQueries(child, files, ancestors, options);
     else if (info?.isFile()) {
       const extension = extname(entry.name);
-      if ((foldExtension ? extension.toLowerCase() : extension) === ".dax") files.push(child);
+      if ((options.foldExtension ? extension.toLowerCase() : extension) === ".dax") files.push(child);
     }
   }
   ancestors.delete(target);
 }
 
-export function inventory(dir: string, vite = false) {
+export function inventory(dir: string, options: InventoryOptions = {}) {
   const files: string[] = [];
   // Vite accepts mixed-case extensions. Core still matches POSIX globs case-sensitively.
-  collectQueries(dir, files, new Set(), vite || process.platform === "win32");
+  collectQueries(dir, files, new Set(), { ...options, foldExtension: options.foldExtension || process.platform === "win32" });
   return files.sort();
 }
 
@@ -123,7 +129,7 @@ export function queryPaths(path: string, hasConfig: boolean) {
 }
 
 export function resolveQueries(engine: WasmEngine, start: string,
-  { path, hasConfig = false, vite = false }: { path?: string; hasConfig?: boolean; vite?: boolean } = {}): ProjectQuery[] {
+  { path, hasConfig = false, ...options }: InventoryOptions & { path?: string; hasConfig?: boolean } = {}): ProjectQuery[] {
   const file = path !== undefined && !statSync(path, { throwIfNoEntry: false })?.isDirectory();
   if (hasConfig && !file) throw new Error("--config applies to a single query file, not a directory.");
   const project = discover(start);
@@ -134,7 +140,7 @@ export function resolveQueries(engine: WasmEngine, start: string,
   } else {
     const root = dirname(project);
     const raw = read(project);
-    const paths = (file ? [path] : inventory(root, vite)).map(p => {
+    const paths = (file ? [path] : inventory(root, options)).map(p => {
       const child = relative(root, p);
       const name = child === ".." || child.startsWith(".." + sep) || isAbsolute(child) ? resolve(p) : child;
       return name.replaceAll(sep, "/");
