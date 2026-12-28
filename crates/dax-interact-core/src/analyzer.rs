@@ -51,6 +51,18 @@ pub(crate) struct Variable {
     pub expression: Id,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ResetRole {
+    Modifier,
+    Table,
+    // KEEPFILTERS intersects the destination, not the original selection.
+    Remapped,
+    // Unshadowed ALLSELECTED(column) ignores cross-filters when materialized,
+    // but applying its values back to the column leaves those filters in place.
+    SelectedColumn,
+    Scalar,
+}
+
 struct PlacementReset {
     call: Id,
     input: Span,
@@ -255,6 +267,13 @@ impl Plan {
 
     fn qualified(&self, id: Id) -> Option<(&str, &str)> {
         self.ast.qualified_name(id)
+    }
+
+    fn same_column(&self, left: Id, right: Id) -> bool {
+        matches!(
+            (self.qualified(left), self.qualified(right)),
+            (Some((t, c)), Some((table, column))) if eq(t, table) && eq(c, column)
+        )
     }
 
     pub(crate) fn operator(&self, id: Id) -> &str {
@@ -556,7 +575,8 @@ impl Plan {
                 }
                 CallExpression => match self.ast.function(n) {
                     "FILTER" if self.bound_row_source(n) => self.mark_materialized_input(n),
-                    "REMOVEFILTERS" | "ALL" => resets.push(n),
+                    "REMOVEFILTERS" | "ALL" | "ALLEXCEPT" | "ALLNOBLANKROW"
+                    | "ALLCROSSFILTERED" | "ALLSELECTED" => resets.push(n),
                     "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
                     | "GROUPBY" | "DATATABLE" => {
                         let mut aliases = HashSet::new();
@@ -612,25 +632,52 @@ impl Plan {
     }
 
     fn diagnose_resets(&mut self, resets: Vec<Id>) {
+        // Iterator inputs and VAR initializers precede their consumers.
+        let mut preserved_selections = HashSet::new();
         for reset in resets {
-            if self.scoped_reset(reset) {
+            let function = self.ast.function(reset);
+            let args = self.ast.args(reset);
+            let mut comparison_tables = self.tables(reset);
+            let role = match function {
+                "ALLSELECTED" => {
+                    let Some(role) = self.selection_role(
+                        reset,
+                        &args,
+                        &mut comparison_tables,
+                        &preserved_selections,
+                    ) else {
+                        preserved_selections.insert(reset);
+                        continue;
+                    };
+                    role
+                }
+                "ALLEXCEPT" if self.preserves_all_fields(reset, &args) => continue,
+                "ALL" | "ALLEXCEPT" | "ALLNOBLANKROW" if !args.is_empty() => ResetRole::Table,
+                _ => ResetRole::Modifier,
+            };
+            if self.scoped_reset(reset, role, &comparison_tables) {
                 continue;
             }
-            let args = self.ast.args(reset);
-            let target = if args.is_empty() {
-                "all tables".to_owned()
-            } else {
+            let names = |args: &[Id]| {
                 args.iter()
                     .map(|&a| self.ast.text(a))
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let target = match (function, args.as_slice()) {
+                (_, []) => "all tables".to_owned(),
+                ("ALLEXCEPT", [table, except @ ..]) if !except.is_empty() => {
+                    format!("{} except {}", self.ast.text(*table), names(except))
+                }
+                ("ALLCROSSFILTERED", [table]) => {
+                    let table = self.ast.text(*table);
+                    format!("{table}, including filters propagated to {table}")
+                }
+                _ => names(&args),
+            };
             self.diagnostic(
                 "DAXR3010_FILTER_RESET",
-                &format!(
-                    "{} can clear interactions on {target}.",
-                    self.ast.function(reset)
-                ),
+                &format!("{function} can clear interactions on {target}."),
                 "Check the intended filter scope.",
                 reset,
                 "warning",
@@ -638,23 +685,295 @@ impl Plan {
         }
     }
 
+    // As a modifier ALLEXCEPT also clears filters on the expanded table.
+    // Only a schema can establish that the exceptions cover every field.
+    fn preserves_all_fields(&self, reset: Id, args: &[Id]) -> bool {
+        let ast = &self.ast;
+        let Some((&table, except)) = args.split_first() else {
+            return false;
+        };
+        let expr = self.consumer_expression(reset);
+        if !parameters::argument_call(ast, expr).is_some_and(|call| {
+            matches!(ast.function(call), "CALCULATE" | "CALCULATETABLE")
+                && parameters::is_filter_argument(ast, expr)
+        }) {
+            return false;
+        }
+        let base = ast.name(table);
+        let columns = list(&self.model.schema["columns"]);
+        let expanded = self.model.expanded_tables(base);
+        // A relationship activated for this expression can expand the table
+        // beyond the active lookups recorded in the schema.
+        for call in ast.ancestors(reset) {
+            if !matches!(ast.function(call), "CALCULATE" | "CALCULATETABLE") {
+                continue;
+            }
+            let args = ast.args(call);
+            let Some((&value, filters)) = args.split_first() else {
+                continue;
+            };
+            if !ast.span(value).contains(ast.span(reset)) {
+                continue;
+            }
+            for &arg in filters {
+                let modifier = ast.unwrap(arg);
+                if ast.function(modifier) == "USERELATIONSHIP"
+                    && let [a, b] = ast.args(modifier)[..]
+                    && let (Some(a), Some(b)) = (self.qualified(a), self.qualified(b))
+                    && [(a, b), (b, a)].into_iter().any(|(base, lookup)| {
+                        expanded.contains(&key(base.0))
+                            && !expanded.contains(&key(lookup.0))
+                            && self.model.inactive_lookup(base, lookup)
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        columns.iter().any(|c| model::same(&c["table"], base))
+            && columns.iter().all(|column| {
+                let table = column["table"].as_str().unwrap();
+                !expanded.contains(&key(table))
+                    || except.iter().any(|&id| {
+                        eq(ast.name(id), table)
+                            && self
+                                .qualified(id)
+                                .is_none_or(|(_, name)| model::same(&column["name"], name))
+                    })
+            })
+    }
+
+    fn iterator_input(&self, call: Id, reset: Id) -> Option<(Id, bool)> {
+        let ast = &self.ast;
+        let function = ast.function(call);
+        if function.is_empty() {
+            return None;
+        }
+        let mut slots = ast.tree.argument_slots(ast::node(call));
+        let input = slots.nth(usize::from(function == "TOPN"))??;
+        // Count omitted slots too: CONCATENATEX can omit the delimiter before
+        // a per-row order expression. RANKX value and PERCENTILEX K are scalars.
+        let offset = slots
+            .position(|arg| arg.is_some_and(|a| ast.span(a.index()).contains(ast.span(reset))))?;
+        let per_row = match function {
+            "ADDCOLUMNS" | "SELECTCOLUMNS" => offset % 2 == 1,
+            "SUMMARIZE" | "GROUPBY" => ast
+                .projections(call)
+                .iter()
+                .any(|p| ast.span(p.expression).contains(ast.span(reset))),
+            "CONCATENATEX" | "TOPN" => offset % 2 == 0,
+            "LINESTX" => true,
+            "XIRR" | "XNPV" => offset < 2,
+            "FILTER" | "GENERATE" | "GENERATEALL" | "RANKX" | "SUMX" | "COUNTX" | "COUNTAX"
+            | "AVERAGEX" | "GEOMEANX" | "MINX" | "MAXX" | "PRODUCTX" | "MEDIANX" | "STDEVX.S"
+            | "STDEVX.P" | "FIRSTNONBLANK" | "LASTNONBLANK" | "VARX.S" | "VARX.P"
+            | "FIRSTNONBLANKVALUE" | "LASTNONBLANKVALUE" | "PERCENTILEX.INC"
+            | "PERCENTILEX.EXC" => offset == 0,
+            _ if !table_function(function)
+                && !scalar_function(function)
+                && self.is_table(input.index()) =>
+            {
+                // An unclassified table-first call might iterate its input,
+                // but cannot prove that it hides an outer shadow.
+                return Some((input.index(), false));
+            }
+            _ => false,
+        };
+        per_row.then_some((input.index(), true))
+    }
+
+    // These operators retain the input columns and cannot add rows.
+    fn shadow_source(&self, input: Id) -> Id {
+        let mut source = self.resolve_input(input);
+        let mut seen = HashSet::new();
+        while seen.insert(source) {
+            let index = match self.ast.function(source) {
+                "FILTER" | "KEEPFILTERS" | "DISTINCT" | "ADDCOLUMNS" => 0,
+                "TOPN" => 1,
+                _ => break,
+            };
+            let Some(&inner) = self.ast.args(source).get(index) else {
+                break;
+            };
+            source = self.resolve_input(inner);
+        }
+        source
+    }
+
+    // Walk from the innermost iterator out. Only the first shadow for each
+    // column applies, even when it preserves the current selection.
+    fn selection_role(
+        &self,
+        reset: Id,
+        selected: &[Id],
+        comparison_tables: &mut Vec<String>,
+        preserved_selections: &HashSet<Id>,
+    ) -> Option<ResetRole> {
+        let ast = &self.ast;
+        let covers = |scope: Id, target: Id| {
+            eq(ast.name(scope), ast.name(target))
+                && self
+                    .qualified(scope)
+                    .is_none_or(|(_, a)| self.qualified(target).is_some_and(|(_, b)| eq(a, b)))
+        };
+        let covered = |target: Id, preserved: &[Id]| {
+            preserved.iter().any(|&p| covers(p, target))
+                || self.qualified(target).is_none()
+                    && self.all_columns_preserved(ast.name(target), preserved)
+        };
+        let mut preserved = Vec::new();
+        let wider_role = if selected.is_empty() {
+            ResetRole::Modifier
+        } else {
+            ResetRole::Table
+        };
+        // Local declarations aren't in the query-chain variable map. Unlike
+        // a query VAR, a measure-local VAR inherits the caller's context.
+        if !selected.is_empty()
+            && self.inside_ignored_declaration(reset, ast.root())
+            && !self.in_definition(reset)
+            && !self.filtered_at(reset, comparison_tables)
+        {
+            return Some(ResetRole::Table);
+        }
+        for call in ast.ancestors(reset) {
+            // A materialized selection excluded from injection can replace
+            // the consumer's filters even when used only as a CALCULATE filter.
+            if !selected.is_empty()
+                && let Some(&variable) = self.variables.get(&call)
+                && (self.ignored(variable) || self.sites.iter().any(|s| s.forced))
+                && !self.filtered_at(reset, comparison_tables)
+            {
+                return Some(ResetRole::Table);
+            }
+            let Some((input, definite_iterator)) = self.iterator_input(call, reset) else {
+                continue;
+            };
+            let mut source = self.shadow_source(input);
+            if ast.function(source) == "TREATAS"
+                && let [values, target] = ast.args(source)[..]
+            {
+                let values = self.shadow_source(values);
+                let column = match ast.function(values) {
+                    "VALUES" => ast.args(values).first().copied(),
+                    "" => Some(values),
+                    _ => None,
+                };
+                if column.is_some_and(|c| self.same_column(c, target)) {
+                    source = values;
+                }
+            }
+            let args = ast.args(source);
+            let (columns, inherits_filters) = match ast.function(source) {
+                "VALUES" => (args.as_slice(), true),
+                "ALLSELECTED" => (args.as_slice(), preserved_selections.contains(&source)),
+                "" if matches!(
+                    ast.kind(source),
+                    QuotedName | IdentifierName | QualifiedName
+                ) =>
+                {
+                    (std::slice::from_ref(&source), true)
+                }
+                "ALL" | "ALLNOBLANKROW" => (args.as_slice(), false),
+                // Table-form ALLEXCEPT projects every base column *except*
+                // its arguments. Excluded columns can still have outer shadows.
+                "ALLEXCEPT" if args.len() > 1 => {
+                    if !selected.is_empty()
+                        && selected.iter().all(|&target| {
+                            !covers(args[0], target)
+                                || covered(target, &preserved)
+                                || args[1..]
+                                    .iter()
+                                    .any(|&except| self.same_column(except, target))
+                        })
+                    {
+                        continue;
+                    }
+                    (&args[..1], false)
+                }
+                "TREATAS" if args.len() > 1 => (&args[1..], false),
+                "GENERATESERIES" | "CALENDAR" | "CALENDARAUTO" | "DATATABLE" | "ROW" => continue,
+                "" if ast.kind(source) == TableConstructorExpression => continue,
+                // A direct projection can carry lineage. A table result alone
+                // isn't enough (e.g. FIRSTDATE coerced to a scalar in DATEDIFF).
+                _ if !definite_iterator
+                    && !(ast.function(source) == "SELECTCOLUMNS"
+                        && ast
+                            .projections(source)
+                            .iter()
+                            .any(|p| self.qualified(p.expression).is_some())) =>
+                {
+                    continue;
+                }
+                // Unclassified inputs may project a wider shadow with lineage.
+                _ => {
+                    if selected.is_empty() {
+                        comparison_tables.extend(self.tables(source));
+                    }
+                    return Some(wider_role);
+                }
+            };
+            if inherits_filters && self.filtered_at(source, &self.tables(source)) {
+                if !definite_iterator {
+                    continue;
+                }
+                preserved.extend_from_slice(columns);
+                if !selected.is_empty()
+                    && selected.iter().all(|&target| covered(target, &preserved))
+                {
+                    return None;
+                }
+                continue;
+            }
+            for &column in columns {
+                if covered(column, &preserved) {
+                    continue;
+                }
+                if selected.is_empty() {
+                    // Only widened shadows matter to a global denominator.
+                    comparison_tables.push(ast.name(column).to_owned());
+                } else if selected.iter().any(|&target| {
+                    covers(target, column) || covers(column, target) && !covered(target, &preserved)
+                }) {
+                    return Some(wider_role);
+                }
+            }
+        }
+        // Multiple columns are a projection of ALLSELECTED(table).
+        match selected {
+            [] if !comparison_tables.is_empty() => Some(ResetRole::Modifier),
+            &[target] if self.qualified(target).is_some() && !covered(target, &preserved) => {
+                Some(ResetRole::SelectedColumn)
+            }
+            _ => None,
+        }
+    }
+
+    fn all_columns_preserved(&self, table: &str, preserved: &[Id]) -> bool {
+        let covered = |field: &Value| {
+            preserved.iter().any(|&p| {
+                self.qualified(p)
+                    .is_some_and(|(t, name)| eq(t, table) && model::same(field, name))
+            })
+        };
+        let mut fields = list(&self.model.schema["columns"])
+            .iter()
+            .filter(|c| model::same(&c["table"], table))
+            .peekable();
+        fields.peek().is_some()
+            && fields.all(|c| covered(&c["name"]))
+            && list(&self.model.schema["relationships"]).iter().all(|r| {
+                (!model::same(&r["fromTable"], table) || covered(&r["fromColumn"]))
+                    && (!model::same(&r["toTable"], table) || covered(&r["toColumn"]))
+            })
+    }
+
     // Follow the reset's result, not arbitrary descendants of a filter or denominator.
     // A shared VAR is safe only when every consumer has a recognized role.
-    fn scoped_reset(&self, reset: Id) -> bool {
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        enum Role {
-            Modifier,
-            Table,
-            Scalar,
-        }
-        use Role::*;
+    fn scoped_reset(&self, reset: Id, role: ResetRole, comparison_tables: &[String]) -> bool {
+        use ResetRole::*;
 
         let ast = &self.ast;
-        let role = if ast.function(reset) == "ALL" && !ast.args(reset).is_empty() {
-            Table
-        } else {
-            Modifier
-        };
         let mut pending = vec![(reset, role)];
         let mut seen = HashSet::new();
         while let Some((node, role)) = pending.pop() {
@@ -679,7 +998,7 @@ impl Plan {
                 if self.operator(parent) == "/"
                     && let [left, right] = ast.children(parent)[..]
                     && right == expr
-                    && self.comparison_value(left, reset)
+                    && self.comparison_value(left, comparison_tables)
                 {
                     continue;
                 }
@@ -690,17 +1009,45 @@ impl Plan {
             };
             let args = ast.args(call);
             match (role, ast.function(call)) {
-                (Table, "SUMMARIZECOLUMNS" | "ADDMISSINGITEMS")
+                (Table | SelectedColumn | Remapped, "SUMMARIZECOLUMNS" | "ADDMISSINGITEMS")
                     if parameters::is_filter_argument(ast, expr)
                         && self.intersects_reset(call, expr, reset) => {}
-                (Table, "FILTER" | "TREATAS" | "KEEPFILTERS" | "NONVISUAL")
+                (Table | SelectedColumn | Remapped, "FILTER" | "KEEPFILTERS" | "NONVISUAL")
                     if args.first() == Some(&expr) =>
                 {
-                    pending.push((call, Table))
+                    pending.push((call, role))
                 }
-                (Modifier | Table, "CALCULATE" | "CALCULATETABLE")
+                (Table | SelectedColumn | Remapped, "TREATAS") if args.first() == Some(&expr) => {
+                    if ast.function(reset) == "ALLSELECTED"
+                        && let [source] = ast.args(reset)[..]
+                        && self.qualified(source).is_some()
+                        && !matches!(args[..], [_, target] if self.same_column(source, target))
+                    {
+                        pending.push((call, Remapped))
+                    } else {
+                        pending.push((call, role))
+                    }
+                }
+                (SelectedColumn, "TOPN") if args.get(1) == Some(&expr) => {
+                    pending.push((call, role))
+                }
+                (SelectedColumn, "WINDOW")
+                    if ast.tree.argument_slots(ast::node(call)).nth(4).flatten()
+                        == Some(ast::node(expr)) =>
+                {
+                    pending.push((call, role))
+                }
+                (SelectedColumn, "CALCULATETABLE") if args.first() == Some(&expr) => {
+                    pending.push((call, role))
+                }
+                (SelectedColumn, "CALCULATE" | "CALCULATETABLE")
+                    if parameters::is_filter_argument(ast, expr) => {}
+                (Modifier | Table | Remapped, "CALCULATE" | "CALCULATETABLE")
                     if parameters::is_filter_argument(ast, expr) =>
                 {
+                    if role == Table && ast.function(ast.unwrap(expr)) == "KEEPFILTERS" {
+                        continue;
+                    }
                     pending.push((
                         call,
                         if ast.function(call) == "CALCULATE" {
@@ -710,23 +1057,22 @@ impl Plan {
                         },
                     ));
                 }
-                (Table, "COUNTROWS" | "SUMX" | "AVERAGEX" | "MINX" | "MAXX")
-                    if args.first() == Some(&expr) =>
-                {
-                    pending.push((call, Scalar))
-                }
+                (
+                    Table | SelectedColumn | Remapped,
+                    "COUNTROWS" | "SUMX" | "AVERAGEX" | "MINX" | "MAXX",
+                ) if args.first() == Some(&expr) => pending.push((call, Scalar)),
                 (Scalar, "DIVIDE")
                     if args.get(1) == Some(&expr)
                         && !ast.has_omitted_argument(call)
-                        && self.comparison_value(args[0], reset) => {}
-                (Table, "RANKX") if args.first() == Some(&expr) => {
+                        && self.comparison_value(args[0], comparison_tables) => {}
+                (Table | SelectedColumn | Remapped, "RANKX") if args.first() == Some(&expr) => {
                     // RANKX(table, expression, [value], ...) defaults value to expression.
                     let mut slots = ast.tree.argument_slots(ast::node(call));
                     let Some(Some(expression)) = slots.nth(1) else {
                         return false;
                     };
                     let value = slots.next().flatten().unwrap_or(expression);
-                    if !self.comparison_value(value.index(), reset) {
+                    if !self.comparison_value(value.index(), comparison_tables) {
                         return false;
                     }
                 }
@@ -800,14 +1146,17 @@ impl Plan {
         self.tables(e)
     }
 
-    fn comparison_value(&self, expr: Id, reset: Id) -> bool {
-        let value = self.resolve_input(expr);
-        let tables = self.tables(reset);
-        // A VAR is evaluated at its initializer, not where an alias is read.
-        if !self.sites.iter().any(|site| {
+    // A VAR is evaluated at its initializer, not where an alias is read.
+    fn filtered_at(&self, value: Id, tables: &[String]) -> bool {
+        self.sites.iter().any(|site| {
             self.ast.span(site.node).contains(self.ast.span(value))
-                && self.receives_filters_from(site, &tables)
-        }) {
+                && self.receives_filters_from(site, tables)
+        })
+    }
+
+    fn comparison_value(&self, expr: Id, tables: &[String]) -> bool {
+        let value = self.resolve_input(expr);
+        if !self.filtered_at(value, tables) {
             return false;
         }
         match self.ast.kind(value) {
