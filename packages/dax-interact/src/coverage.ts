@@ -115,6 +115,7 @@ function inventory(page: CoveragePage, inputs: CoverageInputs) {
   const templates = new Map<string, Template>();
   const uses = new Map<string, Use[]>();
   const named = new Set<string>();
+  const shared = new Map<InteractiveQuery, Template>();
   function associate(component: string, use: Use) {
     const list = uses.get(id(component)) ?? [];
     if (!list.some(u => u.queryId === use.queryId && u.bindingId === use.bindingId)) list.push(use);
@@ -122,24 +123,36 @@ function inventory(page: CoveragePage, inputs: CoverageInputs) {
   }
   function add(queryId: string, query: string | InteractiveQuery, schema?: ModelSchema | string, config?: string) {
     if (templates.has(id(queryId))) throw new Error(`Duplicate query: ${queryId}.`);
+    const snapshot = typeof schema === "string" || !schema ? schema : schemaJson(schema);
     if (typeof query !== "string") {
       if (config !== undefined) throw new Error(`Supply config once for ${queryId}.`);
+      const existing = shared.get(query);
+      if (existing && existing.schema === snapshot) {
+        templates.set(queryId, existing);
+        return existing;
+      }
       config = configJson(query);
     }
     const { bindings = {} }: QueryConfig = JSON.parse(config ?? "{}");
-    templates.set(queryId, { dax: typeof query === "string" ? query : query.dax, config, bindings,
-      schema: typeof schema === "string" || !schema ? schema : schemaJson(schema) });
+    const template = { dax: typeof query === "string" ? query : query.dax, config, bindings, schema: snapshot };
+    templates.set(queryId, template);
+    if (typeof query !== "string") shared.set(query, template);
     for (const [bindingId, binding] of Object.entries(bindings)) {
       if (named.has(id(bindingId))) throw new Error(`Duplicate binding: ${bindingId}.`);
       named.add(bindingId);
       for (const component of binding.componentIds ?? []) associate(component, { queryId, bindingId, association: "explicit" });
     }
+    return template;
   }
   for (const [queryId, registration] of Object.entries(inputs.registrations ?? {})) {
     const { targetId, query, client, bindingId } = registration;
-    add(queryId, query, client.exportSchemaJson() ?? undefined);
-    const matches = uses.get(targetId)?.filter(u => u.queryId === queryId && (!bindingId || bindingId === u.bindingId));
-    if (matches?.length) for (const match of matches) match.association = "registered";
+    const template = add(queryId, query, client.exportSchemaJson() ?? undefined);
+    const matches = uses.get(targetId)?.filter(u => u.queryId && templates.get(u.queryId) === template &&
+      u.association === "explicit" && (!bindingId || bindingId === u.bindingId));
+    if (matches?.length) for (const match of matches) {
+      match.queryId = queryId;
+      match.association = "registered";
+    }
     else associate(targetId, { queryId, bindingId, association: "registered" });
   }
   for (const [queryId, { query, schema, config }] of Object.entries(inputs.queries ?? {})) add(queryId, query, schema, config);
@@ -162,7 +175,14 @@ function inventory(page: CoveragePage, inputs: CoverageInputs) {
     if (ids.length > 1) return [{ association: "unresolved" }];
     return [{ queryId, bindingId: ids[0], association: "inferred" }];
   }
-  return { templates, resolve };
+  function lookup({ queryId, bindingId }: Use) {
+    const template = queryId && templates.get(queryId);
+    if (!queryId || !template) return { code: "target.unresolved", reason: "No unique target query association." };
+    const binding = bindingId && Object.hasOwn(template.bindings, bindingId) ? template.bindings[bindingId] : undefined;
+    if (bindingId && !binding) return { code: "binding.unresolved", reason: "Named binding not found." };
+    return { queryId, template, binding };
+  }
+  return { lookup, resolve };
 }
 
 const scope = "Offline rewrite and relationship checks only. No queries run; numerical results are not verified.";
@@ -190,15 +210,15 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
   for (const key of Object.keys(page.probes ?? {})) {
     if (!Object.hasOwn(sources, key)) throw new Error(`Unknown probe source: ${key}.`);
   }
-  const { templates, resolve: associations } = inventory(page, inputs);
+  const { lookup, resolve: associations } = inventory(page, inputs);
   const fields = page.configuration.fields;
   const engine = await createEngine();
   const report: CoverageReport = { scope, sources: [], rows: [], failed: false };
   type Prepared = { handle: number; analysis: QueryAnalysis };
-  const prepared = new Map<string, Prepared>();
+  const prepared = new Map<Template, Prepared>();
   const models = new Map<string, ModelSchema>();
   function prepare(queryId: string, template: Template) {
-    const cached = prepared.get(queryId);
+    const cached = prepared.get(template);
     if (cached) return cached;
     // Keep the working set below Core's bounded registry, even for large pages.
     if (prepared.size >= 64) {
@@ -209,7 +229,7 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
     const result: Prepared | Extract<RewriteResult, { status: "refused" }> =
       JSON.parse(engine.prepareQuery(template.dax, template.config, template.schema));
     if (!("handle" in result)) throw new Error(`${queryId}: ${result.diagnostics[0].message}`);
-    prepared.set(queryId, result);
+    prepared.set(template, result);
     return result;
   }
   const same = (a: string, b: string) => identifierKey(a) === identifierKey(b);
@@ -217,21 +237,22 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
     const f = fields[fieldId];
     return f.kind !== "measure" && same(f.table, table) && same(f.column, name);
   }
-  function missingFields(schema: string, required: string[]) {
+  function missingFields(schema: string, required: readonly string[]) {
     const model: ModelSchema = models.get(schema) ?? JSON.parse(schema);
     models.set(schema, model);
     return required.filter(f => !model.columns.some(c => matches(f, c.table, c.name)));
   }
-  function checkSource(sourceId: string, required: string[]) {
+  function checkSource(sourceId: string, required: readonly string[]) {
     for (const use of associations(sourceId)) {
-      const template = use.queryId && templates.get(use.queryId);
-      if (!use.queryId || !template) {
-        report.sources.push({ sourceId, ...use, missing: [], failed: !!use.queryId,
-          code: "source.unresolved",
-          reason: use.queryId ? "Source query not found." : "No unique source query; output not checked." });
+      const resolved = lookup(use);
+      if (!resolved.template) {
+        const problem = resolved.code === "target.unresolved" ? { code: "source.unresolved",
+          reason: use.queryId ? "Source query not found." : "No unique source query; output not checked." } : resolved;
+        report.sources.push({ sourceId, ...use, missing: [], failed: !!use.queryId, ...problem });
         continue;
       }
-      const { analysis } = prepare(use.queryId, template);
+      const { queryId, template } = resolved;
+      const { analysis } = prepare(queryId, template);
       const missing = required.filter(f => !analysis.outputColumns.some(({ lineage }) =>
         lineage.kind === "direct" && lineage.source.kind === "column" && matches(f, lineage.source.table, lineage.source.name)));
       const error = analysis.diagnostics.find(d => d.severity === "error");
@@ -243,11 +264,9 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
     }
   }
   function check(use: Use, required: string[], request: PreparedRequest): Outcome {
-    const { queryId, bindingId } = use;
-    const template = queryId && templates.get(queryId);
-    if (!queryId || !template) return unchecked("target.unresolved", "No unique target query association.");
-    const binding = bindingId && Object.hasOwn(template.bindings, bindingId) ? template.bindings[bindingId] : undefined;
-    if (bindingId && !binding) return unchecked("binding.unresolved", "Named binding not found.");
+    const resolved = lookup(use);
+    if (!resolved.template) return unchecked(resolved.code, resolved.reason);
+    const { queryId, template, binding } = resolved;
     if (!template.schema) return unchecked("schema.unavailable", "A model snapshot is required to check relationships.");
     const { handle, analysis } = prepare(queryId, template);
     const missing = missingFields(template.schema, required);
@@ -260,13 +279,18 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
     const details = { strategy, diagnostics };
     const error = diagnostics.find(d => d.severity === "error");
     const reason = [error?.message, explanation?.summary].filter(Boolean).join("\n") || "No placement decision.";
-    const bound = !highlightOutputs && explanation?.decisions.some(d => d.code === "binding.filter");
+    // A default can fill a different slot while the probe is injected or refused.
+    const bound = !highlightOutputs && result.status !== "refused" && strategy.injectedSites === 0 &&
+      explanation?.decisions.some(d => d.code === "binding.filter");
     const placementRefused = error?.code === "DAXR2004_AMBIGUOUS_FILTER_TARGET" &&
       !analysis.diagnostics.some(d => d.severity === "error");
-    if (!bound && (result.status !== "refused" || placementRefused) &&
-        engine.reachesQuery(handle, required.map(f => fields[f].table), JSON.stringify(highlightOutputs ?? [])) === false)
-      return { ...details, status: "unreachable", code: "filter.unreachable",
+    if (!bound && (result.status !== "refused" || placementRefused)) {
+      const reaches = engine.reachesQuery(handle, required.map(f => fields[f].table), JSON.stringify(highlightOutputs ?? []));
+      if (reaches === false) return { ...details, status: "unreachable", code: "filter.unreachable",
         reason: `No active relationship path to the query inputs. ${reason}` };
+      if (reaches === undefined && result.status !== "refused")
+        return { ...details, ...unchecked("filter.unknown", `Cannot establish the query input tables. ${reason}`) };
+    }
     if (result.status === "refused") return { ...details, status: "refused", code: error?.code ?? "rewrite.refused", reason };
     if (strategy.highlightMode === "dualQuery")
       return { ...details, status: "fallback", code: "DAXR3012_HIGHLIGHT_FALLBACK", reason };
@@ -277,7 +301,7 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
       const active = targets.filter(target => source.effects[target] !== "none");
       if (!active.length) continue;
       const cases = probes(page, sourceId, source.fields);
-      checkSource(sourceId, [...new Set(cases.flatMap(c => c.required))]);
+      checkSource(sourceId, source.fields);
       for (const { probe, required, selection } of cases) {
         const states = resolve({ id: sourceId, steps: [{ sourceId, selections: [selection] }], assertions: [] });
         for (const targetId of active) {

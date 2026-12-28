@@ -70,7 +70,8 @@ required `groupOnKeys`. `probes[sourceId].add` extends these; set
 field ID for `set`, `blank` or `range` (number/date/datetime), or two or more
 distinct IDs for `tuple`. No data is sampled. The `sources` report checks known
 source queries for direct model-column lineage, including aliased columns and
-identity keys. Derived labels do not count. A source without an associated
+identity keys. Replacing probes does not narrow these checks. A missing named
+source binding fails the check. Derived labels do not count. A source without an associated
 query (e.g. a standalone control) is shown as not checked, not a failed target.
 
 `rows` gives the effect, probe, association, binding, outcome, diagnostic code,
@@ -78,7 +79,8 @@ placement reason and actual strategy when rewritten. `unreachable` means no
 active model path to known query inputs (for highlights, the selected outputs).
 Measure lineage identifies its model table, not the contents of its formula.
 Explicit filter parameters can consume a selection without an injected site.
-An unresolved active target or missing snapshot is `unchecked`, never `ok`.
+An unresolved active target, missing snapshot or indeterminate input table
+after a successful rewrite is `unchecked`, never `ok`.
 
 Exit 1 for missing source outputs, new `refused`, `unreachable` or `unchecked`
 rows, or a `fallback` to dual queries on a binding in `requireSingleQuery`.

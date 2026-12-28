@@ -275,7 +275,9 @@ See the [page format, discovery and CI exceptions](https://github.com/savoy9/dax
 In the SDK, pass the same options you would give `registerFabricTarget` (no
 registration or rendering needed). Only `targetId`, `query` and the client's
 cached schema are read. Include `bindingId` to choose a named use. The object
-keys below are query IDs, not component or binding IDs.
+keys below are query IDs, not component or binding IDs. To reuse a named
+template across registrations, pass the same `InteractiveQuery` object and
+model snapshot for each target.
 
 ```ts
 import { checkPageCoverage } from "dax-interact/coverage";

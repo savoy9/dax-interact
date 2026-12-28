@@ -5,6 +5,7 @@ pub(crate) struct HighlightOutput {
     pub ordinal: Option<usize>,
     supported: bool,
     pub pair: Option<Id>,
+    evaluations: HashSet<Id>,
 }
 
 pub(crate) struct HighlightPair<'a> {
@@ -193,8 +194,8 @@ impl Plan {
             let supported = role == "measure"
                 || matches!(role, "unknown" | "expression")
                     && evaluations
-                        .into_iter()
-                        .any(|e| self.depends_on_evaluation(e) || self.reads_filter_context(e));
+                        .iter()
+                        .any(|&e| self.depends_on_evaluation(e) || self.reads_filter_context(e));
             let pair =
                 expression.filter(|e| supported && can_pair && self.state.pairable.contains(e));
             self.highlight_outputs.push(HighlightOutput {
@@ -202,6 +203,7 @@ impl Plan {
                 ordinal,
                 supported,
                 pair,
+                evaluations,
             });
         }
     }
@@ -211,12 +213,12 @@ impl Plan {
         sources: &[String],
         highlights: &[Value],
     ) -> Result<Option<bool>, &'static str> {
-        fn dependencies(output: &Value) -> impl Iterator<Item = &str> {
+        fn dependencies(output: &Value) -> impl Iterator<Item = String> {
             let lineage = &output["lineage"];
             list(&lineage["dependencies"])
                 .iter()
                 .chain(lineage.get("source"))
-                .filter_map(|source| source["table"].as_str())
+                .filter_map(|source| source["table"].as_str().map(str::to_owned))
         }
         if self.model.schema.is_null() {
             return Ok(None);
@@ -226,12 +228,20 @@ impl Plan {
         if highlights.is_empty() {
             tables.extend(outputs.iter().flat_map(dependencies));
             for site in &self.sites {
-                tables.extend(site.tables.iter().map(String::as_str));
+                tables.extend(site.tables.iter().cloned());
             }
         } else {
             // Grouping keys and unselected measures are not highlight destinations.
             for reference in highlights {
-                tables.extend(dependencies(&outputs[self.output_index(reference, false)?]));
+                let index = self.output_index(reference, false)?;
+                tables.extend(dependencies(&outputs[index]));
+                // A table argument (e.g. COUNTROWS) has no column lineage.
+                for &expr in &self.highlight_outputs[index].evaluations {
+                    tables.extend(self.tables(expr));
+                    for var in self.active_dependencies(expr) {
+                        tables.extend(self.tables(var.expression));
+                    }
+                }
             }
         }
         Ok((!tables.is_empty()).then(|| {

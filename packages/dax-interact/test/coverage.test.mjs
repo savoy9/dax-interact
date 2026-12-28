@@ -65,6 +65,22 @@ test("SDK registrations win over inferred matches without loading, subscribing o
   assert.match(report.rows[0].reason, /reaches a table/);
 });
 
+test("SDK registrations can reuse the same named template without duplicating its component associations", async t => {
+  const configuration = config({ bars, left: visual, right: visual });
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const query = { dax: total, bindings: { amount: { ...binding, componentIds: ["left", "right"] } } };
+  const registrations = {
+    a: { query, targetId: "left", client, bindingId: "amount" },
+    b: { query, targetId: "right", client, bindingId: "amount" },
+  };
+  const report = await checkPageCoverage({ configuration }, { registrations });
+  assert.deepEqual(report.rows.map(r => [r.targetId, r.queryId, r.association, r.status]),
+    [["left", "a", "registered", "ok"], ["right", "b", "registered", "ok"]]);
+  registrations.b.query = { ...query, dax: subset };
+  await assert.rejects(checkPageCoverage({ configuration }, { registrations }), /Duplicate binding/);
+});
+
 test("grouped defaults include identity and preserve all Fabric scalar types; shapes extend or replace per source", async () => {
   const configuration = {
     ...config({ pick: { kind: "slicer", selectableFields: ["type", "month", "date", "flag"] }, orders: visual }),
@@ -101,6 +117,47 @@ test("source output identity uses direct lineage, including hidden grouped keys;
   const absent = await check(aliased, { ...schema, columns: schema.columns.filter(c => c.name !== "Account Type") });
   assert.equal(absent.rows.find(r => r.probe.fields[0] === "type").code, "schema.missingField");
   assert.equal(absent.failed, true);
+});
+
+test("replacing probe shapes cannot hide missing source fields or a broken source binding", async () => {
+  const configuration = config({ slicer: { ...slicer, selectableFields: ["type", "key"] }, trend: visual });
+  const page = { configuration, probes: { slicer: { replaceDefaults: true, add: [{ kind: "blank", fields: ["type"] }] } } };
+  const queries = { "slicer.dax": { schema, query: "EVALUATE VALUES(Account[Account Type])" },
+    "trend.dax": { schema, query: table } };
+  const report = await checkPageCoverage(page, { queries });
+  assert.deepEqual(report.sources[0].missing, ["key"]);
+  assert.equal(report.failed, true);
+  const registry = { slicer: [{ queryId: "slicer.dax", bindingId: "nonexistent" }] };
+  const broken = await checkPageCoverage({ configuration: config({ slicer, trend: visual }), registry }, { queries });
+  assert.equal(broken.sources[0].code, "binding.unresolved");
+  assert.equal(broken.failed, true);
+});
+
+test("only a consumed probe bypasses relationship checks, not a default applied alongside injection", async () => {
+  const configuration = config({ slicer, card: visual });
+  const dax = `EVALUATE ROW("N", CALCULATE(SUM('Budget Rate'[Rate]), @P))`;
+  const check = async P => (await checkPageCoverage({ configuration }, { queries: {
+    "card.dax": { schema, query: { dax, parameters: { P } } },
+  } })).rows[0];
+  const unrelated = await check({ kind: "filterSlot", column: { table: "Budget Rate", column: "Rate" }, default: [2] });
+  assert.equal(unrelated.status, "unreachable");
+  assert.equal(unrelated.strategy.injectedSites, 1);
+  const bound = await check({ kind: "filterSlot", column: fields.type });
+  assert.equal(bound.status, "ok");
+  assert.equal(bound.strategy.injectedSites, 0);
+});
+
+test("COUNTROWS highlights use only the selected table dependency when column lineage is unknown", async () => {
+  const configuration = config({ bars, chart: visual });
+  const dax = `EVALUATE ROW("N", COUNTROWS('Budget Rate'), "M", COUNTROWS('Invoices'), "Other", CALCULATE(1))`;
+  const select = name => ({ ...binding, highlightOutputs: [{ name }], componentIds: ["chart"] });
+  const bindings = { budget: select("N"), invoices: select("M"), unknown: select("Other") };
+  const queries = { card: { schema, query: { dax, bindings } } };
+  const result = await checkPageCoverage({ configuration }, { queries });
+  assert.deepEqual(result.rows.map(r => [r.bindingId, r.status]),
+    [["budget", "unreachable"], ["invoices", "ok"], ["unknown", "unchecked"]]);
+  assert.equal(result.rows[2].code, "filter.unknown");
+  assert.equal(result.rows[2].failed, true);
 });
 
 test("relationship evidence distinguishes disconnected placement from refusal and checks selected highlight lineage", async () => {
