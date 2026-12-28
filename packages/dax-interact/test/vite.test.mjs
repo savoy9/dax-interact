@@ -12,6 +12,7 @@ import { build, createLogger, createServer, normalizePath, preview } from "vite"
 import { installPacked } from "./packed.mjs";
 import { DaxClient } from "dax-interact";
 import { daxPlugin } from "dax-interact/build";
+import { WasmEngine } from "../dist/dax_interact_wasm.js";
 import { queryDeclarations } from "../dist/vite.js";
 
 test("literal stars share one SDK fallback without widening ordinary imports", t => {
@@ -361,6 +362,34 @@ function buildProject(t, config, entry) {
     return import(pathToFileURL(join(root, "dist", "entry.mjs")));
   } };
 }
+
+test("unused parameter types follow Core binding identities, not DAXR2022 wording", async t => {
+  const { root } = buildProject(t, JSON.stringify({ queries: { "count.dax": { parameters: {
+    Count: { kind: "scalar" }, Extra: { kind: "scalar" }, Other: { kind: "scalar" },
+  } } } }), "");
+  writeFileSync(join(root, "count.dax"), 'EVALUATE ROW("N", @count)');
+  const generate = async () => {
+    const plugin = daxPlugin(), warnings = [];
+    plugin.configResolved({ root });
+    await plugin.buildStart.call({ addWatchFile() {}, warn(message) { warnings.push(message); } });
+    return { warnings: warnings.join("\n"), types: readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8") };
+  };
+  const original = await generate();
+  assert.match(original.warnings, /DAXR2022_UNUSED_PARAMETER: Unused binding @Extra\./);
+  assert.match(original.types, /"Count": NonNullable/);
+  assert.match(original.types, /"Extra"\?: never/);
+  assert.match(original.types, /"Other"\?: never/);
+  const prepare = WasmEngine.prototype.prepareQuery;
+  t.mock.method(WasmEngine.prototype, "prepareQuery", function (...args) {
+    const plan = JSON.parse(prepare.apply(this, args));
+    for (const d of plan.analysis.diagnostics)
+      if (d.code === "DAXR2022_UNUSED_PARAMETER") d.message = "Parameter not referenced.";
+    return JSON.stringify(plan);
+  });
+  const changed = await generate();
+  assert.match(changed.warnings, /DAXR2022_UNUSED_PARAMETER: Parameter not referenced\./);
+  assert.equal(changed.types, original.types);
+});
 
 test("interactive imports reject lossy defaults but accept equivalent decimal notation", async t => {
   for (const token of ["1e400", "1e-400", "0.12345678901234567891", "9007199254740993", "1.20e+1", "0e-400"]) {

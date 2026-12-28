@@ -118,17 +118,22 @@ function compile(engine: WasmEngine, input: Input, warn: (message: string) => vo
       return value;
     }) };
     let requiredFilter: string | undefined;
-    if (!unsafeNumber && Object.keys(query.parameters ?? {}).length) {
+    const names = Object.keys(query.parameters ?? {});
+    const unused = new Set<string>();
+    if (!unsafeNumber && names.length) {
       const result: RewriteResult = JSON.parse(engine.rewritePrepared(plan.handle, "{}"));
       if (result.status === "ok" && canBypass({ ...query, defaultDax: result.dax })) query.defaultDax = result.dax;
-      // A non-elidable TREATAS reports the expression, not the parameter. Don't guess between bindings.
+      // Core reports the authored parameter sites even when the default rewrite is refused.
       const bound = result.appliedStrategy.boundParameters;
+      if (analysis.diagnostics.some(d => d.code === "DAXR2022_UNUSED_PARAMETER")) {
+        const used = new Set(bound.map(identifierKey));
+        for (const name of names) if (!used.has(identifierKey(name))) unused.add(name);
+      }
+      // A non-elidable TREATAS reports the expression, not the parameter. Don't guess between bindings.
       if (result.status === "refused" && bound.length === 1 &&
           result.diagnostics.some(d => d.code === "DAXR2020_UNBOUND_REQUIRED_PARAMETER"))
         requiredFilter = identifierKey(bound[0]);
     }
-    // Core identifies unused bindings by name only in the DAXR2022 message.
-    const unused = new Set(analysis.diagnostics.filter(d => d.code === "DAXR2022_UNUSED_PARAMETER").map(d => d.message));
     return { input, query, unsafeNumber, unused, requiredFilter };
   } finally {
     if ("handle" in plan) engine.releaseQuery(plan.handle);
@@ -225,7 +230,7 @@ export function queryDeclarations(artifacts: Iterable<Artifact>, allowed?: (inpu
     const model: ModelSchema | undefined = raw ? models.get(raw) ?? JSON.parse(raw) : undefined;
     if (raw && model) models.set(raw, model);
     const fields = Object.entries(artifact?.query.parameters ?? {}).map(([name, binding]) => {
-      if (artifact?.unused.has(`Unused binding @${name}.`)) return `${JSON.stringify(name)}?: never`;
+      if (artifact?.unused.has(name)) return `${JSON.stringify(name)}?: never`;
       const required = binding.onEmpty === "error" ||
         binding.kind === "filterValues" && artifact?.requiredFilter === identifierKey(name) ||
         binding.kind === "scalar" && (binding.default == null || binding.onEmpty === "elide");
