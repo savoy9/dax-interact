@@ -431,6 +431,16 @@ test("prepared bindings distinguish subtotals by the rewrite-added grouping key"
     assert.deepEqual(result.matched, [false, true]);
     assert.deepEqual(result.highlighted.rows, [["Jan", null, true, null, null], ["Feb", null, true, null, 99]]);
     assert.deepEqual(result.extraSubsetRows, []);
+    const withHelper = key => normalizeHighlightResult({ ...input, groupingKeys: [...binding.groupingKeys, key] });
+    assert.throws(() => withHelper({ name: "month start" }),
+      /"Month Start".*rewrite-added.*not a prepared.*automatically.*connector/i);
+    assert.deepEqual(withHelper("Month Start"), result);
+    assert.deepEqual(withHelper({ baseline: 0, highlight: 4 }), result);
+    assert.throws(() => withHelper({ name: "Year Month", ordinal: 1 }), /Missing or ambiguous prepared grouping key/);
+    const duplicateNames = plan.analysis.outputColumns.map(c =>
+      c.name === "Label" || c.name === "Sales" ? { ...c, name: "Month Start" } : c);
+    assert.throws(() => normalizeHighlightResult({ ...input, analysis: { ...input.analysis, outputColumns: duplicateNames },
+      groupingKeys: [{ name: "Month Start" }] }), /Missing or ambiguous prepared grouping key/);
     assert.throws(() => normalizeHighlightResult({ ...input, addedOutputColumns: [] }), /result\.addedOutputColumns/);
     const ambiguous = { ...input.table, columns: columns.map(c => c.name === "Label" ? columns[0] : c) };
     assert.throws(() => normalizeHighlightResult({ ...input, table: ambiguous }), /Ambiguous baseline column/);
@@ -493,6 +503,10 @@ test("a rewrite-added SELECTCOLUMNS sort alias is not a required key", async t =
     highlightTable: { columns, rows: [["Jan", 5, "2025-01-01"]] },
   });
   assert.deepEqual(prepared.highlighted.rows, result.highlighted.rows);
+  assert.throws(() => normalizeHighlightResult({
+    analysis: plan.analysis, appliedStrategy, addedOutputColumns, highlightOutputs,
+    groupingKeys: [{ name: "Label" }, { name: "__ix_sort0" }], table: result.all, highlightTable: result.highlighted,
+  }), /Missing or ambiguous prepared grouping key/);
 });
 
 test("inferred highlight identity includes authored grouping keys reclassified as sort helpers", async t => {
