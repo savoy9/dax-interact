@@ -143,6 +143,23 @@ impl WasmEngine {
         )
     }
 
+    #[wasm_bindgen(js_name = buildSchemaSnapshot)]
+    pub fn build_schema_snapshot(
+        &self,
+        tables: &str,
+        columns: &str,
+        relationships: &str,
+        measures: &str,
+        case_sensitive: bool,
+        collation: Option<String>,
+    ) -> String {
+        engine::build_schema_snapshot(
+            [tables, columns, relationships, measures],
+            case_sensitive,
+            collation.as_deref(),
+        )
+    }
+
     #[wasm_bindgen(js_name = cliDiffSchema)]
     pub fn cli_diff_schema(
         &self,

@@ -23,7 +23,7 @@ use indexmap::IndexMap;
 use model::*;
 pub use project::{ProjectQuery, init_project, resolve_project};
 pub use schema_diff::{check_failed, diff_schema};
-pub use schema_import::import_schema;
+pub use schema_import::{build_schema_snapshot, import_schema};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub use slicer::build_slicer_query;
