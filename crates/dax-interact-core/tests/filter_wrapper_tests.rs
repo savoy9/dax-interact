@@ -175,7 +175,7 @@ fn grouped_result_intersects_summary_once_before_scoped_aggregation() {
             assert_eq!(expected, grouped_rows(result["dax"].as_str().unwrap()));
             let dual = run_rewrite(
                 query,
-                &json!({"highlightMode":"dualQuery","highlights":[since_january()]}),
+                &json!({"highlightMode":"dualQuery","highlightOutputs": [{"name":"V"}], "highlights":[since_january()]}),
                 schema,
             );
             assert_eq!(query, dual["dax"]);
@@ -213,7 +213,7 @@ fn result_wrapper_hints_control_filter_and_dual_placement() {
         let target = query.replace("ignore-filters", "filter-target");
         for request in [
             json!({"filters":[selection]}),
-            json!({"highlights":[selection],"highlightMode":"dualQuery"}),
+            json!({"highlightOutputs": [{"name":"V"}], "highlights":[selection],"highlightMode":"dualQuery"}),
         ] {
             let ignored = run_rewrite(&query, &request, None);
             assert!(
@@ -258,7 +258,7 @@ fn grouped_result_rejects_uncertain_keys_and_context_overrides() {
     for query in [GROUPED, &targeted] {
         let result = run_rewrite(
             query,
-            &json!({"highlightMode":"dualQuery","highlights":[conflict]}),
+            &json!({"highlightMode":"dualQuery","highlightOutputs": [{"name":"V"}], "highlights":[conflict]}),
             None,
         );
         assert!(
@@ -418,7 +418,7 @@ fn rolling_window_respects_ignored_projection_inside_parentheses() {
     );
     for request in [
         json!({"filters":[since_january()]}),
-        json!({"highlights":[since_january()], "highlightMode":"dualQuery"}),
+        json!({"highlights":[since_january()], "highlightMode":"dualQuery", "highlightOutputs":[{"name":"Rolling"}]}),
     ] {
         let result = run_rewrite(&query, &request, None);
         let output = if request["highlights"].is_array() {
@@ -451,13 +451,14 @@ VAR DayKeys = SELECTCOLUMNS(Days, "AsOfDay", 'T'[D])"#;
                 format!("DEFINE\n{definitions}\nEVALUATE ADDCOLUMNS(DayKeys, \"N\", [KeyCount])");
             for request in [
                 json!({"filters":[selection]}),
-                json!({"highlights":[selection], "highlightMode":"dualQuery"}),
+                json!({"highlights":[selection], "highlightMode":"dualQuery", "highlightOutputs":[{"name":"N"}]}),
             ] {
                 let result = run_rewrite(&query, &request, None);
                 assert!(
                     result["dax"].is_null()
                         && result["highlightDax"].is_null()
-                        && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"),
+                        && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET")
+                        && !has_diag(&result, "DAXR2001_INVALID_REQUEST"),
                     "{query}: {result}"
                 );
             }
@@ -518,7 +519,7 @@ EVALUATE ADDCOLUMNS(DayKeys, "Rolling", {ROLLING})"#
         assert_eq!(expected, rows(result["dax"].as_str().unwrap()));
         let dual = success(
             &query,
-            &json!({"highlights":[selection], "highlightMode":"dualQuery"}),
+            &json!({"highlights":[selection], "highlightMode":"dualQuery", "highlightOutputs":[{"name":"Rolling"}]}),
             Some(&model),
         );
         assert_eq!(query, dual["dax"]);

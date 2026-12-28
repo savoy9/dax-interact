@@ -69,10 +69,14 @@ export interface SlicerQuery {
   /** Returned columns in order; use their values as the next cursor. */
   cursorFields: Field[];
 }
+/** Identity in the prepared output, before any sort helpers or pairs are added. */
+export type OutputReference = { name: string; ordinal?: number } | { name?: string; ordinal: number };
 export interface InteractionRequest {
   /** Collect shareable planner decisions for this rewrite only. */
   explain?: boolean;
   filters?: readonly Predicate[]; highlights?: readonly Predicate[];
+  /** Required and nonempty for active highlights, including separate-query modes. */
+  highlightOutputs?: readonly OutputReference[];
   highlightMode?: "auto" | "singleQuery" | "dualQuery" | "highlightOnly"; baselineCached?: boolean;
   orderBy?: readonly SortKey[]; startAt?: Cursor;
   parameters?: Record<string, Scalar | Values | Predicate>; config?: QueryConfig;
@@ -100,7 +104,10 @@ export interface OutputColumn extends OutputIdentity {
   role: "column" | "groupingKey" | "measure" | "expression" | "sortHelper" | "rollupFlag" | "unknown";
   lineage: OutputLineage; dataType?: string;
 }
-export interface AddedOutputColumn extends OutputIdentity { role: "sortHelper" | "highlight" }
+export type AddedOutputColumn = OutputIdentity & (
+  | { role: "sortHelper" }
+  | { role: "highlight"; baseline: OutputIdentity }
+);
 export interface QueryAnalysis {
   tier: "Canonical" | "Hybrid" | "Parameterized" | "Incompatible";
   capabilities: Capabilities; variables: VariableAnalysis[]; diagnostics: Diagnostic[];

@@ -653,7 +653,7 @@ fn highlight_preserves_window() {
     for name in ["02-pbi-style", "04-round-2", "03-round-1"] {
         let result = success(
             &fixture(&format!("{name}.dax")),
-            &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+            &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
             None,
         );
         let hl = result["highlightDax"].as_str().unwrap();
@@ -749,7 +749,7 @@ fn shared_variable_remains_eligible_when_reached_as_output() {
     );
     let result = success(
         query,
-        &json!({ "highlights": account_filters(), "highlightMode": "singleQuery" }),
+        &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "singleQuery" }),
         None,
     );
     assert!(
@@ -877,9 +877,8 @@ fn actual_lineage_and_date_cursor() {
 
 #[test]
 fn authored_order_and_dual_state() {
-    let query =
-        r#"EVALUATE SELECTCOLUMNS(Invoices, "Day", 'Invoices'[Billing Date]) ORDER BY [Day] ASC"#;
-    let request = json!({ "highlights": account_filters(), "highlightMode": "dualQuery" });
+    let query = r#"EVALUATE SELECTCOLUMNS(Invoices, "Day", 'Invoices'[Billing Date], "Sales", [Net sales EUR]) ORDER BY [Day] ASC"#;
+    let request = json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" });
     let first = success(query, &request, None);
     let mut page = request.clone();
     page["startAt"] = json!({ "values": ["2025-02-01"], "stateHash": first["stateHash"] });
@@ -916,7 +915,7 @@ fn highlights_cover_every_measure_without_changing_nonblank_rows() {
         "EVALUATE SUMMARIZECOLUMNS('Trend Date'[Year Month], \"A\", [Net sales EUR],\n",
         "    \"B\", [Net sales EUR] * 1.1, \"C\", CALCULATE([Invoiced EUR]))"
     );
-    let request = json!({ "highlights": account_filters(), "highlightMode": "singleQuery" });
+    let request = json!({ "highlightOutputs": [{"name":"A"}, {"name":"B"}, {"name":"C"}], "highlights": account_filters(), "highlightMode": "singleQuery" });
     let result = success(query, &request, None);
     let out = result["dax"].as_str().unwrap();
     for label in ["A", "B", "C"] {
@@ -1372,8 +1371,12 @@ fn precomputed_scalar_disables_partial_pairing() {
         for v in analysis["variables"].as_array().unwrap() {
             assert_eq!("evaluation", v["classification"]);
         }
-        assert_eq!(false, analysis["capabilities"]["singleQueryHighlight"]);
-        let r = success(&query, &json!({ "highlights": account_filters() }), None);
+        assert_eq!(true, analysis["capabilities"]["singleQueryHighlight"]);
+        let r = success(
+            &query,
+            &json!({ "highlightOutputs": [{"name":"A"}], "highlights": account_filters() }),
+            None,
+        );
         assert_eq!("dualQuery", r["appliedStrategy"]["highlightMode"]);
         assert!(
             r["highlightDax"]
@@ -1384,7 +1387,7 @@ fn precomputed_scalar_disables_partial_pairing() {
         assert!(
             run_rewrite(
                 &query,
-                &json!({ "highlights": account_filters(), "highlightMode": "singleQuery" }),
+                &json!({ "highlightOutputs": [{"name":"A"}], "highlights": account_filters(), "highlightMode": "singleQuery" }),
                 Some(&schema_value())
             )["dax"]
                 .is_null()
@@ -1395,7 +1398,11 @@ fn precomputed_scalar_disables_partial_pairing() {
 #[test]
 fn precomputed_table_and_scalar_kpi_receive_highlight_at_definition() {
     let table = r#"EVALUATE VAR t = CALCULATETABLE(Invoices) RETURN ROW("N", COUNTROWS(t))"#;
-    let r = success(table, &json!({ "highlights": account_filters() }), None);
+    let r = success(
+        table,
+        &json!({ "highlightOutputs": [{"name":"N"}], "highlights": account_filters() }),
+        None,
+    );
     assert_eq!("dualQuery", r["appliedStrategy"]["highlightMode"]);
     assert!(
         r["highlightDax"]
@@ -1414,7 +1421,7 @@ fn precomputed_table_and_scalar_kpi_receive_highlight_at_definition() {
     assert!(
         success(
             scalar,
-            &json!({ "highlights": account_filters(), "highlightMode": "highlightOnly" }),
+            &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "highlightOnly" }),
             None
         )["dax"]
             .as_str()

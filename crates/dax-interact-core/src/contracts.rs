@@ -308,8 +308,9 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
     }
     let fields = match kind {
         "request" => {
-            "explain:bool filters:[]predicate highlights:[]predicate highlightMode:str baselineCached:bool orderBy:[]sort startAt:cursor parameters:map config:config"
+            "explain:bool filters:[]predicate highlights:[]predicate highlightOutputs:[]outputRef highlightMode:str baselineCached:bool orderBy:[]sort startAt:cursor parameters:map config:config"
         }
+        "outputRef" => "name:str ordinal:int",
         "slicer" => {
             "field:field key:field filters:[]predicate includeSelf:bool nonEmptyMeasure:measure search:str includeBlank:bool pageSize:int after:cursor"
         }

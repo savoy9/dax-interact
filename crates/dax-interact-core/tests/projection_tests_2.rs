@@ -24,11 +24,11 @@ fn local_count_cannot_highlight_shared_query_table() {
     let query = concat!(
         "EVALUATE VAR rows = VALUES('Account'[Key])\n",
         "VAR result = VAR n = COUNTROWS(rows) RETURN TOPN(n, rows, 'Account'[Key], ASC)\n",
-        "RETURN result"
+        "RETURN ADDCOLUMNS(result, \"Sales\", [Net sales EUR])"
     );
     let result = run_rewrite(
         query,
-        &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+        &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
         Some(&schema_value()),
     );
     assert!(result["dax"].is_null());
@@ -62,7 +62,7 @@ fn extracted_count_gets_ordinary_filters_but_not_highlights() {
         "SWITCH(TRUE(), ISFILTERED('Account'[Key]), 1, 10)",
     ] {
         let query = format!(
-            "EVALUATE VAR n = {count} RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)"
+            "EVALUATE VAR n = {count} RETURN TOPN(n, ADDCOLUMNS(VALUES('Account'[Key]), \"Sales\", [Net sales EUR]), 'Account'[Key], ASC)"
         );
         assert!(
             success(&query, &account_request(), None)["dax"]
@@ -72,14 +72,16 @@ fn extracted_count_gets_ordinary_filters_but_not_highlights() {
         );
         let highlighted = success(
             &query,
-            &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+            &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
             None,
         );
         assert!(
             highlighted["highlightDax"]
                 .as_str()
                 .unwrap()
-                .contains(&format!("VAR n = {count} RETURN TOPN(n, CALCULATETABLE("))
+                .contains(&format!(
+                    "VAR n = {count} RETURN TOPN(n, CALCULATETABLE(ADDCOLUMNS("
+                ))
         );
     }
 }
@@ -99,10 +101,10 @@ fn authored_filter_table_is_not_wrapped_as_a_context_sensitive_scalar() {
 
 #[test]
 fn calculate_table_inspects_local_count_and_prunes_redundant_return_site() {
-    let query = "EVALUATE CALCULATETABLE(VAR n = COUNTROWS(VALUES('Account'[Account Type])) RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC))";
+    let query = "EVALUATE ADDCOLUMNS(CALCULATETABLE(VAR n = COUNTROWS(VALUES('Account'[Account Type])) RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)), \"Sales\", [Net sales EUR])";
     let result = run_rewrite(
         query,
-        &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+        &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
         Some(&schema_value()),
     );
     assert!(result["dax"].is_null());
@@ -126,7 +128,7 @@ fn calculate_table_inspects_local_count_and_prunes_redundant_return_site() {
 fn disconnected_count_does_not_block_highlight() {
     let query = r#"EVALUATE ADDCOLUMNS(TOPN(IF(HASONEVALUE('Product Type'[Type]), 1, 10), VALUES('Account'[Key]), 'Account'[Key], ASC), "Sales", [Net sales EUR])"#;
     for mode in ["dualQuery", "highlightOnly"] {
-        let req = json!({ "highlights": account_filters(), "highlightMode": mode });
+        let req = json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": mode });
         let result = success(query, &req, None);
         let dax = result["highlightDax"]
             .as_str()
@@ -134,7 +136,7 @@ fn disconnected_count_does_not_block_highlight() {
             .unwrap();
         assert!(dax.contains("CALCULATETABLE(ADDCOLUMNS(TOPN(IF(HASONEVALUE('Product Type'[Type]), 1, 10), CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_hl1))"));
         let reachable = json!({
-            "highlights": [{
+            "highlightOutputs": [{"name":"Sales"}], "highlights": [{
                 "kind": "set",
                 "column": { "table": "Product Type", "column": "Type" },
                 "values": ["Parts"]
@@ -153,12 +155,12 @@ fn top_count_only_table_keeps_baseline_rows() {
     let query = concat!(
         "EVALUATE VAR typesSeen = VALUES('Account'[Account Type])\n",
         "VAR n = COUNTROWS(typesSeen)\n",
-        "RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC)"
+        "RETURN ADDCOLUMNS(TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC), \"Sales\", [Net sales EUR])"
     );
     for mode in ["dualQuery", "highlightOnly"] {
         let result = success(
             query,
-            &json!({ "highlights": account_filters(), "highlightMode": mode }),
+            &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": mode }),
             None,
         );
         let dax = result["highlightDax"]
@@ -186,12 +188,12 @@ fn shared_top_count_table_cannot_be_highlighted() {
     let query = concat!(
         "EVALUATE VAR rows = VALUES('Account'[Key])\n",
         "VAR n = COUNTROWS(rows)\n",
-        "RETURN TOPN(n, rows, 'Account'[Key], ASC)"
+        "RETURN ADDCOLUMNS(TOPN(n, rows, 'Account'[Key], ASC), \"Sales\", [Net sales EUR])"
     );
     for mode in ["dualQuery", "highlightOnly"] {
         let result = run_rewrite(
             query,
-            &json!({ "highlights": account_filters(), "highlightMode": mode }),
+            &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": mode }),
             Some(&schema_value()),
         );
         assert!(result["dax"].is_null());
@@ -222,14 +224,14 @@ fn context_sensitive_count_rejects_enclosing_highlight_but_allows_pairs() {
         );
         let result = run_rewrite(
             &query,
-            &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+            &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
             Some(&schema_value()),
         );
         assert!(result["dax"].is_null());
         assert!(has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
         let paired = success(
             &query,
-            &json!({ "highlights": account_filters(), "highlightMode": "singleQuery" }),
+            &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "singleQuery" }),
             None,
         );
         let p_dax = paired["dax"].as_str().unwrap();
@@ -251,11 +253,11 @@ fn local_count_inside_projection_is_not_isolated_from_highlights() {
         "VAR sizeValue = COUNTROWS(VALUES('Account'[Account Type])) VAR n = sizeValue",
     ] {
         let query = format!(
-            r#"EVALUATE SELECTCOLUMNS({declaration} RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC), "K", 'Account'[Key])"#
+            r#"EVALUATE SELECTCOLUMNS({declaration} RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC), "K", 'Account'[Key], "Sales", [Net sales EUR])"#
         );
         let result = run_rewrite(
             &query,
-            &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+            &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
             Some(&schema_value()),
         );
         assert!(result["dax"].is_null());
@@ -272,7 +274,7 @@ fn local_constant_count_is_not_a_context_sensitive_table_reference() {
     let query = r#"EVALUATE ADDCOLUMNS(VAR n = 2 + 3 RETURN TOPN(n, VALUES('Account'[Key]), 'Account'[Key], ASC), "Sales", [Net sales EUR])"#;
     let result = success(
         query,
-        &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+        &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
         None,
     );
     assert!(
@@ -286,9 +288,9 @@ fn local_constant_count_is_not_a_context_sensitive_table_reference() {
 #[test]
 fn enclosing_highlight_requires_extracted_top_count() {
     let count = "COUNTROWS(VALUES('Account'[Account Type]))";
-    let query = r#"EVALUATE SELECTCOLUMNS(TOPN(COUNTROWS(VALUES('Account'[Account Type])), VALUES('Account'[Key]), 'Account'[Key], ASC), "K", 'Account'[Key])"#;
+    let query = r#"EVALUATE SELECTCOLUMNS(TOPN(COUNTROWS(VALUES('Account'[Account Type])), VALUES('Account'[Key]), 'Account'[Key], ASC), "K", 'Account'[Key], "Sales", [Net sales EUR])"#;
     for mode in ["dualQuery", "highlightOnly"] {
-        let req = json!({ "highlights": account_filters(), "highlightMode": mode });
+        let req = json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": mode });
         let refused = run_rewrite(query, &req, Some(&schema_value()));
         assert!(refused["dax"].is_null());
         assert!(has_diag_with_hint(
@@ -319,7 +321,7 @@ fn enclosing_highlight_requires_extracted_top_count() {
 
 #[test]
 fn inline_top_count_is_filtered_but_not_highlighted() {
-    let query = "EVALUATE TOPN(COUNTROWS(VALUES('Account'[Account Type])), VALUES('Account'[Key]), 'Account'[Key], ASC)";
+    let query = "EVALUATE TOPN(COUNTROWS(VALUES('Account'[Account Type])), ADDCOLUMNS(VALUES('Account'[Key]), \"Sales\", [Net sales EUR]), 'Account'[Key], ASC)";
     let filtered = success(query, &account_request(), None);
     assert!(
         filtered["dax"]
@@ -329,14 +331,14 @@ fn inline_top_count_is_filtered_but_not_highlighted() {
     );
     let highlighted = success(
         query,
-        &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+        &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
         None,
     );
     assert!(
         highlighted["highlightDax"]
             .as_str()
             .unwrap()
-            .contains("TOPN(COUNTROWS(VALUES('Account'[Account Type])), CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_hl1))")
+            .contains("TOPN(COUNTROWS(VALUES('Account'[Account Type])), CALCULATETABLE(ADDCOLUMNS(CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_hl1))")
     );
 }
 
@@ -451,7 +453,11 @@ fn unknown_grouping_or_join_input_cannot_be_partially_highlighted() {
         r#"NATURALLEFTOUTERJOIN(DISTINCT(UNION(ROW("A", [Net sales EUR]), ROW("A", [Invoiced EUR]))), ROW("A", 1, "B", [Net quantity]))"#,
     ] {
         let query = format!("EVALUATE {output}");
-        let result = success(&query, &json!({ "highlights": account_filters() }), None);
+        let result = success(
+            &query,
+            &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters() }),
+            None,
+        );
         assert_eq!("dualQuery", result["appliedStrategy"]["highlightMode"]);
         assert!(
             result["highlightDax"]
@@ -504,7 +510,7 @@ fn trend_filter_input_matches_inline_placement() {
         }
         let dual = success(
             &bound,
-            &json!({"highlights": account_filters(), "highlightMode": "dualQuery"}),
+            &json!({"highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery"}),
             Some(&schema),
         );
         let highlight = dual["highlightDax"].as_str().unwrap();
@@ -1026,6 +1032,7 @@ fn inline_scalar_reset_keeps_nonvisual_at_the_grouping_site() {
 fn paired_and_dual_highlights_keep_the_baseline_selection_outside_the_reset() {
     let query = r#"EVALUATE CALCULATETABLE(ROW("N", [Net sales EUR]), REMOVEFILTERS('Account'))"#;
     let mut request = account_request();
+    request["highlightOutputs"] = json!([{"name":"N"}]);
     request["highlights"] = json!([date_filter()]);
     for (mode, key, projection) in [
         (
@@ -1089,7 +1096,7 @@ fn inline_reset_keeps_highlight_modes_consistent() {
         ("dualQuery", "highlightDax", appended),
         ("highlightOnly", "dax", appended),
     ] {
-        let request = json!({"highlights": account_filters(), "highlightMode": mode});
+        let request = json!({"highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": mode});
         let result = success(query, &request, Some(&schema_value()));
         let dax = result[key].as_str().unwrap();
         assert!(dax.contains(expected), "{dax}");
@@ -1486,7 +1493,7 @@ fn projected_measure_only_defines_grain_when_consumed() {
         );
         let dax = success(
             &query,
-            &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+            &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
             None,
         )["highlightDax"]
             .as_str()
@@ -1540,7 +1547,7 @@ fn paired_measure_does_not_refer_to_elided_filter() {
     let result = success(
         query,
         &json!({
-            "highlights": account_filters(),
+            "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(),
             "highlightMode": "singleQuery",
             "config": {
                 "parameters": {
@@ -1584,7 +1591,7 @@ fn paired_measure_uses_edited_inline_slot_and_scale() {
             query,
             &json!({
                 "filters": filters,
-                "highlights": [date_filter()],
+                "highlightOutputs": [{"name":"Sales"}], "highlights": [date_filter()],
                 "highlightMode": "singleQuery",
                 "config": config
             }),
@@ -1609,7 +1616,7 @@ fn projection_boundary_edits_precede_paired_insertion() {
     let result = success(
         query,
         &json!({
-            "highlights": account_filters(),
+            "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(),
             "highlightMode": "singleQuery",
             "config": {
                 "parameters": {
@@ -1634,6 +1641,7 @@ fn paired_measure_replays_nested_filter_cluster_edits() {
         r#"EVALUATE ROW("N", COUNTROWS(SUMMARIZECOLUMNS('Account'[Key], ALL('Account'), @Slot)))"#;
     let mut req = account_request();
     req["config"] = json!({ "parameters": { "Slot": { "kind": "filterSlot" } } });
+    req["highlightOutputs"] = json!([{"name":"N"}]);
     req["highlights"] = json!([date_filter()]);
     req["highlightMode"] = json!("singleQuery");
     let result = success(query, &req, None);
@@ -1667,12 +1675,16 @@ fn add_columns_must_not_drop_inherited_measure_pairs() {
         );
         assert_eq!(
             "dualQuery",
-            success(&query, &json!({ "highlights": account_filters() }), None)["appliedStrategy"]["highlightMode"]
+            success(
+                &query,
+                &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters() }),
+                None
+            )["appliedStrategy"]["highlightMode"]
         );
         assert!(
             run_rewrite(
                 &query,
-                &json!({ "highlights": account_filters(), "highlightMode": "singleQuery" }),
+                &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters(), "highlightMode": "singleQuery" }),
                 Some(&schema_value())
             )["dax"]
                 .is_null()
@@ -1687,12 +1699,20 @@ fn join_preserves_left_measures_but_select_columns_can_discard_them() {
     let query = format!("EVALUATE NATURALLEFTOUTERJOIN({left}, {right})");
     assert_eq!(
         "dualQuery",
-        success(&query, &json!({ "highlights": account_filters() }), None)["appliedStrategy"]["highlightMode"]
+        success(
+            &query,
+            &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters() }),
+            None
+        )["appliedStrategy"]["highlightMode"]
     );
     let selected = format!(r#"EVALUATE SELECTCOLUMNS({left}, "B", [Invoiced EUR])"#);
     assert_eq!(
         "singleQuery",
-        success(&selected, &json!({ "highlights": account_filters() }), None)["appliedStrategy"]["highlightMode"]
+        success(
+            &selected,
+            &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters() }),
+            None
+        )["appliedStrategy"]["highlightMode"]
     );
     for file in ["03-round-1.dax", "04-round-2.dax"] {
         let analysis = run_analyze(&fixture(file), None, Some(&schema_value()));
@@ -1735,7 +1755,12 @@ fn parentheses_do_not_hide_query_variables() {
                 .iter()
                 .any(|v| v["name"] == "v" && v["classification"] == "evaluation")
         );
-        assert_eq!(false, analysis["capabilities"]["singleQueryHighlight"]);
+        assert_eq!(true, analysis["capabilities"]["singleQueryHighlight"]);
+        let request = json!({"highlights":account_filters(),"highlightOutputs":[{"name":"X"}]});
+        assert_eq!(
+            success(query, &request, None)["appliedStrategy"]["highlightMode"],
+            "dualQuery"
+        );
         assert!(
             success(query, &account_request(), None)["dax"]
                 .as_str()
@@ -1787,6 +1812,7 @@ fn initializer_ignore_hint_keeps_projection_pairable() {
         "RETURN ROW(\"N\", CALCULATE([Net sales EUR], t))"
     );
     let mut req = account_request();
+    req["highlightOutputs"] = json!([{"name":"N"}]);
     req["highlights"] = json!([date_filter()]);
     req["highlightMode"] = json!("singleQuery");
     let result = success(query, &req, None);
@@ -1854,7 +1880,11 @@ fn summarize_retains_computed_grouping_column() {
     let query = r#"EVALUATE SUMMARIZE(ADDCOLUMNS(VALUES('Account'[Key]), "A", [Net sales EUR]), 'Account'[Key], [A], "B", [Invoiced EUR])"#;
     assert_eq!(
         "dualQuery",
-        success(query, &json!({ "highlights": account_filters() }), None)["appliedStrategy"]["highlightMode"]
+        success(
+            query,
+            &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters() }),
+            None
+        )["appliedStrategy"]["highlightMode"]
     );
 }
 
@@ -1866,7 +1896,7 @@ fn inner_projection_scalar_is_not_a_grain_dependency() {
     );
     let result = success(
         query,
-        &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+        &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
         None,
     );
     assert!(
@@ -1922,7 +1952,7 @@ fn projected_window_key_keeps_baseline_start() {
         );
         let dax = success(
             &query,
-            &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+            &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
             None,
         )["highlightDax"]
             .as_str()
@@ -1943,7 +1973,7 @@ fn window_count_and_rank_keep_baseline_measures() {
     );
     let dax = success(
         query,
-        &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+        &json!({ "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
         None,
     )["highlightDax"]
         .as_str()
@@ -1964,7 +1994,7 @@ fn table_alias_does_not_turn_projection_measure_into_grain() {
     );
     let dax = success(
         query,
-        &json!({ "highlights": account_filters(), "highlightMode": "dualQuery" }),
+        &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters(), "highlightMode": "dualQuery" }),
         None,
     )["highlightDax"]
         .as_str()
@@ -2006,7 +2036,11 @@ fn left_join_column_cannot_become_highlight_key() {
         let query = format!(
             r#"EVALUATE {join}(ADDCOLUMNS(VALUES('Account'[Key]), "__hl_B", 1), ADDCOLUMNS(VALUES('Account'[Key]), "B", [Invoiced EUR]))"#
         );
-        let result = success(&query, &json!({ "highlights": account_filters() }), None);
+        let result = success(
+            &query,
+            &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters() }),
+            None,
+        );
         assert_eq!("dualQuery", result["appliedStrategy"]["highlightMode"]);
         assert!(
             result["highlightDax"]
@@ -2017,7 +2051,7 @@ fn left_join_column_cannot_become_highlight_key() {
         assert!(
             run_rewrite(
                 &query,
-                &json!({ "highlights": account_filters(), "highlightMode": "singleQuery" }),
+                &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters(), "highlightMode": "singleQuery" }),
                 Some(&schema_value())
             )["dax"]
                 .is_null()
@@ -2056,7 +2090,11 @@ fn parenthesized_missing_items_source_is_filtered_and_tracked() {
         "EVALUATE ADDCOLUMNS(ADDMISSINGITEMS('Trend Date'[Month Start],\n",
         "    (SUMMARIZECOLUMNS('Trend Date'[Month Start], \"A\", [Net sales EUR])), 'Trend Date'[Month Start]), \"B\", [Invoiced EUR])"
     );
-    let result = success(query, &json!({ "highlights": account_filters() }), None);
+    let result = success(
+        query,
+        &json!({ "highlightOutputs": [{"name":"B"}], "highlights": account_filters() }),
+        None,
+    );
     assert_eq!("dualQuery", result["appliedStrategy"]["highlightMode"]);
     assert!(
         result["highlightDax"]
@@ -2095,7 +2133,7 @@ fn authored_filter_tables_remain_pairable() {
                 true,
                 run_analyze(&query, config.as_ref(), Some(&schema_value()))["capabilities"]["singleQueryHighlight"]
             );
-            let mut req = json!({ "filters": [date_filter()], "highlights": account_filters() });
+            let mut req = json!({ "filters": [date_filter()], "highlightOutputs": [{"name":"Sales"}], "highlights": account_filters() });
             if let Some(cfg) = &config {
                 req["config"] = cfg.clone();
             }
@@ -2180,10 +2218,14 @@ fn unary_scalar_references_remain_visible() {
                 .iter()
                 .any(|v| v["name"] == "w" && v["classification"] == "evaluation")
         );
-        assert_eq!(false, analysis["capabilities"]["singleQueryHighlight"]);
+        assert_eq!(true, analysis["capabilities"]["singleQueryHighlight"]);
         assert_eq!(
             "dualQuery",
-            success(&query, &json!({ "highlights": account_filters() }), None)["appliedStrategy"]["highlightMode"]
+            success(
+                &query,
+                &json!({ "highlightOutputs": [{"name":"A"}], "highlights": account_filters() }),
+                None
+            )["appliedStrategy"]["highlightMode"]
         );
     }
 }
@@ -2220,11 +2262,17 @@ fn computed_input_alias_prevents_partial_highlight() {
         let query = format!(
             r#"EVALUATE SELECTCOLUMNS({input}, "Sales", [Computed], "Invoiced", [Invoiced EUR])"#
         );
+        let unknown = input.contains("UNION");
         assert_eq!(
-            false,
+            !unknown,
             run_analyze(&query, None, Some(&schema_value()))["capabilities"]["singleQueryHighlight"]
         );
-        let result = success(&query, &json!({ "highlights": account_filters() }), None);
+        let mut request =
+            json!({ "highlightOutputs": [{"name":"Invoiced"}], "highlights": account_filters() });
+        if !unknown {
+            request["highlightOutputs"] = json!([{"name":"Sales"},{"name":"Invoiced"}]);
+        }
+        let result = success(&query, &request, None);
         assert_eq!("dualQuery", result["appliedStrategy"]["highlightMode"]);
         assert!(!result["dax"].as_str().unwrap().contains("__hl_"));
     }
