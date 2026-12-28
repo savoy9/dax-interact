@@ -1,0 +1,214 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { InteractionManager } from "@microsoft/fabric-interaction-manager";
+import { DaxClient } from "dax-interact";
+import { checkPageCoverage } from "dax-interact/coverage";
+import { fields, schema, set } from "./fixtures.mjs";
+
+const visual = { selectableFields: [] };
+const bars = { selectableFields: ["type"] };
+const slicer = { ...bars, kind: "slicer" };
+const config = (components, rules = []) => ({ semanticModelId: "demo", fields, components, rules });
+const table = "EVALUATE VALUES(Invoices[Region Key])";
+const total = 'EVALUATE ROW("Amount", [Net sales EUR])';
+const subset = `EVALUATE SELECTCOLUMNS(SUMMARIZECOLUMNS('Account'[Account Type], "Sales", [Net sales EUR]),
+  "Name", 'Account'[Account Type], "Amount", [Sales] * 2)`;
+const binding = { groupingKeys: [], highlightOutputs: [{ name: "Amount" }] };
+const accept = ({ id, status, code }) => ({ id, status, code });
+
+test("v1.5 resolved effects check every named use, not matching component IDs or inactive routes", async () => {
+  const host = new InteractionManager(config({ bars, chart: visual, grid: visual, ignored: visual }, [
+    { sourceId: "bars", targetId: "grid", targetEffect: "filter" },
+    { sourceId: "bars", targetId: "ignored", targetEffect: "none" },
+  ]));
+  host.replaceSourceSelection("bars", [{ predicates: [set("type", "private value")] }]);
+  const before = host.getTargetState("chart");
+  const configuration = host.configuration;
+  const inputs = { queries: {
+    first: { schema, query: { dax: total, bindings: { revenue: { ...binding, componentIds: ["chart", "grid"] } } } },
+    second: { schema, query: { dax: subset, bindings: { amounts: { ...binding, groupingKeys: [{ ordinal: 0 }] } } } },
+    "chart.dax": { schema, query: "invalid" },
+  } };
+  const page = { configuration, registry: { chart: [{ queryId: "second", bindingId: "amounts" }] } };
+  const result = await checkPageCoverage(page, inputs);
+  assert.equal(result.failed, false);
+  assert.deepEqual(result.rows.map(r => [r.targetId, r.effect, r.bindingId, r.status, r.strategy.highlightMode]), [
+    ["chart", "highlight", "revenue", "ok", "singleQuery"],
+    ["chart", "highlight", "amounts", "fallback", "dualQuery"],
+    ["grid", "filter", "revenue", "ok", undefined],
+  ]);
+  assert.match(result.rows[1].reason, /Not all selected outputs can be paired/);
+  assert.equal(result.rows[1].code, "DAXR3012_HIGHLIGHT_FALLBACK");
+  assert.equal(host.getTargetState("chart"), before);
+  assert.doesNotMatch(JSON.stringify(result), /private value|EVALUATE/);
+  const strict = await checkPageCoverage({ ...page, requireSingleQuery: ["amounts"] }, inputs);
+  assert.deepEqual(strict.rows.filter(r => r.failed).map(r => r.bindingId), ["amounts"]);
+  assert.equal(strict.failed, true);
+});
+
+test("SDK registrations win over inferred matches without loading, subscribing or hydrating", async t => {
+  const configuration = config({ slicer, orders: visual, other: visual });
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const registration = { client, targetId: "orders", query: table, fields, execute: assert.fail,
+    manager: { getTargetState: assert.fail, subscribeTarget: assert.fail } };
+  const page = { configuration, registry: { other: [{ queryId: "shared" }] } };
+  const report = await checkPageCoverage(page, { registrations: { shared: registration },
+    queries: { "orders.dax": { schema, query: "invalid" } } });
+  assert.equal(report.failed, false);
+  assert.deepEqual(report.rows.map(r => [r.queryId, r.association]), [["shared", "registered"], ["shared", "explicit"]]);
+  assert.match(report.rows[0].reason, /reaches a table/);
+});
+
+test("grouped defaults include identity and preserve all Fabric scalar types; shapes extend or replace per source", async () => {
+  const configuration = {
+    ...config({ pick: { kind: "slicer", selectableFields: ["type", "month", "date", "flag"] }, orders: visual }),
+    fields: { ...fields, type: { ...fields.type, groupOnKeys: ["key"] },
+      date: { table: "Invoices", column: "Billing Date", dataType: "date" },
+      flag: { table: "Invoices", column: "OTD Indicator", dataType: "boolean" } },
+  };
+  const inputs = { queries: { "orders.dax": { schema, query: table } } };
+  const add = [{ kind: "blank", fields: ["type"] }, { kind: "range", fields: ["month"] },
+    { kind: "tuple", fields: ["type", "month"] }];
+  const check = replaceDefaults => checkPageCoverage({ configuration, probes: { pick: { add, replaceDefaults } } }, inputs);
+  const extended = await check(false);
+  assert.deepEqual(extended.rows.map(r => r.probe), [
+    ...["date", "flag", "key", "month", "type"].map(f => ({ kind: "set", fields: [f] })), ...add,
+  ]);
+  assert.equal(extended.failed, false, JSON.stringify(extended.rows.filter(r => r.failed)));
+  assert.deepEqual((await check(true)).rows.map(r => r.probe), add);
+  await assert.rejects(checkPageCoverage({ configuration, probes: { pick: { replaceDefaults: true, add: [] } } }), /probe/);
+  await assert.rejects(checkPageCoverage({ configuration, probes: { pick: { add: [{ kind: "range", fields: ["type"] }] } } }),
+    /Invalid range/);
+});
+
+test("source output identity uses direct lineage, including hidden grouped keys; missing model fields are visible", async () => {
+  const configuration = { ...config({ slicer, trend: visual }), fields: { ...fields, type: { ...fields.type, groupOnKeys: ["key"] } } };
+  const check = (query, model = schema) => checkPageCoverage({ configuration }, { queries: {
+    "slicer.dax": { schema, query }, "trend.dax": { schema: model, query: table },
+  } });
+  const aliased = `EVALUATE SELECTCOLUMNS('Account', "Label", 'Account'[Account Type], "Identity", 'Account'[Key])`;
+  assert.equal((await check(aliased)).failed, false);
+  const wrong = await check(`EVALUATE SELECTCOLUMNS('Account', "Account Type", 'Account'[Account Type] & "", "Key", 'Account'[Key] + 1)`);
+  assert.equal(wrong.failed, true);
+  assert.deepEqual(wrong.sources[0].missing, ["key", "type"]);
+  assert.equal(wrong.sources[0].code, "source.missingField");
+  const absent = await check(aliased, { ...schema, columns: schema.columns.filter(c => c.name !== "Account Type") });
+  assert.equal(absent.rows.find(r => r.probe.fields[0] === "type").code, "schema.missingField");
+  assert.equal(absent.failed, true);
+});
+
+test("relationship evidence distinguishes disconnected placement from refusal and checks selected highlight lineage", async () => {
+  const configuration = config({ bars, chart: visual, grid: visual, card: visual, broken: visual }, [
+    ...["grid", "card", "broken"].map(targetId => ({ sourceId: "bars", targetId, targetEffect: "filter" })),
+  ]);
+  const queries = {
+    "chart.dax": { schema, query: {
+      dax: `EVALUATE ROW("Sales", [Net sales EUR], "Rate", SUM('Budget Rate'[Rate]))`,
+      bindings: {
+        rates: { ...binding, componentIds: ["chart"], highlightOutputs: [{ ordinal: 1 }] },
+        sales: { ...binding, componentIds: ["chart"], highlightOutputs: [{ name: "Sales" }] },
+      },
+    } },
+    "card.dax": { schema, query: `EVALUATE ROW("N", SUM('Budget Rate'[Rate]))` },
+    "grid.dax": { schema: { ...schema, relationships: schema.relationships.map(r =>
+      r.toTable === "Account" ? { ...r, isActive: false } : r) }, query: table },
+    "broken.dax": { schema, query: "EVALUATE !!!" },
+  };
+  const result = await checkPageCoverage({ configuration }, { queries });
+  assert.deepEqual(result.rows.map(r => [r.targetId, r.status]), [
+    ["broken", "refused"], ["card", "unreachable"], ["chart", "unreachable"], ["chart", "ok"], ["grid", "unreachable"],
+  ]);
+  assert.equal(result.rows[0].code, "DAXR1000_PARSE");
+  assert.equal(result.rows[1].strategy.injectedSites, 1);
+  assert.equal(result.rows[2].strategy.highlightMode, "singleQuery");
+  assert.deepEqual(result.rows.filter(r => r.targetId === "chart").map(r => r.bindingId), ["rates", "sales"]);
+  assert.ok(result.rows[4].diagnostics.some(d => d.code === "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+  const expected = result.rows.filter(r => r.failed).map(accept);
+  const known = await checkPageCoverage({ configuration, expected }, { queries });
+  assert.ok(known.rows.every(r => r.accepted === (r.status !== "ok")));
+  assert.equal(known.failed, false);
+  queries["card.dax"].query = 'EVALUATE ROW("Constant", 1)';
+  const changed = await checkPageCoverage({ configuration, expected }, { queries });
+  assert.deepEqual(changed.rows.filter(r => r.failed).map(r => r.targetId), ["card"]);
+});
+
+test("ambiguous names, unknown explicit uses and absent schemas stay unchecked", async () => {
+  const configuration = config({ slicer, orders: visual, chart: visual, detail: visual, grid: visual });
+  const page = { configuration, registry: { grid: [{ queryId: "missing" }] } };
+  const queries = { "a/orders.dax": { schema, query: table }, "b/orders.dax": { schema, query: table },
+    "chart.dax": { schema, query: { dax: total, bindings: { a: binding, b: binding } } },
+    "detail.dax": { query: table }, "grid.dax": { schema, query: table } };
+  const { rows, failed } = await checkPageCoverage(page, { queries });
+  assert.ok(failed && rows.length === 4 && rows.every(r => r.status === "unchecked"));
+  assert.equal(rows.find(r => r.targetId === "grid").queryId, "missing");
+  assert.equal(rows.find(r => r.targetId === "detail").code, "schema.unavailable");
+});
+
+function project(t) {
+  const cwd = mkdtempSync(join(tmpdir(), "page coverage "));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, "queries"));
+  function write(name, value) {
+    writeFileSync(join(cwd, name), typeof value === "string" ? value : JSON.stringify(value));
+  }
+  write("schema.json", schema);
+  function run(page, status, ...args) {
+    write("page.json", page);
+    const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+    const result = spawnSync(process.execPath, [cli, "coverage", "page.json", ...args], { cwd, encoding: "utf8" });
+    assert.equal(result.status, status, result.stderr || result.stdout);
+    if (status === 2) return result.stderr;
+    assert.equal(result.stderr, "");
+    return args.includes("--json") ? JSON.parse(result.stdout) : result.stdout;
+  }
+  return { cwd, write, run };
+}
+
+test("CLI: a rename loses inferred coverage, exceptions are exact and none does not compare snapshots", t => {
+  const { cwd, write, run } = project(t);
+  const configuration = config({ slicer, orders: visual });
+  write("queries/orders.dax", table);
+  const options = ["--schema", "schema.json"];
+  const human = run({ configuration }, 0, ...options);
+  assert.match(human, /No queries run/);
+  assert.match(human, /orders filter queries\/orders.dax .*inferred.*ok/);
+  assert.match(human, /reaches a table/);
+  const json = [...options, "--json"];
+  assert.equal(run({ configuration }, 0, ...json).rows[0].association, "inferred");
+  renameSync(join(cwd, "queries", "orders.dax"), join(cwd, "queries", "Orders-renamed.dax"));
+  const lost = run({ configuration }, 1, ...json);
+  assert.equal(lost.rows[0].status, "unchecked");
+  const expected = lost.rows.map(accept);
+  assert.match(run({ configuration, expected }, 0, ...options), /unchecked accepted/);
+  const probes = { slicer: { add: [{ kind: "blank", fields: ["type"] }] } };
+  const more = run({ configuration, expected, probes }, 1, ...json);
+  assert.deepEqual(more.rows.map(r => r.accepted), [true, false]);
+  configuration.rules.push({ sourceId: "slicer", targetId: "orders", targetEffect: "none" });
+  assert.deepEqual(run({ configuration, expected }, 0, ...json).rows, []);
+  assert.match(run({ configuration, expected: [{}] }, 2, ...json), /expected result/);
+  assert.match(run({ configuration, requireSingleQueries: ["example"] }, 2, ...json), /Unknown page option/);
+});
+
+test("CLI: project binding precedence, selected outputs, human strategy and per-binding fallback policy", t => {
+  const { write, run } = project(t);
+  const configuration = config({ bars, chart: visual });
+  write("queries/chart.dax", "invalid");
+  write("queries/detail.dax", subset);
+  write("dax-interact.config.json", { schema: "schema.json", queries: {
+    "queries/detail.dax": { bindings: { revenue: { ...binding, groupingKeys: [{ ordinal: 0 }], componentIds: ["chart"] } } },
+  } });
+  const human = run({ configuration }, 0);
+  assert.match(human, /revenue \(explicit\) fallback warning DAXR3012/);
+  assert.match(human, /strategy: dualQuery/);
+  assert.match(human, /Not all selected outputs can be paired/);
+  const strict = run({ configuration, requireSingleQuery: ["revenue"] }, 1, "--json");
+  assert.equal(strict.rows[0].strategy.highlightMode, "dualQuery");
+  assert.equal(strict.rows[0].status, "fallback");
+  assert.equal(strict.rows[0].failed, true);
+});

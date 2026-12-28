@@ -263,6 +263,34 @@ Eligible initial loads and clears skip planning. Complex predicate defaults and 
 
 Treat options as immutable. Unregister and register again for a new template or model (supply the new model's manager and client); the hook handles replacements automatically. Keep manager and client identities stable between renders. Cleanup releases only this registration, never the shared client. Neither the base import nor `/target` imports React or the manager at runtime.
 
+## Offline page coverage
+
+Run `npx dax-interact coverage page.json [--json]` with the optional
+`@microsoft/fabric-interaction-manager` v1.5 peer installed. Export the host's
+`{ configuration: manager.configuration }` as JSON. The checker replays synthetic
+selections and checks active filter/highlight routes against prepared DAX and
+model snapshots. It never executes queries or proves numerical results.
+See the [page format, discovery and CI exceptions](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#offline-page-coverage).
+
+In the SDK, pass the same options you would give `registerFabricTarget` (no
+registration or rendering needed). Only `targetId`, `query` and the client's
+cached schema are read. Include `bindingId` to choose a named use. The object
+keys below are query IDs, not component or binding IDs.
+
+```ts
+import { checkPageCoverage } from "dax-interact/coverage";
+
+const report = await checkPageCoverage({ configuration: manager.configuration }, {
+  registrations: { detail: gridOptions },
+  queries: { "queries/chart.dax": { query: chartQuery, schema } },
+});
+if (report.failed) console.error(report.sources, report.rows);
+```
+
+`queries` accepts DAX strings or `InteractiveQuery` templates with a model
+snapshot per query. The optional `registry` on the page associates arbitrary
+query IDs with components. Neither path invokes a connector or hydrates a model.
+
 ## Offline verification plans
 
 `dax-interact/verification` generates candidate interactions, not queries or equivalence verdicts. It needs no project loader, manager, browser, WASM or model. Declare the available fields and resolved effects, or use `createFabricVerification(configuration)` from `dax-interact/verification/fabric` with an Interaction Manager v1.5 configuration instead.

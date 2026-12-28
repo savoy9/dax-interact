@@ -206,6 +206,41 @@ impl Plan {
         }
     }
 
+    pub(crate) fn reaches_query(
+        &self,
+        sources: &[String],
+        highlights: &[Value],
+    ) -> Result<Option<bool>, &'static str> {
+        fn dependencies(output: &Value) -> impl Iterator<Item = &str> {
+            let lineage = &output["lineage"];
+            list(&lineage["dependencies"])
+                .iter()
+                .chain(lineage.get("source"))
+                .filter_map(|source| source["table"].as_str())
+        }
+        if self.model.schema.is_null() {
+            return Ok(None);
+        }
+        let outputs = list(&self.analysis["outputColumns"]);
+        let mut tables = HashSet::new();
+        if highlights.is_empty() {
+            tables.extend(outputs.iter().flat_map(dependencies));
+            for site in &self.sites {
+                tables.extend(site.tables.iter().map(String::as_str));
+            }
+        } else {
+            // Grouping keys and unselected measures are not highlight destinations.
+            for reference in highlights {
+                tables.extend(dependencies(&outputs[self.output_index(reference, false)?]));
+            }
+        }
+        Ok((!tables.is_empty()).then(|| {
+            sources
+                .iter()
+                .any(|s| tables.iter().any(|t| self.model.reaches(s, t)))
+        }))
+    }
+
     fn output_index(&self, reference: &Value, grouping: bool) -> Result<usize, &'static str> {
         let name = reference["name"].as_str();
         let ordinal = reference.get("ordinal");

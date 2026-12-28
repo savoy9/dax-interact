@@ -98,7 +98,7 @@ function collectQueries(path: string, files: string[], ancestors: Set<string>) {
   ancestors.delete(target);
 }
 
-function inventory(dir: string) {
+export function inventory(dir: string) {
   const files: string[] = [];
   collectQueries(dir, files, new Set());
   return files.sort();
