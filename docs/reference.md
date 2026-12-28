@@ -74,7 +74,9 @@ identity keys. Derived labels do not count. A known source query fails if
 its named binding or model snapshot is missing. Unmatched fields are
 `source.unverified` if projection positions or lineage are unknown, not
 `source.missingField`. Both fail the check. A standalone control without a
-query has no output to check. Source fields not checked by a probe row
+query has no output to check. Multiple matching source files or bindings
+fail with `source.ambiguous` until you specify the use in `registry`.
+Source fields not checked by a probe row
 (because of overrides or an unresolved binding) are still checked against
 available target schemas; gaps appear in `sources`.
 

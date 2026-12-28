@@ -170,6 +170,7 @@ function inventory(page: CoveragePage, inputs: CoverageInputs) {
     const explicit = uses.get(component);
     if (explicit) return explicit;
     const matches = [...templates].filter(([path]) => path.split("/").at(-1) === `${component}.dax`);
+    if (!matches.length) return [];
     if (matches.length !== 1) return [{ association: "unresolved" }];
     const [[queryId, { bindings }]] = matches;
     const ids = Object.keys(bindings);
@@ -270,13 +271,18 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
       if (!problem) return gap;
       return gap ? { ...problem, reason: `${problem.reason} ${gap.reason}` } : problem;
     }
-    for (const use of associations(sourceId)) {
+    const uses = associations(sourceId);
+    if (!uses.length) {
+      report.sources.push({ sourceId, association: "unresolved", missing: [], failed: !!gap,
+        ...gap ?? { code: "source.unresolved", reason: "No source query; output not checked." } });
+    }
+    for (const use of uses) {
       const resolved = lookup(use);
       if (!resolved.template) {
-        const problem = !use.queryId ? undefined : resolved.code === "target.unresolved" ?
+        const problem = !use.queryId ? { code: "source.ambiguous", reason: "Multiple source queries or bindings; add an explicit registry entry." } :
+          resolved.code === "target.unresolved" ?
           { code: "source.unresolved", reason: "Source query not found." } : resolved;
-        report.sources.push({ sourceId, ...use, missing: [], failed: !!problem || !!gap,
-          ...withGap(problem) ?? { code: "source.unresolved", reason: "No unique source query; output not checked." } });
+        report.sources.push({ sourceId, ...use, missing: [], failed: true, ...withGap(problem) });
         continue;
       }
       const { queryId, template } = resolved;
@@ -341,7 +347,9 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
           if (!state.highlight && !state.filters.length) continue;
           const effect = state.highlight ? "highlight" : "filter";
           const request = fromFabric(fields, state);
-          for (const use of associations(targetId)) {
+          const uses = associations(targetId);
+          if (!uses.length) uses.push({ association: "unresolved" });
+          for (const use of uses) {
             const key = [sourceId, targetId, effect, use.queryId ?? "", use.bindingId ?? "", probe.kind, ...probe.fields]
               .map(encodeURIComponent).join(":");
             const outcome = check(use, required, request);

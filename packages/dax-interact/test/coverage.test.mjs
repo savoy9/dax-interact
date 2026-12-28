@@ -269,6 +269,21 @@ test("ambiguous names, unknown explicit uses and absent schemas stay unchecked",
   assert.equal(rows.find(r => r.targetId === "detail").code, "schema.unavailable");
 });
 
+test("ambiguous source files or bindings need an explicit use, unlike a standalone control", async () => {
+  const configuration = config({ slicer, orders: visual });
+  const source = { query: "EVALUATE VALUES(Account[Account Type])", schema };
+  const check = (extra, registry) => checkPageCoverage({ configuration, registry },
+    { queries: { "orders.dax": { schema, query: table }, ...extra } });
+  assert.equal((await check({})).failed, false);
+  const files = { "a/slicer.dax": source, "b/slicer.dax": source };
+  const multiple = await check(files);
+  assert.equal(multiple.sources[0].code, "source.ambiguous");
+  assert.equal(multiple.failed, true);
+  assert.equal((await check(files, { slicer: [{ queryId: "a/slicer.dax" }] })).failed, false);
+  const bindings = { a: binding, b: binding };
+  assert.equal((await check({ "slicer.dax": { schema, query: { dax: total, bindings } } })).sources[0].code, "source.ambiguous");
+});
+
 function project(t) {
   const cwd = mkdtempSync(join(tmpdir(), "page coverage "));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
