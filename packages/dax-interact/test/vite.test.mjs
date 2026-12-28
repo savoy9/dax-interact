@@ -278,7 +278,8 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
   mkdirSync(root);
   const file = join(root, "count.dax"), config = join(project, "dax-interact.config.json");
   const schema = join(project, "model.json");
-  const model = { tables: [{ name: "T" }], columns: [{ table: "T", name: "Id", dataType: "int64" }, { table: "T", name: "Mixed" }],
+  const model = { tables: [{ name: "T" }], columns: [{ table: "T", name: "Id", dataType: "int64" },
+    { table: "T", name: "Day", dataType: "date" }, { table: "T", name: "Mixed" }],
     measures: [{ table: "T", name: "Sales" }], relationships: [] };
   const dax = 'EVALUATE ROW("N", @Count)';
   const settings = value => ({ parameters: { Count: { kind: "scalar", column: { table: "T", column: "Id", dataType: "string" }, default: value } } });
@@ -289,6 +290,11 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       "app/*.dax": { model: "sales" },
       "app/count.dax": settings(value),
       "app/required.dax": { parameters: { Count: { kind: "scalar", onEmpty: "error" } } },
+      "app/inputs.dax": { strict: false, parameters: {
+        Day: { kind: "scalar", column: { table: "T", column: "Day", dataType: "boolean" }, default: 45000 },
+        Pair: { kind: "filterValues", columns: [{ table: "T", column: "Day" }, { table: "T", column: "Id" }] },
+        Ids: { kind: "filterValues", column: { table: "T", column: "Id" }, onEmpty: "error" },
+      } },
       "app/filters.dax": { strict: false, parameters: {
         Count: { kind: "scalar", default: 7, onEmpty: "elide" },
         Unused: { kind: "scalar" },
@@ -306,6 +312,8 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
   writeFileSync(file, dax);
   writeFileSync(join(root, "plain.dax"), 'EVALUATE ROW("N", 1)');
   writeFileSync(join(root, "required.dax"), dax);
+  writeFileSync(join(root, "inputs.dax"),
+    `EVALUATE CALCULATETABLE(ROW("D", @Day), TREATAS(@Pair, 'T'[Day], 'T'[Id]), TREATAS(@Ids, 'T'[Id]))`);
   writeFileSync(join(root, "filters.dax"),
     `EVALUATE CALCULATETABLE(ROW("N", @Count), TREATAS(@Mixed, 'T'[Mixed]), TREATAS(@Ids, 'T'[Id]), TREATAS(@Keys, 'T'[Id]), @Slot, @Other)`);
   writeFileSync(join(root, "bound.dax"), 'EVALUATE ROW("N", [Sales]+@Count)');
@@ -356,6 +364,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       import type { Parameters as Plain } from "./plain.dax?interact";
       import filters, { type Parameters as Filters } from "./filters.dax?interact";
       import type { Parameters as RequiredInput } from "./required.dax?interact";
+      import inputs, { type Parameters as Inputs } from "./inputs.dax?interact";
       import bound from "./bound.dax?interact";
       const plugin = daxPlugin();
       const noParameters: Plain = {};
@@ -369,6 +378,23 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       const selections: Filters = { Count: 1, Ids: [1, [2], null, [null]], Mixed: null };
       const singleton: Filters = { Count: 1, Mixed: [["two"], [1]] };
       const set = { kind: "set", column: { table: "T", column: "Id" }, values: [1] } as const;
+      const columns = [set.column, { table: "T", column: "Day" }] as const;
+      const defaults: Inputs = { Day: inputs.parameters.Day.default, Ids: [1], Pair: [["2025-01-01", 1]] };
+      const reordered: Inputs = { Day: "2025-01-01", Ids: set,
+        Pair: { kind: "set", columns, values: [[1, "2025-01-01"]] } };
+      const optionalEmpty: Inputs = { Ids: [[1], null], Pair: [] };
+      // @ts-expect-error the known date type and numeric default do not admit the conflicting boolean hint
+      const hint: Inputs = { Day: true, Ids: [1] };
+      // @ts-expect-error a scalar is not a pair
+      const narrow: Inputs = { Pair: [1], Ids: [1] };
+      // @ts-expect-error wrong tuple width
+      const triple: Inputs = { Pair: [[1, 2, 3]], Ids: [1] };
+      // @ts-expect-error predicate rows must have the same width
+      const shortSet: Inputs = { Pair: { kind: "set", columns, values: [[1]] }, Ids: [1] };
+      // @ts-expect-error onEmpty:error requires values
+      const emptyList: Inputs = { Ids: [] };
+      // @ts-expect-error a set with no values is also empty
+      const emptySet: Inputs = { Ids: { ...set, values: [] } };
       const predicates: Filters = { Count: 1, Ids: set, Slot: set, Other: set };
       const cleared: Filters = { Count: 1, Slot: [], Other: [] };
       // @ts-expect-error fieldless slots need a predicate for nonempty input
