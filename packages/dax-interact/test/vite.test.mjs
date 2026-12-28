@@ -302,6 +302,16 @@ test("dev declarations omit denied selected paths and real targets without chang
   } finally {
     await dev.close();
   }
+  writeFileSync(join(sibling, "ok.dax"), 'EVALUATE ROW("N", @P)');
+  queries["sibling/ok.dax"] = queries["sibling/hidden.dax"];
+  writeFileSync(config, JSON.stringify({ include: Object.keys(queries), queries }));
+  const duplicate = await start();
+  try {
+    assert.match(types(), /declare module "\*\/ok\.dax\?interact" \{\s+type Settings = \{\};/);
+    assert.doesNotMatch(types(), /LOCAL_VALUE|DENIED_/);
+  } finally {
+    await duplicate.close();
+  }
 });
 
 test("dev imports respect Vite's file policy for both selected paths and real targets", async t => {
@@ -429,6 +439,9 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
         Day: { kind: "scalar", column: { table: "T", column: "Day" }, onEmpty: "error" },
         Time: { kind: "scalar", column: { table: "T", column: "Mixed", dataType: "datetime" } },
       } },
+      "app/pairs.dax": { strict: false, parameters: {
+        Pair: { kind: "filterTable", onEmpty: "error", columns: [{ table: "T", column: "Day" }, { table: "T", column: "Id" }] },
+      } },
       "app/inputs.dax": { strict: false, parameters: {
         Day: { kind: "scalar", column: { table: "T", column: "Day", dataType: "boolean" }, default: 45000 },
         Pair: { kind: "filterValues", columns: [{ table: "T", column: "Day" }, { table: "T", column: "Id" }] },
@@ -453,6 +466,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
   writeFileSync(join(root, "required.dax"), dax);
   writeFileSync(join(root, "slots.dax"), 'EVALUATE SUMMARIZECOLUMNS(@Slot, @Other, @Preset, @Configured, @Empty, "N", 1)');
   writeFileSync(join(root, "dates.dax"), 'EVALUATE ROW("D", @Day, "T", @Time)');
+  writeFileSync(join(root, "pairs.dax"), 'EVALUATE CALCULATETABLE(ROW("N", 1), @Pair)');
   writeFileSync(join(root, "inputs.dax"),
     `EVALUATE CALCULATETABLE(ROW("D", @Day), TREATAS(@Pair, 'T'[Day], 'T'[Id]), TREATAS(@Ids, 'T'[Id]))`);
   writeFileSync(join(root, "filters.dax"),
@@ -507,6 +521,7 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       import type { Parameters as RequiredInput } from "./required.dax?interact";
       import type { Parameters as Dates } from "./dates.dax?interact";
       import type { Parameters as Slots } from "./slots.dax?interact";
+      import type { Parameters as Pairs } from "./pairs.dax?interact";
       import inputs, { type Parameters as Inputs } from "./inputs.dax?interact";
       import bound from "./bound.dax?interact";
       const plugin = daxPlugin();
@@ -545,6 +560,15 @@ test("configured Vite imports follow CLI settings, live diagnostics and safe def
       // @ts-expect-error an empty default set does not enable replacement
       const replaceEmpty: Slots = { Slot: [1], Other: set, Empty: { ...range, mode: "replace" } };
       const columns = [set.column, { table: "T", column: "Day" }] as const;
+      const oneCell: Slots = { Slot: [[1]], Other: range };
+      const twoCells: Pairs = { Pair: [["2025-01-01", 1]] };
+      const reversed: Pairs = { Pair: { kind: "set", columns, values: [[1, "2025-01-01"]] } };
+      // @ts-expect-error a single-column slot expects single-cell rows
+      const wideSlot: Slots = { Slot: [[1, 2]], Other: range };
+      // @ts-expect-error a bound pair needs two cells
+      const shortTable: Pairs = { Pair: [1] };
+      // @ts-expect-error set predicates also respect the bound width
+      const wideTable: Pairs = { Pair: { kind: "set", columns, values: [[1, 2, 3]] } };
       const defaults: Inputs = { Day: inputs.parameters.Day.default, Ids: [1], Pair: [["2025-01-01", 1]] };
       const reordered: Inputs = { Day: "2025-01-01", Ids: set,
         Pair: { kind: "set", columns, values: [[1, "2025-01-01"]] } };
