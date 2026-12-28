@@ -191,6 +191,51 @@ async function checkDependencyEdits(t, hmr) {
   }
 }
 
+for (const hmr of [true, false]) {
+  test(`a deleted dependency ${hmr ? "model" : "query"} invalidates imports and recovers (hmr: ${hmr})`,
+    { timeout: 15000 }, t => checkDependencyRecovery(t, hmr));
+}
+
+async function checkDependencyRecovery(t, hmr) {
+  const query = "node_modules/sample/data.dax", schema = "node_modules/sample/model.json";
+  const { root } = buildProject(t, JSON.stringify({ include: [query], schema }), "");
+  mkdirSync(dirname(join(root, query)), { recursive: true });
+  const model = JSON.stringify({ tables: [], columns: [], measures: [], relationships: [] });
+  writeFileSync(join(root, query), 'EVALUATE ROW("Old", 1)');
+  writeFileSync(join(root, schema), model);
+  const dev = await (await createServer({ root, logLevel: "silent", plugins: [daxPlugin()],
+    server: { port: 0, hmr } })).listen();
+  try {
+    const load = async () => (await dev.transformRequest(`/${query}?interact`)).code;
+    assert.match(await load(), /Old/);
+    const file = join(root, hmr ? schema : query);
+    rmSync(file);
+    const missing = hmr ? /File not found: .*model\.json/ : /No \.dax files matched/;
+    const unavailable = Date.now() + 5000;
+    while (Date.now() < unavailable) {
+      try { await load(); }
+      catch (error) {
+        if (missing.test(error.message)) break;
+        throw error;
+      }
+      await delay(25);
+    }
+    await assert.rejects(load(), missing);
+    writeFileSync(file, hmr ? model : 'EVALUATE ROW("Restored", 2)');
+    const restored = Date.now() + 5000;
+    while (Date.now() < restored) {
+      try { await load(); break; }
+      catch (error) {
+        if (!missing.test(error.message)) throw error;
+      }
+      await delay(25);
+    }
+    assert.match(await load(), hmr ? /Old/ : /Restored/);
+  } finally {
+    await dev.close();
+  }
+}
+
 test("a single HMR-off change event covers a truncate-then-write save", async t => {
   const root = mkdtempSync(join(tmpdir(), "dax-coalesced-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

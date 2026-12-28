@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync, statSync, unwatchFile, watch, watchFile, writeFileSync, type FSWatcher } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync, unwatchFile, watch, watchFile, writeFileSync, type FSWatcher, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Plugin, ViteDevServer } from "vite";
@@ -301,7 +301,14 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         // inputs there, never a package tree or a path subject to custom ignore rules.
         if (!dev || dev.config.server.watch === null || dev.config.server.watch?.ignored ||
             !id.split(sep).includes("node_modules") || dependencyWatches.has(id)) return;
-        const changed = () => dev.watcher.emit("change", file);
+        // watchFile can report the same previous stats on removal and recreation.
+        let present = existsSync(file);
+        const changed = (current: Stats) => {
+          const exists = current.nlink !== 0;
+          const event = !exists ? "unlink" : present ? "change" : "add";
+          present = exists;
+          dev.watcher.emit(event, file);
+        };
         watchFile(file, { interval: 250 }, changed);
         dependencyWatches.set(id, () => unwatchFile(file, changed));
       }
@@ -334,15 +341,17 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       writeTypes(root, queryDeclarations(next.values(), allowed));
       artifacts = next;
       failure = undefined;
-    } catch (error) {
-      failure = error instanceof Error ? error : new Error(String(error));
-      throw failure;
-    } finally {
       for (const [id, stop] of dependencyWatches) {
         if (dependencies.has(id)) continue;
         stop();
         dependencyWatches.delete(id);
       }
+    } catch (error) {
+      // An exact include can fail before track() sees its missing file.
+      for (const id of dependencyWatches.keys()) dependencies.add(id);
+      failure = error instanceof Error ? error : new Error(String(error));
+      throw failure;
+    } finally {
       engine.free();
     }
   }
