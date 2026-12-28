@@ -187,7 +187,7 @@ function inventory(page: CoveragePage, inputs: CoverageInputs) {
     if (bindingId && !binding) return { code: "binding.unresolved", reason: "Named binding not found." };
     return { queryId, template, binding };
   }
-  return { lookup, resolve, templateFor };
+  return { lookup, resolve, templateFor, named };
 }
 
 const scope = "Offline rewrite and relationship checks only. No queries run; numerical results are not verified.";
@@ -215,7 +215,10 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
   for (const key of Object.keys(page.probes ?? {})) {
     if (!Object.hasOwn(sources, key)) throw new Error(`Unknown probe source: ${key}.`);
   }
-  const { lookup, resolve: associations, templateFor } = inventory(page, inputs);
+  const { lookup, resolve: associations, templateFor, named } = inventory(page, inputs);
+  for (const bindingId of single) {
+    if (!named.has(bindingId)) throw new Error(`Unknown binding in requireSingleQuery: ${bindingId}.`);
+  }
   const fields = page.configuration.fields;
   const engine = await createEngine();
   const report: CoverageReport = { scope, sources: [], rows: [], failed: false };
@@ -247,22 +250,22 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
     models.set(schema, model);
     return required.filter(f => !model.columns.some(c => matches(f, c.table, c.name)));
   }
-  function omittedFieldProblem(required: readonly string[], active: string[], cases: ReturnType<typeof probes>) {
-    // Probed fields have their own per-row diagnostics and expected results.
-    // Report gaps for fields omitted by overrides without refusing unrelated probes.
+  function schemaGap(required: readonly string[], active: string[], cases: ReturnType<typeof probes>) {
+    // Probed fields have per-row diagnostics unless the binding cannot resolve.
     const probed = new Set(cases.flatMap(c => c.required));
     const omitted = required.filter(f => !probed.has(f));
-    if (!omitted.length) return;
     const gaps = new Set<string>();
     for (const use of active.flatMap(associations)) {
       const schema = templateFor(use)?.schema;
       if (!schema) continue;
-      const missing = missingFields(schema, omitted);
+      const unchecked = lookup(use).template ? omitted : required;
+      if (!unchecked.length) continue;
+      const missing = missingFields(schema, unchecked);
       if (missing.length) gaps.add(`${use.queryId}: ${missing.join(", ")}`);
     }
     if (gaps.size) return { code: "schema.missingField", reason: `Fields missing from target schemas: ${[...gaps].join("; ")}.` };
   }
-  function checkSource(sourceId: string, required: readonly string[], gap: ReturnType<typeof omittedFieldProblem>) {
+  function checkSource(sourceId: string, required: readonly string[], gap: ReturnType<typeof schemaGap>) {
     function withGap(problem?: { code: string; reason: string }) {
       if (!problem) return gap;
       return gap ? { ...problem, reason: `${problem.reason} ${gap.reason}` } : problem;
@@ -278,12 +281,16 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
       }
       const { queryId, template } = resolved;
       const { analysis } = prepare(queryId, template);
-      const missing = required.filter(f => !analysis.outputColumns.some(({ lineage }) =>
+      const unmatched = required.filter(f => !analysis.outputColumns.some(({ lineage }) =>
         lineage.kind === "direct" && lineage.source.kind === "column" && matches(f, lineage.source.table, lineage.source.name)));
       const error = analysis.diagnostics.find(d => d.severity === "error");
       const absent = template.schema ? missingFields(template.schema, required) : [];
-      const problem = absent.length ? { code: "schema.missingField", reason: `Fields missing from schema: ${absent.join(", ")}.` } :
+      const uncertain = !analysis.outputColumnsComplete || analysis.outputColumns.some(c => c.lineage.kind === "unknown");
+      const missing = uncertain || !template.schema || error ? [] : unmatched;
+      const problem = !template.schema ? { code: "schema.unavailable", reason: "A model snapshot is required to check source outputs." } :
+        absent.length ? { code: "schema.missingField", reason: `Fields missing from schema: ${absent.join(", ")}.` } :
         error ? { code: error.code, reason: error.message } :
+        uncertain && unmatched.length ? { code: "source.unverified", reason: `Cannot verify source output lineage for: ${unmatched.join(", ")}.` } :
         missing.length ? { code: "source.missingField", reason: "Missing direct source output lineage." } : undefined;
       report.sources.push({ sourceId, ...use, missing, ...withGap(problem), failed: !!problem || !!gap });
     }
@@ -326,7 +333,7 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
       const active = targets.filter(target => source.effects[target] !== "none");
       if (!active.length) continue;
       const cases = probes(page, sourceId, source.fields);
-      checkSource(sourceId, source.fields, omittedFieldProblem(source.fields, active, cases));
+      checkSource(sourceId, source.fields, schemaGap(source.fields, active, cases));
       for (const { probe, required, selection } of cases) {
         const states = resolve({ id: sourceId, steps: [{ sourceId, selections: [selection] }], assertions: [] });
         for (const targetId of active) {

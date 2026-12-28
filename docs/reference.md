@@ -70,11 +70,13 @@ required `groupOnKeys`. `probes[sourceId].add` extends these; set
 field ID for `set`, `blank` or `range` (number/date/datetime), or two or more
 distinct IDs for `tuple`. No data is sampled. The `sources` report checks known
 source queries for direct model-column lineage, including aliased columns and
-identity keys. Derived labels do not count. A missing named source binding
-fails the check. A source without an associated query (e.g. a standalone
-control) has no output to check. Replacing probes does not narrow source
-validation: fields omitted from probes are still checked against active
-target schemas and any gaps appear in `sources`, not on unrelated probe rows.
+identity keys. Derived labels do not count. A known source query fails if
+its named binding or model snapshot is missing. Unmatched fields are
+`source.unverified` if projection positions or lineage are unknown, not
+`source.missingField`. Both fail the check. A standalone control without a
+query has no output to check. Source fields not checked by a probe row
+(because of overrides or an unresolved binding) are still checked against
+available target schemas; gaps appear in `sources`.
 
 `rows` gives the effect, probe, association, binding, outcome, diagnostic code,
 placement reason and actual strategy when rewritten. `unreachable` means no
@@ -86,8 +88,10 @@ after a successful rewrite is `unchecked`, never `ok`.
 
 Exit 1 for missing source outputs, new `refused`, `unreachable` or `unchecked`
 rows, or a `fallback` to dual queries on a binding in `requireSingleQuery`.
-Other successful fallbacks are warnings. To accept a known row, copy **only**
-its `id`, `status` and `code` from `--json` into `expected`. Matches stay visible
+Other successful fallbacks are warnings. `requireSingleQuery` must list known
+binding IDs. A strict fallback cannot be waived by `expected`. To accept a
+known `refused`, `unreachable` or `unchecked` row, copy **only** its `id`,
+`status` and `code` from `--json` into `expected`. Matches stay visible
 with `accepted: true`; a different probe, binding, outcome or code is not covered.
 Unused expectations are ignored, including when a route changes to `none`.
 Exit 0 when no failures remain, 2 for usage or invalid input.

@@ -49,6 +49,7 @@ test("v1.5 resolved effects check every named use, not matching component IDs or
   const strict = await checkPageCoverage({ ...page, requireSingleQuery: ["amounts"] }, inputs);
   assert.deepEqual(strict.rows.filter(r => r.failed).map(r => r.bindingId), ["amounts"]);
   assert.equal(strict.failed, true);
+  await assert.rejects(checkPageCoverage({ ...page, requireSingleQuery: ["amount"] }, inputs), /Unknown.*amount/);
 });
 
 test("SDK registrations win over inferred matches without loading, subscribing or hydrating", async t => {
@@ -146,6 +147,24 @@ test("replacing probe shapes cannot hide missing source fields or a broken sourc
   assert.equal(accepted.rows[0].accepted, true);
   assert.equal(accepted.sources[0].code, "schema.missingField");
   assert.equal(accepted.failed, true);
+  const missingType = { ...schema, columns: schema.columns.filter(c => c.name !== "Account Type") };
+  const probed = await checkPageCoverage({ ...invalid, expected }, { queries: { "trend.dax": { schema: missingType, query: table } } });
+  assert.equal(probed.sources[0].code, "schema.missingField");
+  assert.equal(probed.failed, true);
+});
+
+test("incomplete or unknown source projections are unverified, not evidence of a missing column", async () => {
+  const configuration = config({ slicer, trend: visual });
+  const check = async (query, model) => (await checkPageCoverage({ configuration }, { queries: {
+    "slicer.dax": { query, schema: model }, "trend.dax": { query: table, schema },
+  } })).sources[0];
+  for (const dax of ["EVALUATE 'Account'", `EVALUATE ADDCOLUMNS('Account', "N", 1)`, `EVALUATE ROW("N", COUNTROWS('Account'))`]) {
+    const source = await check(dax, schema);
+    assert.equal(source.code, "source.unverified");
+    assert.deepEqual(source.missing, []);
+    assert.equal(source.failed, true);
+  }
+  assert.equal((await check("EVALUATE VALUES('Account'[Account Type])")).code, "schema.unavailable");
 });
 
 test("only a consumed probe bypasses relationship checks, not a default applied alongside injection", async () => {
