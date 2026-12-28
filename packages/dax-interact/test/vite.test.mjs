@@ -288,11 +288,28 @@ test("retargeted selected ancestors refresh membership even when all existing fi
   const update = () => plugin.hotUpdate.call({ environment: dev.environments.client },
     { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
   const types = () => readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
-  await update();
+  // Retarget after inventory but before the new selection is cached.
+  const read = fs.readFileSync;
+  const newFile = realpathSync.native(join(second, "new.dax"));
+  let retargeted = false;
+  const hook = t.mock.method(fs, "readFileSync", (path, ...args) => {
+    if (!retargeted && path === newFile) {
+      fs.unlinkSync(extra);
+      symlinkSync(populated, extra, "junction");
+      retargeted = true;
+    }
+    return read(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await update();
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(retargeted, true);
   assert.match(types(), /new\.dax\?interact/);
   assert.doesNotMatch(types(), /added\.dax\?interact/);
-  fs.unlinkSync(extra);
-  symlinkSync(populated, extra, "junction");
   await update();
   assert.match(types(), /added\.dax\?interact/);
 });

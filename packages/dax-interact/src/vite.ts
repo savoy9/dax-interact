@@ -42,20 +42,17 @@ function devSource(path: string) {
   return process.platform === "win32" && target.startsWith("\\\\") ? realpathSync(path) : target;
 }
 
-function directorySource(path: string) {
-  return existsSync(path) ? devSource(path) : undefined;
-}
-
-function selectedDirectories(project: string, queries: ProjectQuery[], links: Set<string>) {
+function selectedDirectories(project: string, queries: ProjectQuery[], links: Map<string, string | undefined>) {
   const root = dirname(project);
   const paths = new Map<string, string | undefined>();
   for (const query of queries) {
     for (let dir = dirname(query.path); !paths.has(dir); dir = dirname(dir)) {
-      paths.set(dir, devSource(dir));
+      paths.set(dir, realpathSync.native(dir));
       if (dir === root) break;
     }
   }
-  for (const link of links) if (!paths.has(link)) paths.set(link, directorySource(link));
+  // Keep the target seen by inventory, not a new target observed during compilation.
+  for (const [link, target] of links) paths.set(link, target);
   return paths;
 }
 
@@ -345,13 +342,13 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         watchQueryDirectories(server, queryDirectories(engine, root, project));
       // A directory link can be retargeted under an existing query name, changing its siblings too.
       const cached = updatedFile && !failure && selection && selection.project === project && artifacts.has(key(updatedFile)) &&
-        [...selection.directories].every(([path, source]) => directorySource(path) === source) &&
+        [...selection.directories].every(([path, source]) => (existsSync(path) ? realpathSync.native(path) : undefined) === source) &&
         [...artifacts.values()].every(({ input }) => existsSync(input.path) && devSource(input.path) === input.source)
         ? selection : undefined;
       // A previously empty linked subtree has no selected file to check.
-      const links = new Set<string>();
+      const links = new Map<string, string | undefined>();
       const queries = cached?.queries ?? settings(engine, root, options, {
-        foldExtension: true, onDirectoryLink: path => links.add(path),
+        foldExtension: true, onDirectoryLink: (path, target) => links.set(path, target),
       });
       const overrides = new Map(Object.entries(options.configs ?? {}).map(([file, value]) => [key(resolve(root, file)), value]));
       const models = new Map<string, string>();

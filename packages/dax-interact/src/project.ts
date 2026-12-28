@@ -81,21 +81,23 @@ function prefix(path: string) {
 
 export interface InventoryOptions {
   foldExtension?: boolean;
-  onDirectoryLink?: (path: string) => void;
+  onDirectoryLink?: (path: string, target: string | undefined) => void;
 }
 
-function collectQueries(path: string, files: string[], ancestors: Set<string>, options: InventoryOptions) {
+function collectQueries(path: string, files: string[], ancestors: Set<string>, options: InventoryOptions, linked = false) {
   // Only suppress cycles; distinct aliases must each appear under their original path.
   const target = realpathSync.native(path);
+  if (linked) options.onDirectoryLink?.(path, target);
   if (ancestors.has(target)) return;
   ancestors.add(target);
   const base = prefix(path);
   for (const entry of readdirSync(path, { withFileTypes: true })) {
     const child = base + entry.name;
-    const info = entry.isSymbolicLink() ? linkTarget(child) : entry;
-    if (entry.isSymbolicLink() && (!info || info.isDirectory())) options.onDirectoryLink?.(child);
-    if (info?.isDirectory()) collectQueries(child, files, ancestors, options);
-    else if (info?.isFile()) {
+    const link = entry.isSymbolicLink();
+    const info = link ? linkTarget(child) : entry;
+    if (!info) options.onDirectoryLink?.(child, undefined);
+    else if (info.isDirectory()) collectQueries(child, files, ancestors, options, link);
+    else if (info.isFile()) {
       const extension = extname(entry.name);
       if ((options.foldExtension ? extension.toLowerCase() : extension) === ".dax") files.push(child);
     }
