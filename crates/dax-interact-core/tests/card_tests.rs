@@ -101,6 +101,83 @@ fn dual_baseline_keeps_global_and_target_filters_but_neither_kind_of_highlight()
 }
 
 #[test]
+fn card_pairs_do_not_widen_tables_consumed_as_filters() {
+    let dax = r#"DEFINE VAR Cards = ROW("Sales", [Net sales EUR])
+        EVALUATE CROSSJOIN(Cards, CALCULATETABLE(ROW("Other", [Invoiced EUR]), TREATAS(Cards, 'Account'[Key])))"#;
+    let schema = schema_value();
+    let mut request = json!({"highlights":account_filters(),"highlightOutputs":[{"name":"Sales"}]});
+    for query in [
+        dax.to_owned(),
+        dax.replace(
+            "EVALUATE CROSSJOIN(Cards,",
+            "VAR AliasCards = Cards EVALUATE CROSSJOIN(AliasCards,",
+        ),
+    ] {
+        request["highlightMode"] = json!("auto");
+        let result = success(&query, &request, Some(&schema));
+        assert_eq!(
+            result["appliedStrategy"]["highlightMode"], "dualQuery",
+            "{result}"
+        );
+        assert_eq!(result["dax"], query);
+        assert!(
+            result["highlightDax"]
+                .as_str()
+                .unwrap()
+                .contains("TREATAS(Cards, 'Account'[Key])")
+        );
+        request["highlightMode"] = json!("singleQuery");
+        let refused = run_rewrite(&query, &request, Some(&schema));
+        assert!(has_diag(
+            &refused,
+            "DAXR2010_UNSUPPORTED_SINGLE_QUERY_HIGHLIGHT"
+        ));
+        assert!(refused["dax"].is_null() && refused["highlightDax"].is_null());
+    }
+    request["highlightOutputs"] = json!([{"name":"Other"}]);
+    assert!(
+        success(dax, &request, Some(&schema))["dax"]
+            .as_str()
+            .unwrap()
+            .contains("__hl_Other")
+    );
+}
+
+#[test]
+fn card_highlight_selection_respects_ignored_operands() {
+    let schema = schema_value();
+    let mut request = json!({"highlights":account_filters()});
+    let row = r#"ROW("Fixed", [Net sales EUR])"#;
+    for (operand, input) in [
+        (row, "FixedCards"),
+        (
+            r#"CALCULATETABLE(ROW("Fixed", [Net sales EUR]), TREATAS({1}, 'Account'[Key]))"#,
+            "FixedCards",
+        ),
+        (
+            row,
+            "CALCULATETABLE(FixedCards, TREATAS({1}, 'Account'[Key]))",
+        ),
+    ] {
+        let dax = format!(
+            "DEFINE -- @dax-interact: ignore-filters\n VAR FixedCards = {operand} EVALUATE CROSSJOIN({input}, ROW(\"Other\", [Invoiced EUR]))"
+        );
+        request["highlightOutputs"] = json!([{"name":"Fixed"}]);
+        for mode in ["auto", "singleQuery", "dualQuery", "highlightOnly"] {
+            request["highlightMode"] = json!(mode);
+            let result = run_rewrite(&dax, &request, Some(&schema));
+            assert_eq!(result["status"], "refused", "{result}");
+            assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+        }
+        request["highlightMode"] = json!("singleQuery");
+        request["highlightOutputs"] = json!([{"name":"Other"}]);
+        let result = success(&dax, &request, Some(&schema));
+        let out = result["dax"].as_str().unwrap();
+        assert!(out.contains(operand) && out.contains("__hl_Other"));
+    }
+}
+
+#[test]
 fn separate_card_highlights_cannot_lose_other_values_to_blank_suppression() {
     let query = r#"EVALUATE CROSSJOIN(
         SUMMARIZECOLUMNS("Sales", [Net sales EUR]),

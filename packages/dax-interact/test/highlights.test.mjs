@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { DaxClient, normalizeHighlightResult } from "dax-interact";
+import { highlightEvidence } from "dax-interact/verification/highlights";
 import { read, request, schema } from "./fixtures.mjs";
 
 const month = { name: "Month", type: "date" }, id = { name: "ID", hidden: true };
@@ -66,6 +67,27 @@ test("unpacked packet pairs apply only to their target; padding is not membershi
   assert.throws(() => normalizeHighlightResult({ ...body, targetId: "heading" }), /selected highlight pairs/);
 });
 
+test("an explicitly inactive header keeps its count even when the body shares the target", () => {
+  const columns = [{ name: "Part", ordinal: 0 }, { name: "Amount", ordinal: 1 }];
+  const header = { columns, rows: [[0, 3]] };
+  const pair = { name: "Pair", role: "highlight", baseline: columns[1], ordinal: 2, targetIds: ["geo"] };
+  const base = { analysis: { outputColumnsComplete: true, outputColumns: columns }, groupingKeys: ["Part"],
+    targetId: "geo", inactive: true };
+  const empty = { columns, rows: [] };
+  const cache = { appliedStrategy: { highlightMode: "highlightOnly" }, table: empty,
+    cachedBaseline: { id: "current", table: header }, expectedBaselineId: "current" };
+  for (const observation of [
+    { appliedStrategy: { highlightMode: "singleQuery" }, addedOutputColumns: [pair],
+      table: { columns: [...columns, pair], rows: [[0, 3, null]] } },
+    { appliedStrategy: { highlightMode: "dualQuery" }, table: header, highlightTable: empty }, cache,
+  ]) {
+    const input = { ...base, ...observation };
+    assert.deepEqual(normalizeHighlightResult(input), { all: header, highlighted: header, matched: null, extraSubsetRows: [] });
+    assert.throws(() => normalizeHighlightResult({ ...input, highlightOutputs: [{ name: "Amount" }] }), /inactive/);
+  }
+  assert.throws(() => normalizeHighlightResult({ ...base, ...cache, expectedBaselineId: "stale" }), /matching/);
+});
+
 test("CROSSJOIN pairs use final operand positions and leave other cards at baseline", async t => {
   const client = new DaxClient({ schema });
   t.after(() => client.dispose());
@@ -87,6 +109,9 @@ test("CROSSJOIN pairs use final operand positions and leave other cards at basel
       table, connectorMapping: "ordinal", groupingKeys: [], targetId, highlightOutputs: [{ name }] });
     assert.deepEqual(normalized.all.rows, [[100, 140, 70]]);
     assert.deepEqual(normalized.highlighted.rows, [expected]);
+    const evidence = highlightEvidence({ active: true, analysis: plan.analysis, groupingKeys: [], targetId, highlightOutputs: [{ name }] },
+      { appliedStrategy, addedOutputColumns, connectorMapping: "ordinal", table, physicalQueryCount: 1 });
+    assert.deepEqual(evidence.highlighted.rows, normalized.highlighted.rows);
   }
   const targets = { right: effect("Other") };
   const dual = await plan.rewrite({ targets });

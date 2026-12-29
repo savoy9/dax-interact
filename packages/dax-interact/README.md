@@ -500,7 +500,9 @@ return { all, highlighted }; // Interaction Manager target data; already aligned
 
 `all` is the baseline without the actual `role: "highlight"` projections. `highlighted` has the same columns, metadata and row order. Only selected values change: unselected measures, authored `__hl_` columns and sort helpers retain their baseline values. Return the pair directly, without a second `createHighlightData` pass. TypeScript infers metadata from the baseline (`cachedBaseline.table` for `highlightOnly`, otherwise `table`).
 
-For a fused result, first unpack the rows for one logical output, keeping the full column list. Separate header/count rows from body rows even when they share a numeric column. For pairs with `targetIds`, pass `targetId` and that target's `highlightOutputs` to `normalizeHighlightResult`. For a nonparticipating target pass its ID without a selection; the SDK removes the generated columns and returns unchanged values with `matched: null`. Use the actual `addedOutputColumns`: a `CROSSJOIN` can insert pairs between cards, and a `UNION` can reuse an alias across participating targets with different predicates.
+For a fused result, first unpack the rows for one logical output, keeping the full column list. Use the actual `addedOutputColumns`: a `CROSSJOIN` can insert pairs between cards, and a `UNION` can reuse an alias across participating targets with different predicates. Pass `targetId` for pairs with `targetIds`.
+
+Separate header/count rows from body rows even when both belong to `geo` and share the `Amount` column. Normalize the body with `targetId: "geo"` and `highlightOutputs: [{ name: "Amount" }]`. For the header, use `targetId: "geo", inactive: true` without `highlightOutputs` or `pairedPresence`. This also works for unaffected outputs in `dualQuery` and `highlightOnly`. Supply the usual tables, keys and cache identity. The SDK strips pairs, preserves the baseline count and returns `matched: null`; it never infers inactivity from a BLANK. For scoped pairs a target with no applicable pair is already inactive.
 
 `matched` is `null` on a clear (`highlighted === all`). During an active highlight each baseline row has an entry: `true` for present, `false` for absent, `null` for unknown. **Only absent groups** use the selected output's `missing` replacement (`null` by default or `0`). Returned BLANKs and zeroes are preserved.
 
@@ -523,7 +525,7 @@ Calls without `analysis` retain the legacy `groupingKeys` and `measures` interfa
 
 ### Verify highlight strategies offline
 
-Use `dax-interact/verification/highlights` for **one resolved interaction** and one prepared binding at a time. Supply observed tables with unique logical column names, Power BI semantic `type` descriptors and positional cells (`null` for BLANK). Keep grouping key representations consistent between each baseline and subset. Use the actual rewrite metadata and physical query counts, not the requested strategy.
+Use `dax-interact/verification/highlights` for **one resolved interaction** and one prepared binding at a time. After unpacking scoped pairs, set `contract.targetId` to the logical target being compared. Supply observed tables with unique logical column names, Power BI semantic `type` descriptors and positional cells (`null` for BLANK). Keep grouping key representations consistent between each baseline and subset. Use the actual rewrite metadata and physical query counts, not the requested strategy.
 
 ```ts
 import { compareHighlightOutputs } from "dax-interact/verification/highlights";

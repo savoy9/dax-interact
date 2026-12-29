@@ -249,7 +249,7 @@ impl Plan {
 
     // Renaming fields doesn't change the row set a header counts. Use the
     // same proof for locating evaluations and matching body consumers.
-    fn packet_rows(&self, source: Id) -> Result<Id, Id> {
+    pub(super) fn packet_rows(&self, source: Id) -> Result<Id, Id> {
         let ast = &self.ast;
         let mut input = self.resolve_input(source);
         while ast.function(input) == "SELECTCOLUMNS" {

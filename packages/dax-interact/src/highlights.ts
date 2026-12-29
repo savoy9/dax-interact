@@ -50,6 +50,8 @@ export interface SelectedHighlightOptions<
   addedOutputColumns?: readonly AddedOutputColumn[];
   /** For scoped pairs, identify the logical target after unpacking rows. Keep the full projection. */
   targetId?: string;
+  /** The unpacked logical output (e.g. a header) has no active selection, even if its target does. */
+  inactive?: boolean;
   /** Prepared references from the request, optionally annotated with exact connector headers or positions. */
   highlightOutputs?: readonly (HighlightSelection & { baseline?: Header; highlight?: Header })[];
   /** Use final DAX positions only if the connector preserves projection order. */
@@ -61,7 +63,7 @@ export interface SelectedHighlightOptions<
 export interface SelectedHighlightResult<T extends HighlightTable = HighlightTable> {
   all: VisualTable<T>;
   highlighted: VisualTable<T>;
-  /** null for a clear; a null entry means paired membership is unknown. */
+  /** null for a clear or inactive output; a null entry means paired membership is unknown. */
   matched: (boolean | null)[] | null;
   /** Indices in the subset with no baseline group. Never appended to the visual tables. */
   extraSubsetRows: number[];
@@ -172,9 +174,13 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   const scoped = allPairs.some(pair => pair.targetIds !== undefined);
   if (scoped && !options.targetId?.trim())
     throw new Error("Supply targetId after unpacking target-scoped highlight rows.");
-  const pairs = allPairs.filter(pair => !pair.targetIds || pair.targetIds.some(id => id === options.targetId));
+  if (options.inactive !== undefined && typeof options.inactive !== "boolean")
+    throw new Error("Expected a boolean inactive flag.");
+  if (options.inactive && highlightOutputs !== undefined && (!Array.isArray(highlightOutputs) || highlightOutputs.length))
+    throw new Error("An inactive logical output cannot select highlightOutputs.");
+  const pairs = options.inactive ? [] : allPairs.filter(pair => !pair.targetIds || pair.targetIds.some(id => id === options.targetId));
   const paired = mode === "singleQuery";
-  const inactive = paired && scoped && !pairs.length;
+  const inactive = options.inactive === true || (paired && scoped && !pairs.length);
   const measures = mode ? highlightOutputs ?? [] : [];
   if (mode && (!Array.isArray(measures) || (!inactive && !measures.length)))
     throw new Error("Supply the explicit highlightOutputs from the active request.");

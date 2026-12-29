@@ -168,6 +168,26 @@ test("an invalid numeric replacement for text cannot erase an independent mismat
   assert.equal(report.getCounterexample("highlighted").reference.row[1], "x");
 });
 
+test("scoped pairs compare only the requested logical target", () => {
+  const scoped = { ...paired, addedOutputColumns: paired.addedOutputColumns.map(c => ({ ...c, targetIds: ["sales"] })) };
+  assert.equal(compareHighlightOutputs({ ...contract, targetId: "sales" }, dual, scoped).status, "match");
+  assert.deepEqual(highlightEvidence({ ...contract, targetId: "other" }, scoped), { issue: "missingPairs" });
+});
+
+test("card pairs may follow their operands instead of the entire prepared projection", () => {
+  const cards = { active: true, groupingKeys: [], highlightOutputs: [{ name: "Sales" }, { name: "Margin" }],
+    analysis: { outputColumnsComplete: true, outputColumns: ["Sales", "Units", "Margin"].map((name, ordinal) => ({ name, ordinal })) } };
+  const observed = { ...paired, connectorMapping: "ordinal", pairedPresence: [true],
+    addedOutputColumns: [{ ...paired.addedOutputColumns[1], ordinal: 1, baseline: { name: "Sales", ordinal: 0 } },
+      { ...paired.addedOutputColumns[0], ordinal: 4 }],
+    table: { columns: ["Sales", "PairA", "Units", "Margin", "PairB"].map(name => ({ name, type: "wholeNumber" })),
+      rows: [[100, 20, 140, 70, 0]] } };
+  assert.deepEqual(highlightEvidence(cards, observed).highlighted.rows, [[20, 140, 0]]);
+  const invalid = structuredClone(observed);
+  invalid.addedOutputColumns[1].ordinal = 2;
+  assert.deepEqual(highlightEvidence(cards, invalid), { issue: "missingPairs" });
+});
+
 test("grouping helpers, pairs and sort aliases cannot claim each other's final positions", () => {
   const observed = structuredClone(paired);
   observed.connectorMapping = "ordinal";

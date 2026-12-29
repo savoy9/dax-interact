@@ -28,6 +28,7 @@ pub(super) struct BranchOutput {
     recalculable: bool,
     counted: Option<Id>,
     source: Option<(Id, Id)>,
+    forwards: Vec<Id>,
     // CROSSJOIN appends a pair to its operand, not the end of the whole result.
     after: Option<usize>,
     separate: bool,
@@ -69,23 +70,36 @@ impl Plan {
 
     fn card_highlights(&self) -> Vec<Vec<BranchOutput>> {
         let mut columns = vec![];
-        for &consumer in self.packet_sites.keys() {
+        for (&consumer, sites) in &self.packet_sites {
             let Some(projection) = self.card_projection(consumer) else {
                 return vec![];
             };
+            let mut ignored = false;
+            let mut check_hint = |node| ignored |= self.hint(node) == "ignore";
+            let operand = self.follow_input(consumer, &mut check_hint);
+            if projection != operand {
+                self.follow_input(self.ast.args(operand)[0], check_hint);
+            }
+            // An inline ROW inherits its wrapper's site. A materialized ROW
+            // outside the wrapper has to own a legal site of its own.
+            let eligible = !ignored
+                && (sites.contains(&projection)
+                    || sites.contains(&operand)
+                        && self.ast.span(operand).contains(self.ast.span(projection)));
             let outputs = self.ast.projections(projection);
             let after = columns.len() + outputs.len();
             for output in outputs {
                 let expr = output.expression;
-                let direct = !self.model.schema.is_null() && self.packet_measure(expr);
+                let direct = eligible && !self.model.schema.is_null() && self.packet_measure(expr);
                 columns.push(vec![BranchOutput {
                     consumer,
                     projection,
                     rank: None,
                     padding: false,
-                    recalculable: true,
+                    recalculable: eligible,
                     counted: None,
                     source: direct.then_some((projection, expr)),
+                    forwards: vec![],
                     after: Some(after),
                     separate: true,
                 }]);
@@ -127,12 +141,24 @@ impl Plan {
             } else {
                 projection
             };
-            let rank = (ast.function(input) == "TOPN").then_some(input);
-            let source = self
-                .projection_lineage(input)
-                .first()
-                .copied()
-                .unwrap_or(input);
+            let rows = self.packet_rows(input).ok();
+            let rank = rows.filter(|&r| ast.function(r) == "TOPN");
+            let mut source = input;
+            let mut forwards = vec![];
+            let mut seen = HashSet::new();
+            while seen.insert(source) {
+                match ast.function(source) {
+                    "SELECTCOLUMNS" => forwards.push(source),
+                    "TOPN" | "FILTER" | "CALCULATETABLE" => {}
+                    // ADDMISSINGITEMS restores keys, not contributions suppressed
+                    // by the summary. Never forward a pair across that boundary.
+                    _ => break,
+                }
+                let Some(next) = self.projection_input(source) else {
+                    break;
+                };
+                source = self.resolve_input(next);
+            }
             let measures = ast.projections(source);
             // Only unignored expressions keep a group alive. If all are
             // ignored the summary retains every group, including blank ones.
@@ -145,38 +171,36 @@ impl Plan {
                 columns.iter_mut().zip(outputs).zip(calculations)
             {
                 let value = ast.unwrap(output.expression);
-                let expression = if source == projection {
-                    Some(value)
-                } else if ast.kind(value) == BracketedName {
-                    let mut matches = measures.iter().filter(|m| eq(&m.alias, ast.name(value)));
-                    matches
-                        .next()
-                        .filter(|_| matches.next().is_none())
-                        .filter(|m| {
-                            !self.is_measure(&m.alias)
-                                || self
-                                    .qualified(ast.without_ignore(m.expression))
-                                    .is_some_and(|(_, name)| eq(name, &m.alias))
-                        })
-                        .map(|m| m.expression)
-                } else {
-                    None
-                };
-                let pair = expression.filter(|&e| {
-                    recalculable
-                        && !self.model.schema.is_null()
-                        && sites.contains(&source)
-                        && matches!(ast.function(source), "SUMMARIZECOLUMNS" | "ROW")
-                        && self.packet_measure(e)
+                let expression = forwards.iter().try_fold(value, |alias, &call| {
+                    self.direct_alias(&ast.projections(call), alias)
+                        .map(|e| ast.unwrap(e))
                 });
+                let pair = expression
+                    .and_then(|alias| {
+                        if source == projection {
+                            Some(alias)
+                        } else {
+                            self.direct_alias(&measures, alias)
+                        }
+                    })
+                    .filter(|&e| {
+                        recalculable
+                            && !self.model.schema.is_null()
+                            && sites.contains(&source)
+                            && matches!(ast.function(source), "SUMMARIZECOLUMNS" | "ROW")
+                            && self.packet_measure(e)
+                    });
                 column.push(BranchOutput {
                     consumer,
                     projection,
                     rank,
                     padding: self.packet_constant(value),
                     recalculable,
-                    counted: self.count_input(value).map(|id| self.resolve_input(id)),
+                    counted: self
+                        .count_input(value)
+                        .and_then(|id| self.packet_rows(id).ok()),
                     source: pair.map(|e| (source, e)),
+                    forwards: forwards.clone(),
                     after: None,
                     separate: ast.function(input) == "ROW"
                         || ast.function(input) == "SUMMARIZECOLUMNS"
@@ -186,6 +210,58 @@ impl Plan {
             }
         }
         columns
+    }
+
+    fn direct_alias(&self, projections: &[Projection], value: Id) -> Option<Id> {
+        let ast = &self.ast;
+        if ast.kind(value) != BracketedName {
+            return None;
+        }
+        let mut matches = projections.iter().filter(|m| eq(&m.alias, ast.name(value)));
+        let m = matches.next()?;
+        (matches.next().is_none()
+            && (!self.is_measure(&m.alias)
+                || self
+                    .qualified(ast.without_ignore(m.expression))
+                    .is_some_and(|(_, name)| eq(name, &m.alias))))
+        .then_some(m.expression)
+    }
+
+    // Follow the widened table, including lexical aliases, until each use
+    // consumes named columns, counts rows, or reaches the final packet.
+    fn can_widen(&self, site: Id) -> bool {
+        let ast = &self.ast;
+        let mut pending = vec![site];
+        let mut seen = HashSet::new();
+        while let Some(node) = pending.pop() {
+            let usage = self.consumer_expression(node);
+            if !seen.insert(usage) || self.packet_sites.contains_key(&usage) {
+                continue;
+            }
+            if let Some(parent) = ast.parent(usage)
+                && matches!(
+                    ast.kind(parent),
+                    VariableDeclaration | QueryVariableDefinition
+                )
+            {
+                pending.extend(ast.all_var_uses(parent));
+                continue;
+            }
+            let Some(call) = parameters::argument_call(ast, usage) else {
+                return false;
+            };
+            match ast.function(call) {
+                "COUNTROWS" | "MAXX" | "SELECTCOLUMNS"
+                    if ast.args(call).first() == Some(&usage) => {}
+                "TOPN" | "FILTER" | "CALCULATETABLE"
+                    if self.projection_input(call) == Some(usage) =>
+                {
+                    pending.push(call);
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 
     pub(crate) fn highlight_effects<'a>(
@@ -377,18 +453,17 @@ impl Plan {
                         .find(|e| self.participates(branch.consumer, e.target));
                     // Some packets reuse the same numeric slot for a header
                     // count and body amounts. Never treat that count as sales.
-                    let is_header =
-                        |effect: &HighlightEffect| {
-                            branch.counted.is_some_and(|counted| {
-                                baseline.branches.iter().any(|other| {
-                                    other.source.is_some()
-                                        && self.ast.args(other.projection).first().is_some_and(
-                                            |&input| self.resolve_input(input) == counted,
-                                        )
-                                        && self.participates(other.consumer, effect.target)
-                                })
+                    let is_header = |effect: &HighlightEffect| {
+                        branch.counted.is_some_and(|counted| {
+                            baseline.branches.iter().any(|other| {
+                                other.source.is_some()
+                                    && self.ast.args(other.projection).first().is_some_and(
+                                        |&input| self.packet_rows(input) == Ok(counted),
+                                    )
+                                    && self.participates(other.consumer, effect.target)
                             })
-                        };
+                        })
+                    };
                     let Some(effect) = participant.filter(|e| !branch.padding && !is_header(e))
                     else {
                         if let Some(PairValue::Calculate(..) | PairValue::Forward) =
@@ -403,22 +478,29 @@ impl Plan {
                         let PairValue::Calculate(previous, filters) = previous else {
                             return None;
                         };
-                        if *previous != expr
-                            || !filters
+                        let contexts = |filters: &[Filter]| {
+                            filters
                                 .iter()
-                                .map(|f| &f.expression)
-                                .eq(effect.filters.iter().map(|f| &f.expression))
-                        {
+                                .map(|f| f.context_key(&self.model))
+                                .collect::<Result<HashSet<_>, _>>()
+                                .ok()
+                        };
+                        if *previous != expr || contexts(filters)? != contexts(&effect.filters)? {
                             return None;
                         }
                     }
                     steps.insert(site, PairValue::Calculate(expr, &effect.filters));
-                    if site != branch.projection
-                        && let Some(PairValue::Calculate(..) | PairValue::Blank) =
-                            steps.insert(branch.projection, PairValue::Forward)
-                    {
-                        return None;
+                    for &projection in branch.forwards.iter().chain([&branch.projection]) {
+                        if site != projection
+                            && let Some(PairValue::Calculate(..) | PairValue::Blank) =
+                                steps.insert(projection, PairValue::Forward)
+                        {
+                            return None;
+                        }
                     }
+                }
+                if !steps.keys().all(|&site| self.can_widen(site)) {
+                    return None;
                 }
             }
             pairs.push(HighlightPair {
