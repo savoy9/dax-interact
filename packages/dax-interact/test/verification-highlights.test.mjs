@@ -129,6 +129,40 @@ test("membership has its own verdict even when every displayed value matches", (
   assert.deepEqual(partial.issues.reference, ["missingMembership"]);
 });
 
+test("unknown paired membership can explain a missing replacement but not unrelated differences", () => {
+  const unknown = { ...paired, pairedPresence: undefined };
+  const reordered = { ...dual, table: { ...baseline, rows: baseline.rows.toReversed() } };
+  for (const [a, b] of [[unknown, reordered], [reordered, unknown]]) {
+    const report = compareHighlightOutputs(contract, a, b);
+    assert.equal(report.status, "inconclusive");
+    assert.equal(report.outputs.highlighted.status, "inconclusive");
+    assert.equal(report.outputs.baseline.status, "match");
+  }
+  const changedBaseline = { ...dual, table: { ...baseline, rows: baseline.rows.with(0, [1, 101, 20, 5]) } };
+  assert.equal(compareHighlightOutputs(contract, unknown, changedBaseline).status, "different");
+  const changedSubset = { ...dual, highlightTable: { ...subset, rows: subset.rows.with(0, [99, 16, 4, 3]) } };
+  assert.equal(compareHighlightOutputs(contract, unknown, changedSubset).status, "different");
+  const wrong = { ...unknown, table: { ...paired.table, rows: paired.table.rows.with(2, [3, 300, 60, 7, null, 9]) } };
+  assert.equal(compareHighlightOutputs(contract, wrong, dual).status, "different");
+});
+
+test("malformed observations are inconclusive; invalid author selections still throw", () => {
+  for (const [candidate, issue] of [
+    [{ ...dual, table: { ...baseline, rows: [[1, 100]] } }, "invalidRow"],
+    [{ ...cached, table: { ...subset, rows: [[99, Infinity, 4, 3]] } }, "invalidRow"],
+    [{ ...dual, highlightTable: { ...subset, rows: [[99, 15, 2 ** 53, 3]] } }, "invalidRow"],
+    [{ ...paired, addedOutputColumns: [{ ...paired.addedOutputColumns[0], baseline: undefined },
+      paired.addedOutputColumns[1]] }, "missingPairs"],
+    [{ ...paired, pairedPresence: [true] }, "missingPairs"],
+  ]) {
+    const report = compareHighlightOutputs(contract, paired, candidate);
+    assert.equal(report.status, "inconclusive");
+    assert.deepEqual(report.issues.candidate, [issue]);
+  }
+  assert.throws(() => compareHighlightOutputs({ ...contract, highlightOutputs: [{ name: "Unknown" }] }, dual, dual),
+    /prepared highlight output/);
+});
+
 test("active-empty is comparable across strategies but not interchangeable with a clear", () => {
   const none = { ...paired, pairedPresence: [false, false, false, false] };
   assert.equal(compareHighlightOutputs(contract, none, empty).status, "match");

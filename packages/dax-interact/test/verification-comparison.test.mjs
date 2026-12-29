@@ -117,6 +117,13 @@ test("default bag comparison counts duplicates; order matters only when requeste
   assert.deepEqual(missing.getCounterexample("sales").reference.row, ["A"]);
 });
 
+test("large equivalent decimal bags preserve duplicates under a nonzero tolerance", () => {
+  const values = Array.from({ length: 10_000 }, (_, i) => i % 5000);
+  const a = series("decimalNumber", ...values);
+  const b = series("decimalNumber", ...values.toReversed().map(n => `${n}.00`));
+  assert.equal(result(a, b, {}, { absTol: "0.1" }).status, "match");
+});
+
 test("overlapping windows require a perfect one-to-one matching, not greedy matching or reuse", () => {
   const nums = (...vs) => series("decimalNumber", ...vs);
   const tol = { absTol: 1 };

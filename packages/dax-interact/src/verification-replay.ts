@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { copy } from "./json.js";
 import { mapQueryResults, validateQueryPlan, type LogicalTable, type MappedOutputs, type QueryPlan, type QueryRequest,
   type QueryResult } from "./verification.js";
-import { compareLogicalOutputs, type ComparisonPolicy as Policy } from "./verification-comparison.js";
+import { compareLogicalOutputs, countExclusions, type ComparisonPolicy as Policy } from "./verification-comparison.js";
 
 type Approval = "approved" | "synthetic";
 const contextKeys = ["model", "effectiveIdentity", "securityContext"] as const;
@@ -153,6 +153,8 @@ export function compareEvidence(reference: VerificationEvidence, candidate: Veri
   const left = a.status === "captured" && a.scope.dataVersion;
   const right = b.status === "captured" && b.scope.dataVersion;
   const metrics = { reference: reference.metrics, candidate: candidate.metrics,
+    exclusions: { reference: a.status === "captured" ? countExclusions(a) : null,
+      candidate: b.status === "captured" ? countExclusions(b) : null },
     freshness: !left || !right ? "unknown" : left === right ? "same" : "different" } as const;
   function unavailable(reason: "executionFailed" | "incomplete" | "interaction" | "outputs" | "scope") {
     return {
@@ -217,21 +219,23 @@ export async function saveBaseline(directory: string, source: VerificationEviden
   const { encodeOutput } = await import("./verification-arrow.js");
   const { outputs, status, ...provenance } = local;
   const manifest: Manifest = { ...provenance, version: 1, approval, policy, metrics: source.metrics, outputs: [] };
+  const files = Object.entries(outputs).map(([name, table]) => {
+    const bytes = encodeOutput(table);
+    manifest.outputs.push({ name, columns: table.columns, rowCount: table.rows.length, sha256: digest(bytes) });
+    return bytes;
+  });
+  const json = JSON.stringify(manifest, (_key, value) => {
+    if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Expected finite manifest numbers.");
+    return value;
+  });
   const write = (file: string, data: string | Uint8Array) =>
     writeFile(join(directory, file), data, { flag: "wx", mode: 0o600 });
   await mkdir(dirname(directory), { recursive: true, mode: 0o700 });
   await mkdir(directory, { mode: 0o700 });
   await write(".gitignore", "*\n");
-  for (const [name, table] of Object.entries(outputs)) {
-    const bytes = encodeOutput(table);
-    await write(`${manifest.outputs.length}.arrow`, bytes);
-    manifest.outputs.push({ name, columns: table.columns, rowCount: table.rows.length, sha256: digest(bytes) });
-  }
+  for (const [index, bytes] of files.entries()) await write(`${index}.arrow`, bytes);
   // Publish the manifest last. A partial write cannot be replayed as an empty table.
-  await write("manifest.json", JSON.stringify(manifest, (_key, value) => {
-    if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Expected finite manifest numbers.");
-    return value;
-  }));
+  await write("manifest.json", json);
 }
 
 export async function loadBaseline(directory: string): Promise<VerificationEvidence> {

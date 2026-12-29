@@ -67,6 +67,7 @@ export interface SelectedHighlightResult<T extends HighlightTable = HighlightTab
 
 export class MissingHighlightColumn extends Error {}
 export class MissingHighlightPair extends Error {}
+export class InvalidHighlightRow extends Error {}
 
 function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
   if (!Array.isArray(table?.columns) || !Array.isArray(table.rows))
@@ -92,7 +93,7 @@ function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
     if (optional && (matches.length !== 1 || matches[0] < 0)) return -1;
     if (!matches.length) throw new MissingHighlightColumn(`Missing ${role} column: ${names[0]}.`);
     const index = matches[0];
-    if (matches.length > 1 || index < 0) throw new Error(`Ambiguous ${role} column: ${names[0]}.`);
+    if (matches.length > 1 || index < 0) throw new MissingHighlightColumn(`Ambiguous ${role} column: ${names[0]}.`);
     return index;
   };
 }
@@ -141,7 +142,7 @@ function connectorHeader({ analysis, addedOutputColumns: added = [], connectorMa
   for (const a of added) {
     const i = a.ordinal;
     if (i === null || !Number.isInteger(i) || i < 0 || i >= width || inserted.has(i))
-      throw new Error("Invalid or duplicate final ordinal in addedOutputColumns.");
+      throw new MissingHighlightPair("Invalid or duplicate final ordinal in addedOutputColumns.");
     inserted.add(i);
     positions.set(a, i);
   }
@@ -298,15 +299,15 @@ function indexRows(table: HighlightTable, role: string, keys: number[], measures
   const rows = new Map<string, readonly unknown[]>();
   for (const [index, row] of table.rows.entries()) {
     if (!Array.isArray(row) || row.length !== table.columns.length)
-      throw new Error(`Expected ${table.columns.length} cells in ${role} row ${index}.`);
+      throw new InvalidHighlightRow(`Expected ${table.columns.length} cells in ${role} row ${index}.`);
     const tuple = keys.map((i, k) => {
       const value = row[i];
       if (value !== null && typeof value !== "string" && typeof value !== "boolean" && !Number.isFinite(value))
-        throw new Error(`Expected a scalar key in ${role} row ${index}, column ${table.columns[i].name}.`);
+        throw new InvalidHighlightRow(`Expected a scalar key in ${role} row ${index}, column ${table.columns[i].name}.`);
       if (Number.isInteger(value) && !Number.isSafeInteger(value))
-        throw new Error(`Unsafe integer grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact IDs as strings.`);
+        throw new InvalidHighlightRow(`Unsafe integer grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact IDs as strings.`);
       if (typeof value === "number" && currencyKeys?.has(k) && !safeCurrency(value))
-        throw new Error(`Unsafe Currency grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact values as strings.`);
+        throw new InvalidHighlightRow(`Unsafe Currency grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact values as strings.`);
       return value;
     });
     const key = JSON.stringify(tuple);
@@ -315,7 +316,7 @@ function indexRows(table: HighlightTable, role: string, keys: number[], measures
       if (!legacy && (typeof row[i] === "boolean" || typeof row[i] === "string")) continue;
       if (row[i] !== null && !Number.isFinite(row[i])) {
         const expected = legacy ? "a finite number or null" : "a scalar output";
-        throw new Error(`Expected ${expected} in ${role} row ${index}, column ${table.columns[i].name}.`);
+        throw new InvalidHighlightRow(`Expected ${expected} in ${role} row ${index}, column ${table.columns[i].name}.`);
       }
     }
     rows.set(key, row);
@@ -391,7 +392,7 @@ export function alignHighlights(options: HighlightOptions | SelectedHighlightOpt
   if (declared.size !== baselineFields.length || new Set(highlightFields).size !== highlightFields.length)
     throw new Error("Ambiguous mapping: grouping keys and measure columns must be distinct in each table.");
   if (pairedPresence !== undefined && (!paired || !Array.isArray(pairedPresence) || pairedPresence.length !== baseline.rows.length))
-    throw new Error("pairedPresence requires one boolean per singleQuery row.");
+    throw new MissingHighlightPair("pairedPresence requires one boolean per singleQuery row.");
 
   const rows = indexRows(baseline, "baseline", keys, paired ? [...targets, ...sources] : targets, legacy, currencyKeys);
   const highlights = subset ? indexRows(subset, "highlight", sourceKeys, sources, legacy, currencyKeys) : rows;
@@ -411,7 +412,7 @@ export function alignHighlights(options: HighlightOptions | SelectedHighlightOpt
     all.rows.push(values);
     if (mode == null) continue;
     if (pairedPresence && typeof pairedPresence[index] !== "boolean")
-      throw new Error(`Expected a boolean in pairedPresence at row ${index}.`);
+      throw new MissingHighlightPair(`Expected a boolean in pairedPresence at row ${index}.`);
     const match = pairedPresence?.[index] === false ? undefined : highlights.get(key);
     const unknown = !legacy && paired && !pairedPresence;
     matched.push(unknown ? null : match !== undefined);

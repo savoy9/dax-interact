@@ -10,7 +10,7 @@ export function installPacked(root) {
   const modules = ["build", "bypass", "cli", "contracts", "coverage", "dax_interact_wasm", "engine", "fabric",
     "highlights", "identifiers", "index", "json", "project", "react", "runtime", "schema-import", "schema-provider", "target",
     "verification", "verification-arrow", "verification-comparison", "verification-fabric", "verification-highlights",
-    "verification-mapping", "verification-numeric", "verification-replay", "vite"];
+    "verification-mapping", "verification-replay", "verification-values", "vite"];
   const expected = ["LICENSE", "README.md", "package.json", "dax-interact.config.schema.json", "dist/dax_interact_wasm_bg.wasm",
     "skills/dax-interact/SKILL.md", "skills/dax-interact/examples.md",
     "skills/dax-interact/targets.mjs", "skills/dax-interact/sales.dax",

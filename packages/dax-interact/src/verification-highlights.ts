@@ -1,8 +1,9 @@
 import type { QueryBinding } from "./contracts.js";
-import { alignHighlights, DuplicateHighlightKey, MissingHighlightColumn, MissingHighlightPair,
+import { alignHighlights, DuplicateHighlightKey, InvalidHighlightRow, MissingHighlightColumn, MissingHighlightPair,
   type SelectedHighlightOptions } from "./highlights.js";
 import { compareLogicalOutputs, type ComparisonResult, type NumericTolerance, type OutputPolicy } from "./verification-comparison.js";
 import type { LogicalCell, LogicalTable } from "./verification-mapping.js";
+import { cell, signature } from "./verification-values.js";
 
 /** One author binding and resolved interaction state for both observations. */
 export interface HighlightContract extends Pick<QueryBinding, "groupingKeys" | "highlightOutputs"> {
@@ -24,6 +25,7 @@ interface Aligned {
   issue?: never;
   keys: string[];
   keyPositions: number[];
+  selectedPositions: number[];
   baseline: LogicalTable;
   highlighted: LogicalTable;
   matched: (boolean | null)[] | null;
@@ -42,15 +44,17 @@ export interface HighlightComparison extends ComparisonResult {
 
 // The connector normalizer expects exact large IDs as strings, not JS numbers.
 function connectorTable({ columns, rows }: LogicalTable) {
+  if (!logicalRows(rows, columns.length)) throw new InvalidHighlightRow("Expected rectangular scalar rows.");
   if (!rows.some(row => row.some(cell => typeof cell === "bigint"))) return { columns, rows };
   return { columns, rows: rows.map(row => row.map((cell, i) =>
     typeof cell === "bigint" && (columns[i]?.type === "wholeNumber" || columns[i]?.type === "fixedDecimal")
       ? String(cell) : cell)) };
 }
 
-function logicalRows(rows: unknown[][]): rows is LogicalCell[][] {
-  return rows.every(row => row.every(cell => cell === null || typeof cell === "string" || typeof cell === "boolean" ||
-    typeof cell === "bigint" || typeof cell === "number"));
+function logicalRows(rows: readonly (readonly unknown[])[], width: number): rows is LogicalCell[][] {
+  return Array.isArray(rows) && rows.every(row => Array.isArray(row) && row.length === width &&
+    row.every(cell => cell === null || typeof cell === "string" || typeof cell === "boolean" ||
+      typeof cell === "bigint" || Number.isFinite(cell)));
 }
 
 /** Local, value-bearing evidence. Share the comparison report instead. */
@@ -68,6 +72,13 @@ export function highlightEvidence(contract: HighlightContract, observation: High
   const baseline = mode === "highlightOnly" ? cachedBaseline?.table : table;
   const subset = mode === "dualQuery" ? highlightTable : mode === "highlightOnly" ? table : undefined;
   if (!baseline || !table || (mode === "dualQuery" && !subset)) return { issue: "missingTable" };
+  for (const observed of subset ? [baseline, subset] : [baseline]) {
+    if (!Array.isArray(observed.columns) ||
+        observed.columns.some(c => typeof c?.name !== "string" || !c.name.trim())) return { issue: "missingColumns" };
+  }
+  if (addedOutputColumns !== undefined && (!Array.isArray(addedOutputColumns) ||
+      addedOutputColumns.some(c => !c?.name || (c.role === "highlight" && !c.baseline?.name))))
+    return { issue: "missingPairs" };
 
   let aligned;
   try {
@@ -78,12 +89,14 @@ export function highlightEvidence(contract: HighlightContract, observation: High
       expectedBaselineId, pairedPresence });
   } catch (error) {
     if (error instanceof DuplicateHighlightKey) return { issue: "duplicateIdentity" };
+    if (error instanceof InvalidHighlightRow) return { issue: "invalidRow" };
     if (error instanceof MissingHighlightColumn) return { issue: "missingColumns" };
     if (error instanceof MissingHighlightPair) return { issue: "missingPairs" };
     throw error;
   }
   const { result, keep, keys, sourceKeys, output, sources, extraSubsetRows } = aligned;
-  if (!logicalRows(result.all.rows) || !logicalRows(result.highlighted.rows)) return { issue: "invalidRow" };
+  if (!logicalRows(result.all.rows, keep.length) || !logicalRows(result.highlighted.rows, keep.length))
+    return { issue: "invalidRow" };
   const columns = keep.map(i => baseline.columns[i]);
   const keyPositions = keys.map(i => keep.indexOf(i));
   // The visual result intentionally copies baseline metadata. For verification the
@@ -99,6 +112,7 @@ export function highlightEvidence(contract: HighlightContract, observation: High
   return {
     keys: keyPositions.map(i => columns[i].name),
     keyPositions,
+    selectedPositions: output,
     baseline: { columns, rows: result.all.rows },
     highlighted: { columns: selected, rows: result.highlighted.rows },
     matched: result.matched,
@@ -122,6 +136,23 @@ function membership({ baseline, keyPositions, matched, missingMembership }: Alig
       { name: "matched", type: "boolean" }],
     rows: baseline.rows.map((row, i) => [...keyPositions.map(k => row[k]), matched[i]]),
   };
+}
+
+// Only an all-BLANK paired row can also describe an absent group. Try that
+// interpretation on keys where the other observation isn't already all BLANK.
+function possibleAbsence(side: Aligned, other: Aligned, contract: HighlightContract): LogicalTable {
+  if (!side.missingMembership) return side.highlighted;
+  const key = (e: Aligned, row: readonly LogicalCell[]) => signature(
+    e.keyPositions.map(i => cell(row[i], e.highlighted.columns[i].type!)!), e.keyPositions.map((_, i) => i));
+  const nonblank = new Set(other.highlighted.rows.filter(row => other.selectedPositions.some(i => row[i] !== null))
+    .map(row => key(other, row)));
+  const rows = side.highlighted.rows.map(row => {
+    if (!side.selectedPositions.every(i => row[i] === null) || !nonblank.has(key(side, row))) return row;
+    const alternative = row.slice();
+    side.selectedPositions.forEach((position, i) => alternative[position] = contract.highlightOutputs[i].missing ?? null);
+    return alternative;
+  });
+  return { ...side.highlighted, rows };
 }
 
 /** Compare one resolved interaction. Physical counts and host refresh metadata are not value evidence. */
@@ -149,6 +180,15 @@ export function compareHighlightOutputs(contract: HighlightContract, reference: 
       numericCompatibility: options.numericCompatibility?.filter(name => a.keys.includes(name)).map(name => `key:${name}`) };
   }
   const comparison = compareLogicalOutputs(left, right, { outputs, tolerance });
+  if (comparison.outputs.highlighted.reason === "rowMismatch" && (a.missingMembership || b.missingMembership) &&
+      contract.highlightOutputs.some(o => o.missing === 0)) {
+    const alternative = compareLogicalOutputs({ highlighted: possibleAbsence(a, b, contract) },
+      { highlighted: possibleAbsence(b, a, contract) }, { outputs: { highlighted: data }, tolerance });
+    if (alternative.status !== "different") {
+      return { ...report, ...comparison, status: comparison.outputs.baseline.status === "different" ? "different" : "inconclusive",
+        outputs: { ...comparison.outputs, highlighted: { status: "inconclusive" } } };
+    }
+  }
   const incomplete = report.issues.reference.length || report.issues.candidate.length;
   return { ...report, ...comparison, status: incomplete && comparison.status === "match" ? "inconclusive" : comparison.status };
 }

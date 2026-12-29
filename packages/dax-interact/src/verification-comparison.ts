@@ -1,5 +1,5 @@
 import type { assessMeaningfulness, LogicalColumn, LogicalTable, MappedOutputs, ScenarioCoverage, SemanticType } from "./verification.js";
-import { decimal, exactNumber, type Decimal } from "./verification-numeric.js";
+import { cell, decimal, signature, type Cell } from "./verification-values.js";
 
 export interface NumericTolerance {
   absTol?: number | string;
@@ -47,7 +47,7 @@ export interface ScenarioComparisonInput {
   candidate?: ScenarioEvidence;
 }
 
-function exclusions(side: MappedOutputs) {
+export function countExclusions(side: MappedOutputs) {
   return {
     rows: side.accounting.filter(entry => entry.kind === "excludedRow").length,
     columns: side.accounting.filter(entry => entry.kind === "excludedColumn").length,
@@ -61,7 +61,7 @@ function failed(side?: ScenarioEvidence): side is ExecutionFailure {
 export type ScenarioComparison = { scenarioId: string } & (
   | { status: "notCovered" | "notApplicable" | "invalidTestCase" | "executionFailed" }
   | { status: "inconclusive"; reason: "notObserved" | "missingEvidence" | "scenarioMismatch" }
-  | { exclusions: Record<"reference" | "candidate", ReturnType<typeof exclusions>> } & (
+  | { exclusions: Record<"reference" | "candidate", ReturnType<typeof countExclusions>> } & (
     | { status: "inconclusive"; reason: "incompleteMapping" }
     | { status: Status; comparison: ComparisonResult }
   )
@@ -80,14 +80,12 @@ export function compareScenario({ coverage, meaningfulness, reference, candidate
     return { scenarioId, status: "inconclusive", reason: "missingEvidence" };
   if (reference.scenarioId !== scenarioId || candidate.scenarioId !== scenarioId)
     return { scenarioId, status: "inconclusive", reason: "scenarioMismatch" };
-  const summary = { scenarioId, exclusions: { reference: exclusions(reference), candidate: exclusions(candidate) } };
+  const summary = { scenarioId, exclusions: { reference: countExclusions(reference), candidate: countExclusions(candidate) } };
   if (!reference.complete || !candidate.complete)
     return { ...summary, status: "inconclusive", reason: "incompleteMapping" };
   const comparison = compareLogicalOutputs(reference.outputs, candidate.outputs, policy);
   return { ...summary, status: comparison.status, comparison };
 }
-
-type Cell = Decimal | string | boolean | null;
 
 function tolerance({ absTol = 0, relTol = 0 }: NumericTolerance) {
   const absolute = decimal(absTol), relative = decimal(relTol);
@@ -109,21 +107,6 @@ function equal(a: Cell, b: Cell, tol: Tolerance) {
 
 function numeric(type: SemanticType) {
   return type === "wholeNumber" || type === "fixedDecimal" || type === "decimalNumber";
-}
-
-function cell(value: unknown, type: SemanticType): Cell | undefined {
-  if (value === null) return null;
-  if (type === "boolean") return typeof value === "boolean" ? value : undefined;
-  if (type === "wholeNumber" || type === "fixedDecimal") return exactNumber(value, type);
-  if (type === "decimalNumber") return typeof value === "bigint" ? undefined : decimal(value);
-  return typeof value === "string" ? value : undefined;
-}
-
-function signature(row: Cell[], positions: number[]) {
-  return JSON.stringify(positions.map(i => {
-    const value = row[i];
-    return value !== null && typeof value === "object" ? [String(value.n), String(value.d)] : value;
-  }));
 }
 
 // Reassign earlier matches along an augmenting path. Greedy pairing loses valid
@@ -176,6 +159,21 @@ function groups(rows: Cell[][], positions: number[]) {
   return index;
 }
 
+function sameBag(a: Cell[][], b: Cell[][], left: number[], right: number[], positions: number[]) {
+  const counts = new Map<string, number>();
+  for (const i of left) {
+    const key = signature(a[i], positions);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  for (const i of right) {
+    const key = signature(b[i], positions);
+    const count = counts.get(key);
+    if (!count) return false;
+    counts.set(key, count - 1);
+  }
+  return true;
+}
+
 function compareRows(a: Cell[][], b: Cell[][], keys: { positions: number[]; index: ReturnType<typeof groups> } | undefined, ordered: boolean,
   tolerances: Tolerance[]): Finding {
   const same = (i: number, j: number) => a[i].every((v, k) => equal(v, b[j][k], tolerances[k]));
@@ -187,6 +185,7 @@ function compareRows(a: Cell[][], b: Cell[][], keys: { positions: number[]; inde
   }
   if (ordered && !keys) return compareOrdered();
   const exact = tolerances.flatMap((tol, i) => tol ? [] : [i]);
+  const tolerant = tolerances.flatMap((tol, i) => tol ? [i] : []);
   const left = keys?.index ?? groups(a, exact), right = groups(b, keys?.positions ?? exact);
   if (keys) {
     for (const group of right.values()) if (group.length > 1) return different("duplicateCandidateKey", undefined, group[1]);
@@ -208,7 +207,8 @@ function compareRows(a: Cell[][], b: Cell[][], keys: { positions: number[]; inde
       if (!same(rows[0], candidates[0])) return different("rowMismatch", rows[0], candidates[0]);
     } else if (rows.length !== candidates.length) {
       return different("rowMismatch", rows[0], candidates[0]);
-    } else if (exact.length !== tolerances.length) {
+    } else if (tolerant.length && !sameBag(a, b, rows, candidates, tolerant)) {
+      // Keep the entire group: removing individual exact pairs can break overlapping windows.
       const i = unmatched(rows, candidates, same);
       if (i !== undefined) return different("rowMismatch", i);
     }

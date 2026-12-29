@@ -528,7 +528,7 @@ const replay = compareHighlightOutputs(contract, reference, {
 
 The `baseline` and `highlighted` outputs use the same exact grouping keys and logical comparison policy. The optional fourth argument accepts `columns`, `ordered`, `tolerance`, `tolerances` and `numericCompatibility`. The highlighted table retains unselected baseline values but uses the observed selected columns' types. `membership` compares independent presence evidence by key. Set `active: false` for a clear (no applied highlight mode), not for an empty active subset.
 
-Missing paired presence or subset-only groups prevent a match; observed differences still count. A duplicate reference identity is inconclusive, while a new candidate duplicate is a difference. A missing or mismatched host baseline ID makes cached evidence inconclusive. A refresh difference alone does not invalidate compatible evidence. Physical counts are reported separately. Keep `highlightEvidence(contract, observation)` and `report.getCounterexample("highlighted")` local: they expose values. Serializing the report omits the rows. No queries are run and no cache keys are generated.
+Missing paired presence or subset-only groups prevent a match. If an all-BLANK pair could instead be an absent group with a zero replacement, that difference is inconclusive. Independent baseline or selected-value differences still count. Malformed rows, incomplete pair descriptors and a missing or mismatched cache identity are inconclusive. A duplicate reference identity is inconclusive, while a new candidate duplicate is a difference. A refresh difference alone does not invalidate compatible evidence. Physical counts are reported separately. Keep `highlightEvidence(contract, observation)` and `report.getCounterexample("highlighted")` local: they expose values. Serializing the report omits the rows. No queries are run and no cache keys are generated.
 
 ## Suggest bindings at authoring time
 
@@ -595,7 +595,9 @@ for a column name beginning with U+FEFF; text cells preserve it. No DAX or physi
 required for replay. Keep the directory private; it contains sensitive values
 and gets its own `.gitignore`. Share only `.summary`, never `getLocal()` results.
 
-`compareEvidence` uses the supplied policy or the saved reference policy. Different
+`compareEvidence` uses the supplied policy or the saved reference policy. Its
+`summary.exclusions` reports row and column counts per side (`null` for unavailable
+evidence); exclusion reasons and physical positions stay local. Different
 physical plans are fine. Missing evidence, unsupported formats, changed scenario,
 interaction or requested output names are inconclusive. To accept known scope
 differences explicitly, pass e.g. `{ acknowledge: ["model"] }`; identity and

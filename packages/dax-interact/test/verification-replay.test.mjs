@@ -42,11 +42,31 @@ test("one host call per request, not per result set; a changed physical plan is 
   assert.deepEqual(calls, ["a", "b"]);
   assert.deepEqual(summary(reference, candidate), {
     status: "match", freshness: "same",
+    exclusions: { reference: { rows: 0, columns: 0 }, candidate: { rows: 0, columns: 0 } },
     reference: { physicalQueryCount: 1, clientElapsedMs: 2 },
     candidate: { physicalQueryCount: 2, clientElapsedMs: 7 },
   });
   const untimed = await run({ runner: async () => ({ resultSets: [sales, margin] }) });
   assert.equal(summary(reference, untimed).candidate.clientElapsedMs, null);
+});
+
+test("replay reports counts, not private exclusions, for each side", async t => {
+  const dir = await directory(t);
+  const mapped = set("sales", sales);
+  mapped.mappings[0].where = { column: "kind", equals: "current" };
+  mapped.excludeRows = [{ where: { column: "kind", equals: "retired" }, reason: "private reason" }];
+  mapped.excludeColumns = [{ column: "sort", reason: "private column" }];
+  const table = { columns: [...sales.columns, { name: "kind", type: "text" }, { name: "sort", type: "wholeNumber" }],
+    rows: [["0.3", "current", 1], ["0.4", "retired", 2]] };
+  const source = await run({ plan: { ...plan, requests: [request("combined", mapped, set("margin", margin))] },
+    runner: async () => ({ resultSets: [table, margin] }) });
+  await saveBaseline(dir, source, { approval: "synthetic" });
+  const saved = await loadBaseline(dir), plain = await run();
+  const report = summary(saved, plain);
+  assert.equal(report.status, "match");
+  assert.deepEqual(report.exclusions, { reference: { rows: 1, columns: 1 }, candidate: { rows: 0, columns: 0 } });
+  assert.deepEqual(summary(plain, saved).exclusions.candidate, report.exclusions.reference);
+  assert.doesNotMatch(JSON.stringify(report), /private|retired|sort/);
 });
 
 test("a host may reuse its result buffer between requests without rewriting history", async () => {
@@ -132,12 +152,14 @@ test("replay preserves leading U+FEFF in text and accepts equivalent exact integ
   assert.equal(summary(saved, source).status, "match");
 });
 
-test("invalid Unicode is not silently rewritten into a different approved baseline", async t => {
+test("an encoding failure on a later output leaves the destination available for retry", async t => {
   const dir = await directory(t);
   const text = { columns: [{ name: "value", type: "text" }], rows: [["\uD800"]] };
-  const source = await run({ runner: async () => ({ resultSets: [text, margin] }) });
+  const source = await run({ runner: async () => ({ resultSets: [sales, text] }) });
   await assert.rejects(saveBaseline(dir, source, { approval: "synthetic" }), /Invalid Unicode/);
   assert.equal((await loadBaseline(dir)).getLocal().status, "inconclusive");
+  await saveBaseline(dir, await run(), { approval: "synthetic" });
+  assert.equal(summary(await loadBaseline(dir), await run()).status, "match");
 });
 
 test("scope differences require individual acknowledgment; interaction and requested outputs cannot be waived", async () => {
@@ -166,6 +188,7 @@ test("failed or incomplete execution never passes or becomes an approved empty b
   assert.equal(submitted, false);
   const failed = await run({ runner: async () => { throw new Error("private engine failure"); } });
   assert.equal(summary(reference, failed).status, "executionFailed");
+  assert.equal(summary(reference, failed).exclusions.candidate, null);
   assert.equal(failed.metrics.physicalQueryCount, 1);
   assert.match(failed.getLocal().error.message, /private engine/);
   assert.doesNotMatch(JSON.stringify(compareEvidence(reference, failed)), /private/);

@@ -1,7 +1,7 @@
 import { Bool, Field, Int64, Schema, Table, Utf8, tableFromIPC, tableToIPC, vectorFromArray } from "apache-arrow";
 import { toUSVString } from "node:util";
 import type { LogicalTable, SemanticType } from "./verification.js";
-import { exactNumber } from "./verification-numeric.js";
+import { exactNumber } from "./verification-values.js";
 
 function storage(type?: SemanticType) {
   switch (type) {
