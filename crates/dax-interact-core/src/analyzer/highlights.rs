@@ -1,0 +1,386 @@
+use super::*;
+
+pub(crate) struct HighlightEffect<'a> {
+    pub target: Option<&'a str>,
+    pub filters: Vec<Filter>,
+    outputs: Vec<usize>,
+}
+
+pub(crate) struct HighlightPair<'a> {
+    pub baseline: &'a HighlightOutput,
+    pub name: String,
+    pub targets: Vec<&'a str>,
+    pub steps: IndexMap<Id, PairValue<'a>>,
+    pub after: Option<usize>,
+}
+
+pub(crate) enum PairValue<'a> {
+    Calculate(Id, &'a [Filter]),
+    Forward,
+    Blank,
+}
+
+pub(super) struct BranchOutput {
+    consumer: Id,
+    projection: Id,
+    rank: Option<Id>,
+    padding: bool,
+    counted: Option<Id>,
+    source: Option<(Id, Id)>,
+    // CROSSJOIN appends a pair to its operand, not the end of the whole result.
+    after: Option<usize>,
+    separate: bool,
+}
+
+impl HighlightOutput {
+    pub(super) fn can_pair(&self) -> bool {
+        self.pair.is_some() || self.branches.iter().any(|b| b.source.is_some())
+    }
+}
+
+impl Plan {
+    fn participates(&self, consumer: Id, target: Option<&str>) -> bool {
+        target.is_none() || target == self.target_owners.get(&consumer).map(String::as_str)
+    }
+
+    fn card_highlights(&self) -> Vec<Vec<BranchOutput>> {
+        let mut columns = vec![];
+        for &consumer in self.packet_sites.keys() {
+            let Some(projection) = self.card_projection(consumer) else {
+                return vec![];
+            };
+            let outputs = self.ast.projections(projection);
+            let after = columns.len() + outputs.len();
+            for output in outputs {
+                let expr = output.expression;
+                let direct = !self.model.schema.is_null() && self.packet_measure(expr);
+                columns.push(vec![BranchOutput {
+                    consumer,
+                    projection,
+                    rank: None,
+                    padding: false,
+                    counted: None,
+                    source: direct.then_some((projection, expr)),
+                    after: Some(after),
+                    separate: true,
+                }]);
+            }
+        }
+        columns
+    }
+
+    // The packet traversal owns the set of consumers and evaluations. Resolve
+    // only direct projection aliases here: a count's dependency on a ranked
+    // table does not make that table the source of the header's contribution.
+    pub(super) fn highlight_branches(&self, width: usize) -> Vec<Vec<BranchOutput>> {
+        let ast = &self.ast;
+        if self.packet_sites.is_empty() || self.state.ambiguous {
+            return vec![];
+        }
+        let Some(root) = self.evaluate.and_then(|e| ast.expr(e)) else {
+            return vec![];
+        };
+        match ast.function(self.resolve_input(root)) {
+            "CROSSJOIN" => return self.card_highlights(),
+            "UNION" => {}
+            _ => return vec![],
+        }
+        let mut columns: Vec<Vec<_>> = (0..width).map(|_| vec![]).collect();
+        for (&consumer, sites) in &self.packet_sites {
+            let projection = self.resolve_input(consumer);
+            let outputs = ast.projections(projection);
+            if !matches!(ast.function(projection), "SELECTCOLUMNS" | "ROW")
+                || outputs.len() != width
+            {
+                return vec![];
+            }
+            let input = if ast.function(projection) == "SELECTCOLUMNS" {
+                self.resolve_input(ast.args(projection)[0])
+            } else {
+                projection
+            };
+            let rank = (ast.function(input) == "TOPN").then_some(input);
+            let source = self
+                .projection_lineage(input)
+                .first()
+                .copied()
+                .unwrap_or(input);
+            let measures = ast.projections(source);
+            for (column, output) in columns.iter_mut().zip(outputs) {
+                let value = ast.unwrap(output.expression);
+                let expression = if source == projection {
+                    Some(value)
+                } else if ast.kind(value) == BracketedName {
+                    let mut matches = measures.iter().filter(|m| eq(&m.alias, ast.name(value)));
+                    matches
+                        .next()
+                        .filter(|_| matches.next().is_none())
+                        .filter(|m| {
+                            !self.is_measure(&m.alias)
+                                || self
+                                    .qualified(ast.without_ignore(m.expression))
+                                    .is_some_and(|(_, name)| eq(name, &m.alias))
+                        })
+                        .map(|m| m.expression)
+                } else {
+                    None
+                };
+                let pair = expression.filter(|&e| {
+                    !self.model.schema.is_null()
+                        && sites.contains(&source)
+                        && matches!(ast.function(source), "SUMMARIZECOLUMNS" | "ROW")
+                        && self.packet_measure(e)
+                });
+                column.push(BranchOutput {
+                    consumer,
+                    projection,
+                    rank,
+                    padding: self.packet_constant(value),
+                    counted: self.count_input(value).map(|id| self.resolve_input(id)),
+                    source: pair.map(|e| (source, e)),
+                    after: None,
+                    separate: matches!(ast.function(input), "ROW" | "SUMMARIZECOLUMNS"),
+                });
+            }
+        }
+        columns
+    }
+
+    pub(crate) fn highlight_effects<'a>(
+        &self,
+        request: &'a Value,
+    ) -> Result<Vec<HighlightEffect<'a>>, Refusal> {
+        let mut effects = vec![];
+        let targets = request["targets"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(id, effect)| (Some(id.as_str()), effect));
+        for (target, effect) in std::iter::once((None, request)).chain(targets) {
+            let scoped = |mut err: Refusal| {
+                if let Some(id) = target {
+                    err.message = format!("Target '{id}' highlights: {}", err.message);
+                }
+                err
+            };
+            let filters = compile_all(&self.model, &effect["highlights"]).map_err(scoped)?;
+            if filters.is_empty() {
+                continue;
+            }
+            if let Some(id) = target
+                && self.has_nested_target(id)
+            {
+                return Err(Refusal::new(format!(
+                    "Target '{id}' highlights require a top-level projection."
+                ))
+                .hint("Clear the highlight or use a separate query for this card."));
+            }
+            if filters
+                .iter()
+                .any(|h| h.mode() != "keepFilters" || !h.predicate["parameter"].is_null())
+            {
+                return Err(scoped(Refusal::new(
+                    "Highlights require intersecting predicates, not bindings.",
+                )));
+            }
+            let outputs = self
+                .select_highlights(&effect["highlightOutputs"])
+                .map_err(scoped)?;
+            if let Some(id) = target {
+                for &index in &outputs {
+                    let output = &self.highlight_outputs[index];
+                    if !output.branches.is_empty()
+                        && !output.branches.iter().any(|b| {
+                            !b.padding
+                                && self
+                                    .target_owners
+                                    .get(&b.consumer)
+                                    .is_some_and(|owner| owner == id)
+                        })
+                    {
+                        return Err(Refusal::new(format!(
+                            "Target '{id}' does not project highlight output '{}'.",
+                            output.name
+                        ))
+                        .hint(
+                            "Select a value projected by this target, not a UNION padding column.",
+                        ));
+                    }
+                }
+            }
+            effects.push(HighlightEffect {
+                target,
+                filters,
+                outputs,
+            });
+        }
+        if effects.len() > 1 && effects[0].target.is_none() {
+            return Err(Refusal::new("Global and targeted highlights overlap.")
+                .hint("Resolve highlights per target; keep shared filters at the query level."));
+        }
+        Ok(effects)
+    }
+
+    pub(crate) fn separate_highlights(
+        &self,
+        effects: &[HighlightEffect<'_>],
+    ) -> Result<Vec<TargetFilter>, Refusal> {
+        let mut scoped = IndexMap::new();
+        for effect in effects {
+            // A blank-suppressed operand empties the entire CROSSJOIN, even
+            // when another operand has a nonzero selected contribution.
+            for &consumer in self.packet_sites.keys() {
+                if self.filter_only_packet || !self.participates(consumer, effect.target) {
+                    continue;
+                }
+                let call = self.resolve_input(consumer);
+                if self.packet_sites.len() > 1
+                    && self.ast.function(call) == "SUMMARIZECOLUMNS"
+                    && self
+                        .ast
+                        .projections(call)
+                        .iter()
+                        .any(|p| self.ast.without_ignore(p.expression) == p.expression)
+                {
+                    return Err(Refusal::new("A separate highlight could suppress the entire card row.")
+                        .code(AMBIGUOUS).at(call)
+                        .hint("Pair the selected measures or use a single-row operand that retains blank results."));
+                }
+            }
+            for &index in &effect.outputs {
+                let output = &self.highlight_outputs[index];
+                if self.filter_only_packet && output.branches.is_empty() {
+                    return Err(Refusal::new(
+                        "Cannot establish highlight membership across these UNION projections.",
+                    )
+                    .code(AMBIGUOUS)
+                    .hint("Expose the selected values through direct SELECTCOLUMNS projections."));
+                }
+                for b in &output.branches {
+                    if b.padding || !self.participates(b.consumer, effect.target) {
+                        continue;
+                    }
+                    if let Some(top) = b.rank {
+                        return Err(Refusal::new(format!(
+                            "A separate highlight would rerank the packet and could drop a baseline winner's contribution for '{}'.", output.name
+                        )).code(AMBIGUOUS).at(top)
+                            .hint("Use singleQuery with a schema and a direct measure projection, or remove the packet TOPN."));
+                    }
+                    if !b.separate {
+                        return Err(Refusal::new(format!("A separate highlight cannot preserve the groups for '{}'.", output.name))
+                            .code(AMBIGUOUS).at(b.projection)
+                            .hint("Expose the selected measure directly in the grouped summary for pairing."));
+                    }
+                }
+            }
+            if let Some(target) = effect.target {
+                for filter in &effect.filters {
+                    self.scope_filter(&mut scoped, target, filter.clone())?;
+                }
+            }
+        }
+        Ok(Self::ordered_filters(scoped))
+    }
+
+    pub(crate) fn highlight_pairs<'a>(
+        &'a self,
+        effects: &'a [HighlightEffect<'a>],
+    ) -> Option<Vec<HighlightPair<'a>>> {
+        let mut selected = IndexMap::<usize, Vec<&HighlightEffect>>::new();
+        for effect in effects {
+            for &index in &effect.outputs {
+                selected.entry(index).or_default().push(effect);
+            }
+        }
+        let mut aliases = HashSet::new();
+        let mut pairs = vec![];
+        for (index, participants) in selected {
+            let baseline = &self.highlight_outputs[index];
+            let mut name = format!("__hl_{}", baseline.name);
+            let mut steps = IndexMap::new();
+            if baseline.branches.is_empty() {
+                if participants.len() != 1 || !aliases.insert(key(&name)) {
+                    return None;
+                }
+                steps.insert(
+                    self.highlight_site?,
+                    PairValue::Calculate(baseline.pair?, &participants[0].filters),
+                );
+            } else {
+                // A forwarded alias must not shadow an authored measure, a
+                // grouping key or an extension at either end of the projection.
+                let base = name.clone();
+                let mut suffix = 1;
+                while self.is_measure(&name)
+                    || self.locals.contains(&key(&name))
+                    || self.nodes(self.ast.root()).any(|n| {
+                        (self.ast.is_label(n) || self.ast.kind(n) == BracketedName)
+                            && eq(self.ast.name(n), &name)
+                    })
+                    || !aliases.insert(key(&name))
+                {
+                    name = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                for branch in &baseline.branches {
+                    let participant = participants
+                        .iter()
+                        .find(|e| self.participates(branch.consumer, e.target));
+                    // Some packets reuse the same numeric slot for a header
+                    // count and body amounts. Never treat that count as sales.
+                    let is_header =
+                        |effect: &HighlightEffect| {
+                            branch.counted.is_some_and(|counted| {
+                                baseline.branches.iter().any(|other| {
+                                    other.source.is_some()
+                                        && self.ast.args(other.projection).first().is_some_and(
+                                            |&input| self.resolve_input(input) == counted,
+                                        )
+                                        && self.participates(other.consumer, effect.target)
+                                })
+                            })
+                        };
+                    let Some(effect) = participant.filter(|e| !branch.padding && !is_header(e))
+                    else {
+                        if let Some(PairValue::Calculate(..) | PairValue::Forward) =
+                            steps.insert(branch.projection, PairValue::Blank)
+                        {
+                            return None;
+                        }
+                        continue;
+                    };
+                    let (site, expr) = branch.source?;
+                    if let Some(previous) = steps.get(&site) {
+                        let PairValue::Calculate(previous, filters) = previous else {
+                            return None;
+                        };
+                        if *previous != expr
+                            || !filters
+                                .iter()
+                                .map(|f| &f.expression)
+                                .eq(effect.filters.iter().map(|f| &f.expression))
+                        {
+                            return None;
+                        }
+                    }
+                    steps.insert(site, PairValue::Calculate(expr, &effect.filters));
+                    if site != branch.projection
+                        && let Some(PairValue::Calculate(..) | PairValue::Blank) =
+                            steps.insert(branch.projection, PairValue::Forward)
+                    {
+                        return None;
+                    }
+                }
+            }
+            pairs.push(HighlightPair {
+                baseline,
+                name,
+                steps,
+                after: baseline.branches.first().and_then(|b| b.after),
+                targets: participants.iter().filter_map(|e| e.target).collect(),
+            });
+        }
+        pairs.sort_by_key(|p| p.after);
+        Some(pairs)
+    }
+}

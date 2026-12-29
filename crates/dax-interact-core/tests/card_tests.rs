@@ -57,6 +57,66 @@ fn card_locals_inherit_their_calculation_without_rewriting_the_scalar_program() 
 }
 
 #[test]
+fn dual_baseline_keeps_global_and_target_filters_but_neither_kind_of_highlight() {
+    let query = r#"DEFINE
+        VAR SalesCards = ROW("Sales", [Net sales EUR])
+        VAR OrderCards = ROW("Invoices", [Invoiced EUR])
+        EVALUATE CROSSJOIN(SalesCards, OrderCards)"#;
+    let schema = schema_value();
+    let filters = json!({
+        "config":{"targets":{"sales":[{"tableVar":"SalesCards"}],"orders":[{"tableVar":"OrderCards"}]}},
+        "filters":[date_filter()],
+        "targets":{"sales":{"filters":account_filters()}}
+    });
+    let baseline = success(query, &filters, Some(&schema));
+    let dax = baseline["dax"].as_str().unwrap();
+    assert!(dax.contains("2026-01") && dax.contains("Key Account"));
+    let mut highlight = account_filters();
+    highlight[0]["values"] = json!(["Retail"]);
+    for scoped in [false, true] {
+        let mut request = filters.clone();
+        request["highlightMode"] = json!("dualQuery");
+        let effect = if scoped {
+            &mut request["targets"]["orders"]
+        } else {
+            &mut request
+        };
+        effect["highlights"] = highlight.clone();
+        effect["highlightOutputs"] = json!([{"name":"Invoices"}]);
+        let result = success(query, &request, Some(&schema));
+        assert_eq!(result["dax"], dax);
+        let subset = result["highlightDax"].as_str().unwrap();
+        assert!(
+            subset.contains("Retail")
+                && subset.contains("Key Account")
+                && subset.contains("2026-01")
+        );
+        assert_eq!(
+            subset.matches("KEEPFILTERS(__ix_hl1)").count(),
+            if scoped { 1 } else { 2 }
+        );
+        request["highlightMode"] = json!("highlightOnly");
+        assert_eq!(success(query, &request, Some(&schema))["dax"], subset);
+    }
+}
+
+#[test]
+fn separate_card_highlights_cannot_lose_other_values_to_blank_suppression() {
+    let query = r#"EVALUATE CROSSJOIN(
+        SUMMARIZECOLUMNS("Sales", [Net sales EUR]),
+        ROW("Invoices", [Invoiced EUR]))"#;
+    let schema = schema_value();
+    let request = json!({"highlights":account_filters(),"highlightOutputs":[{"name":"Invoices"}],"highlightMode":"dualQuery"});
+    let refused = run_rewrite(query, &request, Some(&schema));
+    assert_eq!(refused["status"], "refused", "{refused}");
+    assert!(refused["dax"].is_null() && refused["highlightDax"].is_null());
+    let retained = query.replace("[Net sales EUR]", "IGNORE([Net sales EUR])");
+    let result = success(&retained, &request, Some(&schema));
+    assert_eq!(result["dax"], retained);
+    assert!(result["highlightDax"].is_string());
+}
+
+#[test]
 fn period_intersection_replacement_and_clear_are_distinct() {
     let query =
         format!("{PERIOD}\nEVALUATE CROSSJOIN({SUMMARY}, CALCULATETABLE({VALUES}, PeriodRows))");

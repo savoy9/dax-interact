@@ -129,7 +129,9 @@ fn reject_invalid_or_unhandled_targets_before_emitting_either_query() {
         json!({"filters":[{"kind":"set","column":account_type_field(),"values":["A"],"mode":"replace"}]}),
         json!({"filters":[{"kind":"set","column":account_type_field(),"values":[],"mode":"replace"}]}),
         json!({"filters":[{"kind":"set","column":account_type_field(),"values":[],"parameter":"region"}]}),
-        json!({"highlights":account_filters(),"highlightOutputs":[{"name":"Value"}]}),
+        json!({"highlights":[{"kind":"set","column":account_type_field(),"values":[],"mode":"replace"}]}),
+        json!({"highlights":[{"kind":"set","column":account_type_field(),"values":[],"parameter":"region"}]}),
+        json!({"highlights":account_filters(),"highlightOutputs":[]}),
     ] {
         refused(
             &run_rewrite(

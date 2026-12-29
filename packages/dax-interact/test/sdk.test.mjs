@@ -38,7 +38,7 @@ test("target routing survives SDK projection, prepared caching and clears withou
     { config, targets: { map: new Map([["filters", request.filters]]) } },
     { config: { targets: new Map(Object.entries(config.targets)) } },
     targeted, { config, targets: { unknown: {} } }, { config, targets: { map: { filter: request.filters } } },
-    { config, targets: { map: { filters: null } } }, { config, targets: { map: { highlights: request.filters, highlightOutputs: [{ name: "Value" }] } } },
+    { config, targets: { map: { filters: null } } }, { config, targets: { map: { highlights: request.filters, highlightOutputs: [] } } },
     { config: { targets: { map: [{ tableVar: "Missing" }] } } },
     { config: { targets: { map: [{ discriminators: { __slot: "map", __part: undefined } }] } } },
   ]) {
@@ -591,7 +591,7 @@ test("prepared single-slot UNION filters the title and pre-rank summary, never t
       assert.equal(analysis.tier, "Canonical", JSON.stringify(analysis.diagnostics));
       assert.equal(analysis.capabilities.crossFilter, true);
       assert.equal(analysis.capabilities.dynamicSort, false);
-      assert.equal(analysis.capabilities.singleQueryHighlight, false);
+      assert.equal(analysis.capabilities.singleQueryHighlight, !!schema);
       const prepared = await client.prepare(dax);
       const filtered = await prepared.rewrite({ filters: [selection] });
       assert.equal(filtered.status, schema ? "ok" : "degraded");
@@ -600,6 +600,14 @@ test("prepared single-slot UNION filters the title and pre-rank summary, never t
       const dual = await prepared.rewrite(highlight);
       assert.equal(dual.dax, dax);
       assert.equal(dual.highlightDax, expected("__ix_hl1"));
+      const ranked = await prepared.rewrite({ ...highlight, highlightOutputs: [{ name: "Value" }] });
+      if (schema) {
+        assert.equal(ranked.appliedStrategy.highlightMode, "singleQuery");
+        assert.match(ranked.dax, /IGNORE\(CALCULATE\('Sales'\[Amount\], KEEPFILTERS\(__ix_hl1\)\)\)/);
+      } else {
+        assert.equal(ranked.status, "refused");
+        assert.ok(!ranked.dax && !ranked.highlightDax);
+      }
       for (const request of [
         { ...highlight, highlightMode: "singleQuery" },
         { filters: [{ ...selection, mode: "nonVisual" }] },

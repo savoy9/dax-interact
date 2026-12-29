@@ -711,7 +711,7 @@ impl Plan {
         .then_some(cols)
     }
 
-    fn packet_measure(&self, expression: Id) -> bool {
+    pub(super) fn packet_measure(&self, expression: Id) -> bool {
         let value = self.ast.without_ignore(expression);
         let (table, name) = match self.qualified(value) {
             Some((table, name)) => (Some(table), name),
@@ -745,7 +745,7 @@ impl Plan {
             && matches!(ast.children(values)[..], [value] if ast.kind(value) == LiteralExpression)
     }
 
-    fn count_input(&self, mut expr: Id) -> Option<Id> {
+    pub(super) fn count_input(&self, mut expr: Id) -> Option<Id> {
         let ast = &self.ast;
         if ast.function(expr) == "COALESCE"
             && !self.omitted(expr)

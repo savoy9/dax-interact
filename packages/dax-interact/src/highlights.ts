@@ -48,6 +48,8 @@ export interface SelectedHighlightOptions<
   analysis: Pick<QueryAnalysis, "outputColumns" | "outputColumnsComplete" | "groupingKeysComplete">;
   /** Pass result.addedOutputColumns from the rewrite, including for separate queries. */
   addedOutputColumns?: readonly AddedOutputColumn[];
+  /** For scoped pairs, identify the logical target after unpacking rows. Keep the full projection. */
+  targetId?: string;
   /** Prepared references from the request, optionally annotated with exact connector headers or positions. */
   highlightOutputs?: readonly (HighlightSelection & { baseline?: Header; highlight?: Header })[];
   /** Use final DAX positions only if the connector preserves projection order. */
@@ -166,14 +168,20 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   column: ColumnLookup, source: ColumnLookup, mode: Mode) {
   const { analysis, highlightOutputs, groupingKeys, addedOutputColumns: added = [] } = options;
   const { outputColumns: outputs, outputColumnsComplete: complete } = analysis;
-  const pairs = added.filter(a => a.role === "highlight");
+  const allPairs = added.filter(a => a.role === "highlight");
+  const scoped = allPairs.some(pair => pair.targetIds !== undefined);
+  if (scoped && !options.targetId?.trim())
+    throw new Error("Supply targetId after unpacking target-scoped highlight rows.");
+  const pairs = allPairs.filter(pair => !pair.targetIds || pair.targetIds.some(id => id === options.targetId));
   const paired = mode === "singleQuery";
+  const inactive = paired && scoped && !pairs.length;
   const measures = mode ? highlightOutputs ?? [] : [];
-  if (mode && (!Array.isArray(measures) || !measures.length))
+  if (mode && (!Array.isArray(measures) || (!inactive && !measures.length)))
     throw new Error("Supply the explicit highlightOutputs from the active request.");
-  if (pairs.length !== (paired ? measures.length : 0))
+  if ((!paired && allPairs.length) || pairs.length !== (paired ? measures.length : 0))
     throw new MissingHighlightPair("Expected exactly the selected highlight pairs in result.addedOutputColumns for singleQuery only.");
   const header = connectorHeader(options, baseline, subset);
+  const padding = allPairs.filter(pair => !pairs.includes(pair)).map(pair => column(header(pair)));
   function resolve(ref: OutputReference, role: "grouping key" | "highlight output") {
     const name = ref.name === undefined ? undefined : identifierKey(ref.name);
     const matches = outputs.filter(o =>
@@ -282,7 +290,7 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
     }
     for (const [k, output] of projections) if (output && currency.has(output)) currencyKeys.add(k);
   }
-  return { keys, sourceKeys, targets, sources, measures, currencyKeys };
+  return { keys, sourceKeys, targets, sources, measures, currencyKeys, padding, inactive };
 }
 
 function safeCurrency(value: number) {
@@ -383,23 +391,23 @@ export function alignHighlights(options: HighlightOptions | SelectedHighlightOpt
   const legacy = !("analysis" in options);
   const column = columnsOf(baseline, "baseline", legacy);
   const source = subset ? columnsOf(subset, "highlight", legacy) : column;
-  const { keys, sourceKeys, targets, sources, measures, currencyKeys } = legacy
-    ? legacyMapping(options, column, source, mode)
+  const { keys, sourceKeys, targets, sources, measures, currencyKeys, padding, inactive } = legacy
+    ? { ...legacyMapping(options, column, source, mode), padding: [], inactive: false }
     : selectedMapping(options, baseline, subset, column, source, mode);
   const baselineFields = [...keys, ...targets];
-  const highlightFields = [...(paired ? baselineFields : sourceKeys), ...sources];
+  const highlightFields = [...(paired ? baselineFields : sourceKeys), ...sources, ...padding];
   const declared = new Set(baselineFields);
   const ambiguousSources = new Set(highlightFields).size !== highlightFields.length;
   if (!legacy && paired && declared.size === baselineFields.length && ambiguousSources)
     throw new MissingHighlightPair("Ambiguous mapping: highlight pairs must have distinct source columns.");
   if (declared.size !== baselineFields.length || ambiguousSources)
     throw new Error("Ambiguous mapping: grouping keys and measure columns must be distinct in each table.");
-  if (pairedPresence !== undefined && (!paired || !Array.isArray(pairedPresence) || pairedPresence.length !== baseline.rows.length))
+  if (pairedPresence !== undefined && (!paired || inactive || !Array.isArray(pairedPresence) || pairedPresence.length !== baseline.rows.length))
     throw new MissingHighlightPair("pairedPresence requires one boolean per singleQuery row.");
 
   const rows = indexRows(baseline, "baseline", keys, paired ? [...targets, ...sources] : targets, legacy, currencyKeys);
   const highlights = subset ? indexRows(subset, "highlight", sourceKeys, sources, legacy, currencyKeys) : rows;
-  const aliases = new Set(paired ? sources : []);
+  const aliases = new Set(paired ? [...sources, ...padding] : []);
   const keep = baseline.columns.map((_, i) => i).filter(i => !aliases.has(i));
   if (paired && legacy) {
     const unmapped = keep.find(i => !declared.has(i) && /^\[?__hl_/i.test(baseline.columns[i].name));
@@ -413,7 +421,7 @@ export function alignHighlights(options: HighlightOptions | SelectedHighlightOpt
     const index = all.rows.length;
     const values = keep.map(i => row[i]);
     all.rows.push(values);
-    if (mode == null) continue;
+    if (mode == null || inactive) continue;
     if (pairedPresence && typeof pairedPresence[index] !== "boolean")
       throw new MissingHighlightPair(`Expected a boolean in pairedPresence at row ${index}.`);
     const match = pairedPresence?.[index] === false ? undefined : highlights.get(key);
@@ -425,7 +433,7 @@ export function alignHighlights(options: HighlightOptions | SelectedHighlightOpt
     });
     highlighted.rows.push(overlay);
   }
-  const result = mode == null ? { all, highlighted: all, matched: null } : { all, highlighted, matched };
+  const result = mode == null || inactive ? { all, highlighted: all, matched: null } : { all, highlighted, matched };
   const extraSubsetRows: number[] = [];
   if (!legacy && subset) {
     let index = 0;

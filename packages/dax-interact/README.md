@@ -116,7 +116,7 @@ Share **only `explanation`**, not the result, diagnostics or applied strategy. D
 
 Required (`onEmpty: "error"`) bindings, unresolved placeholders in `defaultDax`, named query bindings, targets and expected output contracts always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
 
-For [interaction targets](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#interaction-targets), prepare the mapping once and send host-resolved effects by ID. A named table VAR addresses the entire table, not individual measures. A literal selector such as `{ discriminators: { Panel: "categories" } }` can select several projections in a supported packet. Omitted targets keep global filters. Active target highlights refuse until a safe packet strategy is available.
+For [interaction targets](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#interaction-targets), prepare the mapping once and send host-resolved effects by ID. A named table VAR addresses the entire table, not individual measures. A literal selector such as `{ discriminators: { Panel: "categories" } }` can select several projections in a supported packet. Omitted targets keep global filters. Put `highlights` and `highlightOutputs` together in each participating target. One `highlightMode` applies to the whole packet. Selecting a ranked body value requires safe pairing: a separate query could drop a displayed winner.
 
 ```ts
 const cards = await client.prepare({
@@ -499,6 +499,8 @@ return { all, highlighted }; // Interaction Manager target data; already aligned
 ```
 
 `all` is the baseline without the actual `role: "highlight"` projections. `highlighted` has the same columns, metadata and row order. Only selected values change: unselected measures, authored `__hl_` columns and sort helpers retain their baseline values. Return the pair directly, without a second `createHighlightData` pass. TypeScript infers metadata from the baseline (`cachedBaseline.table` for `highlightOnly`, otherwise `table`).
+
+For a fused result, first unpack the rows for one logical output, keeping the full column list. Separate header/count rows from body rows even when they share a numeric column. For pairs with `targetIds`, pass `targetId` and that target's `highlightOutputs` to `normalizeHighlightResult`. For a nonparticipating target pass its ID without a selection; the SDK removes the generated columns and returns unchanged values with `matched: null`. Use the actual `addedOutputColumns`: a `CROSSJOIN` can insert pairs between cards, and a `UNION` can reuse an alias across participating targets with different predicates.
 
 `matched` is `null` on a clear (`highlighted === all`). During an active highlight each baseline row has an entry: `true` for present, `false` for absent, `null` for unknown. **Only absent groups** use the selected output's `missing` replacement (`null` by default or `0`). Returned BLANKs and zeroes are preserved.
 
