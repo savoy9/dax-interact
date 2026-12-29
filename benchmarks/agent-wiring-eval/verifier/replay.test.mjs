@@ -33,7 +33,7 @@ test("dual and paired traces use one independent Arrow reference and its keyed d
   const step = { name: "select", page: "overview", account: "private selection" };
   const reference = await golden(t, "T2:0", { name: step.name, page: step.page, state: { account: step.account } }, {
     "trend:baseline": table([["one", "0.3"], ["two", "5"]]),
-    "trend:highlight": table([["one", null], ["two", "2"]]),
+    "trend:highlight": table([["two", "2"]]),
   }, { outputs: {
     "trend:baseline": { keys: ["Group"], tolerances: { Sales: { absTol: "0.1" } } },
     "trend:highlight": { keys: ["Group"] },
@@ -49,10 +49,11 @@ test("dual and paired traces use one independent Arrow reference and its keyed d
     const roles = arm === "A" ? ["baseline", "highlight"] : ["paired"];
     const trial = { arm, steps: [{ ...step, count: roles.length, queryRoles: roles, queryTargets: roles.map(() => "trend"),
       queries: roles.map(role => `EVALUATE ROW("synthetic", "${role}")`), clientTtqMs: roles.map(() => 1) }] };
-    for (const [selected, expected] of [[[null, "2"], "match"], [["2", null], "different"], [[0, "2"], "different"]]) {
+    for (const [selected, expected] of [[[null, "2"], "match"], [["2", null], "different"], [[0, "2"], "different"],
+      [[null, null], "different"]]) {
       const physical = {
         baseline: table([["two", "5"], ["one", "0.4"]]),
-        highlight: table([["one", selected[0]], ["two", selected[1]]]),
+        highlight: table(selected[0] === null ? [["two", selected[1]]] : [["one", selected[0]], ["two", selected[1]]]),
         paired: { columns: [group, sales, { ...sales, name: "__hl_Sales" }],
           rows: [["two", "5", selected[1]], ["one", "0.4", selected[0]]] },
       };
@@ -63,6 +64,97 @@ test("dual and paired traces use one independent Arrow reference and its keyed d
       assert.equal(report.steps[0].executedCount, roles.length);
       assert.equal(report.steps[0].freshness, "different");
       assert.doesNotMatch(JSON.stringify(report), /private|EVALUATE|__hl_|0\.4/);
+    }
+    if (arm === "A") {
+      for (const [extra, verdict] of [[["two", "2"], "different"], [["unknown", null], "inconclusive"]]) {
+        const runner = async ({ id }) => ({ resultSets: [id === "0:0" ? table([["one", "0.3"], ["two", "5"]])
+          : table([["two", "2"], extra])] });
+        const report = await gradeTrial({ task: "T2", mode: "synthetic", trial, plan, replay: { ...replay, runner } });
+        assert.equal(report.verdict, verdict);
+      }
+    }
+  }
+});
+
+test("one T1 or T3 plan accepts fresh and unchanged cached targets, never missing or stale evidence", async t => {
+  const ids = ["months", "accounts", "product-types", "kpis-budget", "trend", "systems", "types"];
+  const queries = await Promise.all(ids.map(id =>
+    readFile(new URL(`../fixtures/spaceparts/src/queries/${id}.dax`, import.meta.url), "utf8")));
+  const filter = `TREATAS({ "2022-06" }, 'Date'[Year Month])`;
+  const changed = [1, 2, 3].map(i => i === 3 ? queries[i].replace(/\)\s*$/, `, ${filter})`)
+    : queries[i].replace('"Sales"', `${filter}, "Sales"`));
+  const initial = { name: "initial", month: "", queries };
+  const update = { name: "month", month: "2022-06", queries: changed };
+  const targets = Object.fromEntries(ids.map(id => [id, { baseline: "positive" }]));
+  const mappings = Object.fromEntries(ids.map(id => [id, {
+    baseline: [{ output: `${id}:baseline`, columns: [{ from: "Group" }, { from: "Sales" }] }],
+  }]));
+  for (const task of ["T1", "T3"]) {
+    const phase = task === "T3" ? { scenario: "filter", mode: "filter" } : {};
+    const outputs = Object.fromEntries(ids.map(id => [`${id}:baseline`, table([["g", "12"]])]));
+    const plan = { task, mappings, steps: [] };
+    for (const [i, { name, month }] of [initial, update].entries()) {
+      const interaction = { name, page: "overview", ...phase, state: { month } };
+      const reference = await golden(t, `${task}:${i}`, interaction, outputs);
+      plan.steps.push({ name, month, page: "overview", ...phase, targets, reference });
+    }
+    const calls = [];
+    const runner = async request => {
+      calls.push(request.id);
+      return { resultSets: [table([["g", "12"]])] };
+    };
+    const input = { task, mode: "synthetic", plan, replay: { ...replay, runner } };
+    for (const uncached of [false, true]) {
+      const updated = uncached ? [...changed, queries[0], ...queries.slice(4)] : changed;
+      const { steps, errors } = gradeTrace([initial, { ...update, queries: updated }]);
+      assert.deepEqual(errors, []);
+      if (task === "T3") for (const step of steps) Object.assign(step, phase, { queryRoles: step.queries.map(() => "baseline") });
+      const trial = { arm: "A", steps };
+      calls.length = 0;
+      const report = await gradeTrial({ ...input, trial });
+      assert.equal(report.verdict, "match");
+      assert.equal(report.steps[1].reusedCount ?? 0, uncached ? 0 : 4);
+      assert.equal(calls.length, uncached ? 14 : 10);
+      if (uncached) continue;
+      for (const index of [0, 1]) {
+        const missing = structuredClone(trial);
+        const step = missing.steps[index];
+        step.queries.shift();
+        step.queryTargets.shift();
+        step.queryRoles?.shift();
+        step.count--;
+        calls.length = 0;
+        assert.equal((await gradeTrial({ ...input, trial: missing })).reason, "invalidCapture");
+        assert.equal(calls.length, 0);
+      }
+      const stale = await golden(t, `${task}:1`, plan.steps[1].reference.getLocal().interaction, {
+        ...outputs, "trend:baseline": table([["g", "99"]]),
+      });
+      const stalePlan = { ...plan, steps: [plan.steps[0], { ...plan.steps[1], reference: stale }] };
+      assert.equal((await gradeTrial({ ...input, trial, plan: stalePlan })).verdict, "different");
+      const incomplete = await gradeTrial({ ...input, trial, replay: { ...replay,
+        runner: request => request.id === "0:0" ? { resultSets: [], complete: false } : runner(request),
+      } });
+      assert.equal(incomplete.verdict, "inconclusive");
+      assert.equal(incomplete.steps[1].verdict, "inconclusive");
+      const refreshed = await gradeTrial({ ...input, trial, replay: { ...replay, runner,
+        runVerification: options => runVerification({ ...options, scope: {
+          ...options.scope, dataVersion: options.plan.scenarioId,
+        } }),
+      } });
+      assert.equal(refreshed.steps[1].verdict, "inconclusive");
+      const repeat = { ...plan.steps[1], name: "repeat" };
+      repeat.reference = await golden(t, `${task}:2`, { ...repeat.reference.getLocal().interaction, name: repeat.name }, outputs);
+      const cached = { ...steps[1], name: repeat.name, queries: [], count: 0, queryTargets: [], queryRoles: [] };
+      calls.length = 0;
+      const repeated = await gradeTrial({ ...input, plan: { ...plan, steps: [...plan.steps, repeat] },
+        trial: { ...trial, steps: [...steps, cached] }, replay: { ...replay, runner, scope: {
+          model: scope.model, effectiveIdentity: scope.effectiveIdentity, securityContext: scope.securityContext,
+        } } });
+      assert.equal(repeated.verdict, "match");
+      assert.equal(repeated.steps[2].reusedCount, 7);
+      assert.equal(repeated.steps[2].executedCount, 0);
+      assert.equal(calls.length, 10);
     }
   }
 });

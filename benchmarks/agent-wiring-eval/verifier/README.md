@@ -46,7 +46,7 @@ Use the **harness** build of the shared replay module, not the SDK revision
 being measured. `grade.test.mjs` isolates the trace and reporting contracts
 with a replay double. `replay.test.mjs` uses the real mapper, Arrow baseline
 save/load, replay and typed comparator with synthetic host responses. It
-checks T1 invoice dispatch and T2 dual/paired traces, including swapped
+checks T1 invoice dispatch, cached T1/T3 filters and T2 dual/paired traces, including swapped
 values, BLANK versus zero, an intentional empty table, truncation and engine
 errors. Temporary baselines are removed after each test. No DAX is executed
 on Fabric; neither these tests nor the older smoke below establish live parity.
@@ -67,20 +67,28 @@ the scope of the grade; use the full reviewed task sequence for the study.
   reference scenario ID is `<task>:<zero-based index>`; its `interaction` is
   `{ name, page, scenario?, mode?, state }`, with only present state fields in
   `state`. Preserve empty strings, empty arrays and explicit nulls.
-- `targets` declares required dispatches, not every visible visual. For
+- `targets` declares required logical outputs, independent of dispatch strategy. For
   example, `{ trend: { baseline: "positive", highlight: "intentionalEmpty" } }`
   requires both `trend:baseline` and `trend:highlight`. A positive reference
   must contain rows; an intentional empty must have a typed empty table. At
   least one positive is required. Only the T4 packet has `targets: {}`: the
   visible refusal/degradation is checked again, with no execution or baseline.
+  For T1 and T3 filter steps, list all expected targets even when the app can
+  reuse an unchanged result. Reuse requires a matching prior step in the same
+  page, scenario, mode and execution scope, with an equivalent Tier 1 query.
+  Recheck the cached table against the current reference. Never replay a
+  request the app did not make.
 - `mappings[target][role]` is an array of shared output mappings for the
   single physical result set. For example, a synthetic baseline projection
   is `[{ output: "trend:baseline", columns: [{ from: "Sales" }] }]`. Map **all**
   physical columns and rows. The `paired` entry maps both named outputs,
   including the group columns and renamed `__hl_` measures; `highlight`
-  maps only the selected series. Supply compatible, reviewed normalization
-  before making alignment or membership claims. The grader does not create
-  extra queries, infer missing membership, or turn BLANK into zero.
+  maps only the selected series. For sparse subsets, declare grouping `keys`
+  in the reference policy for the highlighted output and use the same logical
+  column names and order as the baseline. The shared highlight normalizer
+  aligns each mapped series to its own baseline before value comparison.
+  This is not a membership claim: an absent group and a selected BLANK can
+  display the same value. BLANK is never zero.
 - T1 and T4 default omitted roles to `baseline`. T2 requires dual requests
   in A and paired requests in B for highlighted recipients. T3 accepts either
   strategy per recipient. Missing, skipped, duplicated, extra or out-of-order
@@ -105,7 +113,7 @@ part of the offline procedure.
 or control) and `inconclusive` (missing/incompatible evidence) are null. A
 study success requires Tier 1 and **live** Tier 2. The shareable steps contain
 only their index, verdict (`noRequest` for the packet), freshness, application
-`requestCount`, replay `executedCount` and ordered request metrics (target,
+`requestCount`, replay `executedCount`, optional `reusedCount` and ordered request metrics (target,
 role, `clientTtqMs`, `clientElapsedMs`, `serverDurationMs`). Missing times
 stay null, including TTQ on older T4 captures. Do not append host errors,
 DAX, values, interaction state or local evidence to a shared report.

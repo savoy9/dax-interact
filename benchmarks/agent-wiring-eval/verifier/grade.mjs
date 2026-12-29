@@ -1,10 +1,14 @@
 import { isDeepStrictEqual } from "node:util";
+import { unchangedTarget } from "../holdout/grade.mjs";
 import { gradeStep as checkAdvanced } from "../holdout/t4/grade.mjs";
 
 const charts = ["accounts", "product-types", "trend"];
 const overview = [...charts, "months", "systems", "types", "kpis-budget"];
 const detail = ["invoice-lines", "invoice-kpis"];
 const controls = ["positive", "intentionalEmpty"];
+export const verdictPass = Object.freeze({
+  match: true, different: false, executionFailure: false, invalidTest: null, inconclusive: null,
+});
 const stateKeys = ["month", "systems", "productTypes", "account", "type", "drill"];
 const duration = value => value == null || (Number.isFinite(value) && value >= 0);
 const skipped = item => item.skipped !== undefined && item.skipped !== false;
@@ -56,7 +60,7 @@ function expectedOutputs(task, spec) {
   return outputs;
 }
 
-function capture(task, arm, step, spec, outputs, index) {
+function capture(task, arm, step, spec, outputs, index, previous) {
   if (!step || skipped(step) || !isDeepStrictEqual(interaction(step), interaction(spec))) return null;
   const { queries, queryTargets, queryRoles, clientTtqMs, requestHighlights } = step;
   if (!Array.isArray(queries) || step.count !== queries.length || !Array.isArray(queryTargets) ||
@@ -83,8 +87,16 @@ function capture(task, arm, step, spec, outputs, index) {
     if (!dax) return null;
     requests.push({ id: `${index}:${i}`, target, role, dax, clientTtqMs: clientTtqMs?.[i] ?? null });
   }
-  if (remaining.size || (!requests.length && checkAdvanced(spec, step))) return null;
-  return { task, index, interaction: interaction(step), requests, outputs };
+  if (remaining.size) {
+    if (!(task === "T1" || spec.mode === "filter") || !previous || previous.page !== spec.page ||
+        previous.scenario !== spec.scenario || previous.mode !== spec.mode) return null;
+    for (const name of remaining) {
+      const [target] = name.split(":");
+      if (!previous.targets[target] || !unchangedTarget(target, previous, spec)) return null;
+    }
+  }
+  if (!outputs.length && checkAdvanced(spec, step)) return null;
+  return { task, index, interaction: interaction(step), requests, outputs, reused: [...remaining] };
 }
 
 function reportStep({ index, requests }) {
@@ -115,12 +127,47 @@ function complete(local, outputs) {
     outputs.every(({ name }) => Array.isArray(local.outputs[name]?.rows));
 }
 
-async function gradeStep(mode, input, plan, replay, report) {
-  if (!input.requests.length) return "noRequest";
+// Both physical strategies have already been mapped to two logical tables.
+// Align sparse rows against each side's own baseline, never against the answer key.
+async function alignSeries(input, baseline, local) {
+  for (const { name } of input.outputs) {
+    if (!name.endsWith(":highlight")) continue;
+    const keys = baseline.policy?.outputs?.[name]?.keys;
+    if (!keys?.length) continue;
+    const { highlightEvidence } = await import("../../../packages/dax-interact/dist/verification-highlights.js");
+    const base = name.replace(/:highlight$/, ":baseline");
+    const columns = baseline.outputs[base].columns;
+    const outputColumns = columns.map(({ name }, ordinal) => ({
+      name, ordinal, role: keys.includes(name) ? "groupingKey" : "measure",
+    }));
+    const contract = {
+      active: true, analysis: { outputColumns, outputColumnsComplete: true, groupingKeysComplete: true },
+      groupingKeys: keys.map(name => ({ name })),
+      highlightOutputs: outputColumns.filter(c => c.role === "measure").map(({ name }) => ({ name })),
+    };
+    for (const side of [baseline, local]) {
+      const selected = side.outputs[name].columns;
+      if (selected.length !== columns.length || selected.some((c, i) => c.name !== columns[i].name))
+        return side === baseline ? "invalidTest" : "inconclusive";
+      const aligned = highlightEvidence(contract, {
+        table: side.outputs[base], highlightTable: side.outputs[name],
+        appliedStrategy: { highlightMode: "dualQuery" },
+        physicalQueryCount: side.mappings.filter(request => request.resultSets.some(set =>
+          set.mappings.some(m => m.output === base || m.output === name))).length,
+      });
+      if (aligned.issue || aligned.extraSubsetRows.length)
+        return side === baseline ? "invalidTest" : aligned.issue === "duplicateIdentity" ? "different" : "inconclusive";
+      side.outputs[name] = aligned.highlighted;
+    }
+  }
+}
+
+async function gradeStep(mode, input, plan, replay, report, cache) {
+  if (!input.outputs.length) return "noRequest";
   if (replay?.mode !== mode || typeof replay.runVerification !== "function" ||
       typeof replay.compareEvidence !== "function" || typeof replay.runner !== "function") return "inconclusive";
   const reference = plan.steps[input.index].reference;
-  const baseline = reference?.getLocal?.();
+  const baseline = structuredClone(reference?.getLocal?.());
   if (!complete(baseline, input.outputs) || baseline.approval !== (mode === "live" ? "approved" : "synthetic"))
     return "inconclusive";
   if (input.outputs.some(({ name, control }) => (control === "positive") !== (baseline.outputs[name].rows.length > 0)))
@@ -146,17 +193,40 @@ async function gradeStep(mode, input, plan, replay, report) {
     });
     return response;
   };
-  const candidate = await replay.runVerification({
+  const candidate = input.requests.length ? await replay.runVerification({
     plan: physical, interaction: input.interaction, scope: replay.scope, runner,
-  });
-  const local = candidate.getLocal();
-  if (local.status === "executionFailed") return "executionFailure";
-  if (!validTimings || report.executedCount !== input.requests.length || !complete(local, input.outputs))
+  }) : { metrics: { physicalQueryCount: 0, clientElapsedMs: null }, getLocal: () => ({
+    status: "captured", complete: true, scope: { dataVersion: undefined, ...replay.scope }, scenarioId: physical.scenarioId,
+    interaction: input.interaction, outputs: {}, mappings: [], accounting: [],
+  }) };
+  const captured = candidate.getLocal();
+  if (captured.status === "executionFailed") return "executionFailure";
+  const dispatched = input.outputs.filter(output => !input.reused.includes(output.name));
+  if (!validTimings || report.executedCount !== input.requests.length || !complete(captured, dispatched))
     return "inconclusive";
-  const { summary } = replay.compareEvidence(reference, candidate);
+  const local = structuredClone(captured);
+  for (const name of input.reused) {
+    const prior = cache.get(name);
+    if (!prior || !isDeepStrictEqual(prior.scope, local.scope) ||
+        !unchangedTarget(name.split(":")[0], prior.spec, plan.steps[input.index])) return "inconclusive";
+    local.outputs[name] = prior.table;
+    local.mappings.push(prior.mapping);
+  }
+  if (input.reused.length) report.reusedCount = input.reused.length;
+  const issue = await alignSeries(input, baseline, local);
+  if (issue) return issue;
+  const { summary } = replay.compareEvidence({ ...reference, getLocal: () => baseline },
+    { ...candidate, getLocal: () => local });
   if (["same", "different"].includes(summary.freshness)) report.freshness = summary.freshness;
   if (summary.status === "executionFailed") return "executionFailure";
   if (summary.candidate?.physicalQueryCount !== input.requests.length) return "inconclusive";
+  if (summary.status === "match" && (input.task === "T1" || input.interaction.mode === "filter")) {
+    for (const { name } of dispatched) {
+      const mapping = local.mappings?.find(request => request.resultSets.some(set =>
+        set.mappings.some(m => m.output === name)));
+      if (mapping) cache.set(name, { spec: plan.steps[input.index], scope: local.scope, table: local.outputs[name], mapping });
+    }
+  }
   return ["match", "different"].includes(summary.status) ? summary.status : "inconclusive";
 }
 
@@ -164,7 +234,7 @@ export async function gradeTrial({ task, trial, plan, mode, replay }) {
   if (!["synthetic", "live"].includes(mode)) throw new TypeError("Expected an explicit Tier 2 mode.");
   const steps = [];
   const result = (verdict, reason) => ({
-    mode, verdict, pass: verdict === "match" ? true : ["different", "executionFailure"].includes(verdict) ? false : null,
+    mode, verdict, pass: verdictPass[verdict],
     steps, ...(reason && { reason }),
   });
   if (!["T1", "T2", "T3", "T4"].includes(task) || plan?.task !== task ||
@@ -186,11 +256,15 @@ export async function gradeTrial({ task, trial, plan, mode, replay }) {
       trial.steps.length !== expected.length) return result("inconclusive", "incompleteTrace");
 
   // Preflight the entire submission before sending even its first query.
-  const inputs = expected.map((outputs, i) => capture(task, trial.arm, trial.steps[i], plan.steps[i], outputs, i));
+  const inputs = expected.map((outputs, i) =>
+    capture(task, trial.arm, trial.steps[i], plan.steps[i], outputs, i, plan.steps[i - 1]));
   if (inputs.includes(null)) return result("inconclusive", "invalidCapture");
+  const cache = new Map();
   for (const input of inputs) {
+    for (const key of cache.keys()) if (!input.reused.includes(key)) cache.delete(key);
     const report = reportStep(input);
-    report.verdict = await gradeStep(mode, input, plan, replay, report);
+    report.verdict = await gradeStep(mode, input, plan, replay, report, cache);
+    if (report.verdict !== "match") cache.clear();
     steps.push(report);
   }
   for (const verdict of ["invalidTest", "executionFailure", "different", "inconclusive"]) {

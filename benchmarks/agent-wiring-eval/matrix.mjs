@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { assign, baselineMs } from "./assignment.mjs";
 import { classify, markdown, scorecard } from "./scorecard.mjs";
 import { trial } from "./trial.mjs";
-import { gradeTrial } from "./verifier/grade.mjs";
+import { gradeTrial, verdictPass } from "./verifier/grade.mjs";
 
 const spaceParts = "8e3d3929-b839-4eb2-98c6-fc95ea43e720";
 
@@ -49,8 +49,7 @@ async function grade(conditions, { arm, steps }, { verify = gradeTrial, planFor,
     };
     const result = await verify({ task, trial: structuredClone({ arm, steps }), mode, plan,
       replay: replay?.runner ? { ...replay, runner } : replay });
-    const expected = { match: true, different: false, executionFailure: false, invalidTest: null, inconclusive: null };
-    if (result.mode !== mode || !Object.hasOwn(expected, result.verdict) || result.pass !== expected[result.verdict])
+    if (result.mode !== mode || !Object.hasOwn(verdictPass, result.verdict) || result.pass !== verdictPass[result.verdict])
       throw new Error("Mismatched Tier 2 mode or verdict.");
     if (result.pass && (result.steps.length !== steps.length || result.steps.some((step, index) =>
       step.index !== index || step.requestCount !== steps[index].count || step.requests.length !== step.requestCount

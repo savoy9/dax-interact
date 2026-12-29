@@ -89,6 +89,11 @@ export function grade(steps) {
   return gradeTrace(steps).errors;
 }
 
+export function unchangedTarget(id, before, after) {
+  const next = expected(id, after);
+  return expected(id, before).some(form => next.includes(form));
+}
+
 export function gradeTrace(steps, { trend } = {}) {
   const errors = [];
   let previous = {};
