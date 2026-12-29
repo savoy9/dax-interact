@@ -140,17 +140,122 @@ replay, `scorecard.json` stores `task`, each trial's `steps[].queries`,
 `queryTargets` and `count`, Detail input `cursor` and returned `result.next` (values and
 state hash), plus the displayed result or diagnostic. No live queries run.
 
-## Agent trial
+## Offline matrix and scorecards
+
+After building the **harness** SDK as above, run the same credential-free
+matrix checks as CI. They use deterministic assignments, simulated outages
+and clocks, and a synthetic T3 repair through the [Tier 2 verifier](verifier/README.md)
+and Arrow replay. No Fabric, agent, or paid calibration is involved.
+
+```powershell
+node --test benchmarks\agent-wiring-eval\matrix.test.mjs
+```
+
+`matrix.mjs` is the study entry point, **not authorization to run it**.
+It takes `--config FILE --driver SCRIPT --grading MODULE --sdk TARBALL
+--out NEW_DIR`. Use an unused private directory outside source control.
+Supply the separately packed SDK being measured, **not** the harness build.
+The runner reads that tarball once and records its SHA-256 with the normalized
+config in `matrix.json`. Baseline v0 pins the measured SDK and engine to
+`e00285453e107d29231548a4065c3508b29646fd`. Verify the artifact against
+the reviewed pin, freeze the harness, tools, dependencies, materials, plans
+and exact model IDs, and meet the [study gates](https://github.com/savoy9/dax-interact/issues/14)
+before any authorized run. Keep pilots and additional cohorts separate.
+
+Example **synthetic** config:
+
+```json
+{
+  "mode": "synthetic",
+  "models": ["stub-small", "stub-large"],
+  "tasks": ["T1", "T2", "T3", "T4"],
+  "trials": 3,
+  "k": 2,
+  "budgetMs": 2700000,
+  "retries": 1
+}
+```
+
+Every model/task pair gets both arms, interleaved for `trials` independent
+assignments per arm (at least three). `k` defaults to `trials`. One shared
+budget covers development, including builds, type checks, public tests and
+development queries. The default and only live budget is 45 minutes; synthetic
+tests may shorten it. No token or turn cap. Setup and hidden grading are
+outside the clock.
+
+### Trusted adapters
+
+The driver is a trusted Node **launcher**, not an agent shell. It receives
+one IPC message via `process.once("message", ...)`: `model`, `task`, `arm`,
+`mode`, `context` (fresh ID), `budgetMs`, `deadline` (Unix ms), `tools` and
+`access` (read-only SpaceParts model ID and mode). The runner supplies a
+fresh process, home, temp directory and history-free working copy with
+dependencies, `task.md` and `quickstart.md`. Neither the Git snapshot, T3
+preflight caches, packaged skill, verifier nor answers are supplied to the
+agent. **A directory is not a sandbox.** The launcher must mount only that
+copy into a disposable, restricted worker, with no host filesystem, shared
+memory, previous conversations or other tools. Start exactly the requested
+model in a new context. Broker the same read-only model access for both
+arms (synthetic substitute offline); only B additionally gets the SDK CLI.
+Enforce the deadline in the worker and cancel descendants on disconnect.
+Return edits in the copy and exit zero to submit. The runner kills the
+launcher on timeout, freezes source edits outside the assignment, grades
+with clean dependencies and never sends hidden feedback back to the driver.
+
+Stream cumulative metering via `process.send({ usage: { turns, toolCalls,
+inputTokens, outputTokens, developmentQueries, costUsd } })`, including
+a final update. Counters are nonnegative integers; unavailable cost is
+null. The last valid snapshot survives a timeout. Only to report an
+infrastructure incident, send `{ status: "infrastructure", evidence: "..." }`
+and exit 75. A fresh replacement under unchanged conditions requires
+independent confirmation from the trusted grading module and remaining
+`retries` (default one). Never replace an implementation failure, a timeout
+or a submission based on its grade.
+
+The private grading module exports `planFor({ task, arm })` and `replay`
+as defined by the [frozen trace contract](verifier/README.md) (for live
+grading `replay.scope.model` is the SpaceParts GUID), optionally
+`confirmInfrastructure(incident, conditions)` returning literal `true`
+only for a verified outage. The grader receives only submitted application
+steps (T3 repair), not development queries, preflight phases or agent data.
+Client TTQ, client elapsed and directly observed server duration remain
+separate; unavailable server timings are null.
+
+### Reading results
+
+- `attempts.jsonl` is private: one record per attempt including tier results,
+  raw traces, effort, diff, failure evidence and linked `replaces`/`replacedBy`
+  IDs. Keep it and `review/` local. The latter contains randomly named
+  patches without trial, arm or model labels. Code may reveal the stack.
+  Review duplicated wiring and workarounds independently; never adjust
+  correctness based on those judgments.
+- `scorecard.json` and `scorecard.md` expose aggregates only. Per model,
+  task and arm, success requires Tier 1 and a matching-mode Tier 2 `match`.
+  Synthetic rates are smoke results only. A definite failure in either
+  tier fails the trial; otherwise missing, invalid or inconclusive evidence
+  stays unknown. For `c` successes among `n` scored trials, Pass@1 is `c/n`
+  and Pass@k is `1 - choose(n-c,k)/choose(n,k)` (unavailable for `n < k`).
+  Incidents do not add trials. Effort and cost include all assignments,
+  even failures and replacements. Zero successes means no cost-per-success
+  estimate. Exit status is nonzero for failures or unknown outcomes.
+- Diff totals include additions, removals and changed DAX files; interaction
+  LOC is **churn** in non-test JS/TS and DAX under `src`, not a judgment of
+  code quality. T3 measures repairs from the optimized snapshot, with
+  untouched and repaired behavioral counts. Failure tags can overlap.
+  When diagnostics are ambiguous the classifier records a provisional tag
+  for review, including an unhandled submission on clock exhaustion.
+
+## Single agent trial
 
 Replace `--dry-run` with `--driver PATH` pointing to a trusted Node script.
-The runner invokes `node PATH A` then `node PATH B`, each in a fresh detached
-worktree with dependencies installed. Have the script run the same agent with
+The runner invokes `node PATH A` then `node PATH B`, each in a fresh
+history-free copy with dependencies installed. Have the script run the same agent with
 equal budgets in its working directory, supplying only `task.md` and
 `quickstart.md`. Leave edits there and exit zero when done. Use a fresh agent
-context restricted to that directory: worktrees isolate files and history,
-not processes or permissions. Hidden tests and captures are absent during
-the driver and ordinary checks; T3 removes them after each pre-driver
-scenario. Temporary worktrees are removed on exit.
+context restricted to that directory. As for the matrix, the trusted script
+must isolate the worker. Hidden tests and captures stay outside the driver
+copy. Temporary copies are removed on exit. This legacy entry point runs
+Tier 1 only, not the metered matrix.
 
 Arm B installs the packed ESM package with its Node CLI on `PATH`. The runner
 checks that Vite emitted the packaged WASM asset unchanged, runs the original app commands
