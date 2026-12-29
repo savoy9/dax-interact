@@ -33,6 +33,8 @@ test("target routing survives SDK projection, prepared caching and clears withou
   for (const invalid of [
     { config, targets: new Map([["map", request]]) },
     { config, targets: Object.create(Object.assign(Object.create(null), targeted.targets)) },
+    { config, targets: Object.create(Object.defineProperty(Object.create(null), "map", { value: request })) },
+    { config, targets: Object.defineProperty({}, "map", { value: request }) },
     { config, targets: { map: new Map([["filters", request.filters]]) } },
     { config: { targets: new Map(Object.entries(config.targets)) } },
     targeted, { config, targets: { unknown: {} } }, { config, targets: { map: { filter: request.filters } } },

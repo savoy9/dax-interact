@@ -158,9 +158,14 @@ function inspectedReference(ref: OutputReference) {
 
 function targetRecord(input: object) {
   if (!input || typeof input !== "object") return false;
+  if (Reflect.ownKeys(input).length !== Object.keys(input).length) return false;
   const proto = Object.getPrototypeOf(input);
-  return proto === null || (Object.getPrototypeOf(proto) === null && Object.keys(proto).length === 0 &&
-    Object.prototype.toString.call(input) === "[object Object]");
+  if (proto === null || proto === Object.prototype) return true;
+  // A plain record from another realm has that realm's Object.prototype.
+  const constructor = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+  return Object.getPrototypeOf(proto) === null && Object.keys(proto).length === 0 &&
+    typeof constructor === "function" && constructor.prototype === proto &&
+    Function.prototype.toString.call(constructor) === Function.prototype.toString.call(Object);
 }
 
 function targetMap<T, U>(input: Record<string, T>, convert: (item: T) => U, validate: boolean) {

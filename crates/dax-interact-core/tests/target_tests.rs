@@ -596,3 +596,83 @@ fn a_blank_suppressing_card_cannot_remove_an_unselected_sibling() {
         assert_eq!(clear["dax"], dax);
     }
 }
+
+#[test]
+fn card_filters_preserve_independent_projection_and_ranking_inputs() {
+    let config = json!({"targets":{"sales":[{"tableVar":"SalesCards"}],"other":[{"tableVar":"OtherCards"}]}});
+    let filter = account_request();
+    let partial = json!({"config":config,"targets":{"sales":filter}});
+    let dax = r#"DEFINE VAR Shared = [Net sales EUR]
+            VAR SalesCards = ROW("Sales", Shared)
+            VAR OtherCards = ROW("Other", [Invoiced EUR])
+            EVALUATE TOPN(Shared, CROSSJOIN(SalesCards, OtherCards), [Sales], DESC)"#;
+    refused(
+        &run_rewrite(dax, &partial, Some(&schema_value())),
+        "VAR Shared",
+    );
+    let projected = r#"DEFINE VAR Shared = [Net sales EUR]
+            VAR SalesCards = ROW("Sales", Shared)
+            VAR OtherCards = ROW("Other", [Invoiced EUR])
+            VAR Extra = SUMMARIZECOLUMNS("X", Shared)
+            EVALUATE TOPN(1, SELECTCOLUMNS(CROSSJOIN(SalesCards, OtherCards), "S", [Sales], "O", [Other], "Extra", MAXX(Extra, [X])), [S], DESC)"#;
+    refused(
+        &run_rewrite(projected, &partial, Some(&schema_value())),
+        "VAR Shared",
+    );
+}
+
+#[test]
+fn filtering_all_cards_does_not_own_a_separate_projected_evaluation() {
+    let config = json!({"targets":{"sales":[{"tableVar":"SalesCards"}],"other":[{"tableVar":"OtherCards"}]}});
+    let filter = account_request();
+    let both = json!({"config":config,"targets":{"sales":filter,"other":filter}});
+    let dax = r#"DEFINE VAR SalesCards = SUMMARIZECOLUMNS("Sales", [Net sales EUR])
+            VAR OtherCards = ROW("Other", [Invoiced EUR])
+            VAR Extra = SUMMARIZECOLUMNS("X", [Invoiced EUR])
+            EVALUATE UNION(
+                SELECTCOLUMNS(CROSSJOIN(SalesCards, OtherCards), "S", [Sales], "O", [Other], "Extra", MAXX(Extra, [X])),
+                ROW("S", [Net sales EUR], "O", BLANK(), "Extra", BLANK()))"#;
+    refused(
+        &run_rewrite(dax, &both, Some(&schema_value())),
+        "suppress unselected",
+    );
+}
+
+#[test]
+fn a_hinted_ranked_table_can_also_remove_an_unselected_card() {
+    let dax = r#"DEFINE VAR KeysSeen = VALUES('Account'[Key])
+        EVALUATE CROSSJOIN(ROW("Sales", [Net sales EUR]),
+        -- @dax-interact: filter-target
+        TOPN(1, KeysSeen, 'Account'[Key], ASC))"#;
+    let scoped = json!({"config":{"targets":{"keys":[{"tableVar":"KeysSeen"}]}},"targets":{"keys":account_request()}});
+    refused(
+        &run_rewrite(dax, &scoped, Some(&schema_value())),
+        "suppress unselected",
+    );
+    success(dax, &account_request(), None);
+}
+
+#[test]
+fn scoped_tuple_keeps_nested_partial_resets() {
+    let filter = json!({"filters":[{"kind":"set","operator":"tupleSet","columns":[{"table":"Account","column":"Key"},account_type_field()],"values":[[1,"B"]]}]});
+    let scoped =
+        json!({"config":{"targets":{"group":[{"tableVar":"g"}]}},"targets":{"group":filter}});
+    let dax = r#"EVALUATE VAR g = FILTER(CALCULATETABLE(CALCULATETABLE(VALUES('Account'[Key]), 'Account'[Account Type] = "A"), REMOVEFILTERS('Account'[Key])), TRUE()) RETURN ADDCOLUMNS(g, "Sales", [Net sales EUR])"#;
+    let mixed = r#"DEFINE VAR g = CALCULATETABLE(ADDCOLUMNS(CALCULATETABLE(VALUES('Account'[Key]), REMOVEFILTERS('Account'[Account Type])), "Sales", [Net sales EUR]), REMOVEFILTERS('Account'[Key])) EVALUATE g"#;
+    for query in [dax, mixed] {
+        let result = success(query, &scoped, None);
+        assert_eq!(result["dax"], success(query, &filter, None)["dax"]);
+        let text = result["dax"].as_str().unwrap();
+        if query == dax {
+            assert!(
+                text.contains("KEEPFILTERS(SUMMARIZE(__ix_f1, 'Account'[Account Type]))"),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("REMOVEFILTERS('Account'[Account Type])),"),
+                "{text}"
+            );
+        }
+    }
+}

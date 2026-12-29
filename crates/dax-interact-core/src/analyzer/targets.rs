@@ -69,17 +69,17 @@ impl Plan {
             .any(|(node, owner)| owner == id && !self.packet_sites.contains_key(node))
     }
 
-    fn projected_cards(&self, consumer: Id) -> Vec<Id> {
+    fn projected_join(&self, consumer: Id) -> Option<Id> {
         let mut call = self.resolve_input(consumer);
         while matches!(self.ast.function(call), "SELECTCOLUMNS" | "TOPN")
             && let Some(input) = self.projection_input(call)
         {
             call = self.resolve_input(input);
             if self.ast.function(call) == "CROSSJOIN" {
-                return self.ast.args(call);
+                return Some(call);
             }
         }
-        vec![]
+        None
     }
 
     // Keep packet_sites ordered by final projections. Only filters can split
@@ -87,7 +87,10 @@ impl Plan {
     fn index_nested_targets(&mut self) {
         let mut sites = self.packet_sites.clone();
         for branch in self.packet_sites.keys().copied().collect::<Vec<_>>() {
-            let cards = self.projected_cards(branch);
+            let Some(join) = self.projected_join(branch) else {
+                continue;
+            };
+            let cards = self.ast.args(join);
             if !cards.iter().any(|id| self.target_owners.contains_key(id)) {
                 continue;
             }
@@ -107,22 +110,13 @@ impl Plan {
                 }
                 continue;
             }
-            let mut remaining = self.packet_sites[&branch].clone();
             for side in cards {
-                let nodes = self.consumer_sites(side);
-                remaining.retain(|node| !nodes.contains(node));
-                sites.insert(side, nodes);
+                sites.insert(side, self.consumer_sites(side));
             }
-            // A projected MAXX can share an earlier scalar with a card. Keep
-            // every such dependency visible to the conflict check as well.
-            for projection in self.ast.projections(self.resolve_input(branch)) {
-                for node in self.consumer_sites(projection.expression) {
-                    if !remaining.contains(&node) {
-                        remaining.push(node);
-                    }
-                }
-            }
-            sites.insert(branch, remaining);
+            // Follow the other paths independently: a TOPN count or a projected
+            // MAXX can reference the same scalar as a selected card.
+            let outside: HashSet<_> = self.live_nodes_except(vec![branch], Some(join)).collect();
+            sites[&branch].retain(|node| outside.contains(node));
         }
         self.nested_filter_sites = Some(sites);
     }
@@ -152,9 +146,10 @@ impl Plan {
             for &consumer in self.packet_sites.keys() {
                 if self.uses_table_input(consumer, var.declaration) {
                     matches.push(consumer);
-                } else {
+                } else if let Some(join) = self.projected_join(consumer) {
                     matches.extend(
-                        self.projected_cards(consumer)
+                        self.ast
+                            .args(join)
                             .into_iter()
                             .filter(|&side| self.uses_table_input(side, var.declaration)),
                     );
@@ -378,31 +373,45 @@ impl Plan {
         else {
             return Ok(());
         };
-        if ast.function(join) != "CROSSJOIN"
-            || ast
-                .args(join)
-                .iter()
-                .all(|side| scope.consumers.contains(side))
+        if ast.function(join) != "CROSSJOIN" || self.preserves_card_row(consumer) {
+            return Ok(());
+        }
+        let all_selected = ast
+            .args(join)
+            .iter()
+            .all(|side| scope.consumers.contains(side));
+        if all_selected
+            && !self.filter_consumers().iter().any(|(&branch, sites)| {
+                !sites.is_empty()
+                    && !scope.consumers.contains(&branch)
+                    && self.projected_join(branch) == Some(join)
+            })
         {
             return Ok(());
         }
-        let summary = self.resolve_input(consumer);
-        if ast.function(summary) == "SUMMARIZECOLUMNS" {
-            let columns = ast.projections(summary);
-            let ignored = |id| ast.function(ast.unwrap(id)) == "IGNORE";
-            if columns.iter().any(|p| !ignored(p.expression))
-                && !columns.iter().any(|p| {
-                    self.packet_constant(p.expression)
-                        && ast.function(ast.unwrap(p.expression)) != "BLANK"
-                })
-            {
-                let target = &self.target_owners[&consumer];
-                return Err(Refusal::new(format!("Target '{target}' can suppress unselected CROSSJOIN cards when SUMMARIZECOLUMNS returns no row."))
-                    .code(AMBIGUOUS).at(summary)
-                    .hint("Use ROW, wrap every card expression in IGNORE, or apply the filter to the whole join."));
-            }
+        let target = &self.target_owners[&consumer];
+        Err(Refusal::new(format!("Target '{target}' can suppress unselected CROSSJOIN outputs when its table returns no row."))
+            .code(AMBIGUOUS).at(self.resolve_input(consumer))
+            .hint("Use ROW, wrap every ungrouped summary expression in IGNORE, or filter the whole projection."))
+    }
+
+    fn preserves_card_row(&self, consumer: Id) -> bool {
+        let ast = &self.ast;
+        let Some(projection) = self.card_projection(consumer) else {
+            // An explicit placement hint can admit a variable-size table.
+            return false;
+        };
+        if ast.function(projection) == "ROW" {
+            return true;
         }
-        Ok(())
+        let columns = ast.projections(projection);
+        columns
+            .iter()
+            .all(|p| ast.function(ast.unwrap(p.expression)) == "IGNORE")
+            || columns.iter().any(|p| {
+                self.packet_constant(p.expression)
+                    && ast.function(ast.unwrap(p.expression)) != "BLANK"
+            })
     }
 
     fn missing_target_site(&self, consumer: Id) -> Refusal {
