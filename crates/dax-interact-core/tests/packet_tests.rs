@@ -213,6 +213,20 @@ fn count_follows_a_row_preserving_rename() {
     assert!(out.contains(r#"SUMMARIZECOLUMNS(KEEPFILTERS(__ix_f1), "H""#));
     assert!(out.contains("COUNTROWS(Ranked)"));
     assert!(out.contains(r#"SELECTCOLUMNS(Ranked, "Revenue", [V])"#));
+    let invalid = dax.replace(
+        "VAR Projected = SELECTCOLUMNS(Ranked,",
+        "VAR Derived = SELECTCOLUMNS(Ranked, \"V\", [Amount] + 1)\n    VAR Projected = SELECTCOLUMNS(Derived,",
+    );
+    let refused = run_rewrite(&invalid, &account_request(), None);
+    assert!(refused["dax"].is_null());
+    assert!(
+        refused["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| { d["code"] == "DAXR2004_AMBIGUOUS_FILTER_TARGET" && d["span"]["line"] == 3 }),
+        "{refused}"
+    );
     let filtered = dax
         .replace(
             "TOPN(1, SUMMARIZECOLUMNS",
@@ -232,6 +246,13 @@ fn count_follows_a_row_preserving_rename() {
         "{out}"
     );
     parse_query_ok(out);
+    let grouped = filtered.replace("[V] > 0", "(([V]) > (0))");
+    let result = run_rewrite(&grouped, &account_request(), None);
+    assert_eq!(
+        result["dax"],
+        out.replace("[V] > 0", "(([V]) > (0))"),
+        "{result}"
+    );
 }
 
 #[test]

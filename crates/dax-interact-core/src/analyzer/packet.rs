@@ -79,6 +79,8 @@ impl Plan {
             return Err((union, "Cannot infer the inputs of this UNION."));
         }
         let mut sources = Vec::new();
+        let mut headers = Vec::new();
+        let mut bodies = HashSet::new();
         let mut names = HashSet::new();
         let mut width = None;
         for &branch in branches {
@@ -160,15 +162,11 @@ impl Plan {
                 }
             }
             sources.push(input);
+            let before = headers.len();
             for col in &columns {
                 let value = col.expression;
                 if let Some(counted) = self.count_input(value) {
-                    if !self.packet_body(branches, call, counted) {
-                        return Err((
-                            counted,
-                            "This header does not count a matching UNION body in the same context.",
-                        ));
-                    }
+                    headers.push((projected_input, counted));
                 } else if ast.function(value) == "MAXX"
                     && let [table, member] = ast.args(value)[..]
                     && ast.kind(table) == IdentifierName
@@ -182,6 +180,19 @@ impl Plan {
                         "Cannot resolve this UNION projection against its materialized input.",
                     ));
                 }
+            }
+            if headers.len() == before {
+                bodies.insert(input);
+            }
+        }
+        // Validate each branch before matching counts, so a broken body is
+        // diagnosed at the failing projection even when its header comes first.
+        for (title, counted) in headers {
+            if !self.packet_body(&bodies, title, counted) {
+                return Err((
+                    counted,
+                    "This header does not count a matching UNION body in the same context.",
+                ));
             }
         }
         // Keep authored ordering intact. Branch labels establish references,
@@ -363,13 +374,13 @@ impl Plan {
         }
     }
 
-    fn packet_body(&self, branches: &[Id], call: Id, counted: Id) -> bool {
+    fn packet_body(&self, bodies: &HashSet<Id>, title: Id, counted: Id) -> bool {
         let ast = &self.ast;
-        let title = self.resolve_input(ast.args(call)[0]);
         let Ok(table) = self.packet_rows(counted) else {
             return false;
         };
-        if ast.function(title) != "SUMMARIZECOLUMNS"
+        if !bodies.contains(&table)
+            || ast.function(title) != "SUMMARIZECOLUMNS"
             || !ast
                 .projections(title)
                 .iter()
@@ -383,27 +394,12 @@ impl Plan {
         let Some(summary) = self.counted_summary(table) else {
             return false;
         };
-        if !self.packet_filters(summary).is_some_and(|other| {
+        self.packet_filters(summary).is_some_and(|other| {
             filters.len() == other.len()
                 && filters
                     .iter()
                     .zip(other)
                     .all(|(&a, b)| a == b || self.same_literal_period(a, b))
-        }) {
-            return false;
-        }
-        branches.iter().any(|&branch| {
-            let body = self.resolve_input(branch);
-            body != call
-                && ast.function(body) == "SELECTCOLUMNS"
-                && ast
-                    .args(body)
-                    .first()
-                    .is_some_and(|&input| self.packet_rows(input) == Ok(table))
-                && ast
-                    .projections(body)
-                    .iter()
-                    .all(|b| self.count_input(b.expression).is_none())
         })
     }
 
@@ -419,16 +415,18 @@ impl Plan {
                     .into_iter()
                     .find(|&a| self.is_missing_items_source(a))?,
                 "CALCULATETABLE" if args.len() == 1 => args[0],
-                "FILTER"
-                    if let [rows, predicate] = args[..]
-                        && self.ast.kind(predicate) == BinaryExpression
-                        && self
+                "FILTER" if args.len() == 2 => {
+                    let predicate = self.ast.unwrap(args[1]);
+                    if self.ast.kind(predicate) != BinaryExpression
+                        || self
                             .ast
                             .children(predicate)
                             .iter()
-                            .all(|&arg| self.packet_read(rows, arg)) =>
-                {
-                    rows
+                            .any(|&arg| !self.packet_read(args[0], self.ast.unwrap(arg)))
+                    {
+                        return None;
+                    }
+                    args[0]
                 }
                 _ => return None,
             };
