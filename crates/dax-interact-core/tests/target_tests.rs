@@ -78,10 +78,24 @@ fn ownership_is_exclusive_but_shared_evaluations_only_conflict_at_rewrite() {
         );
         assert_eq!(together["dax"], result["dax"], "{result}");
     }
-    let conflict = run_rewrite_prepared(handle, &json!({"targets":{"title":filter}}));
+    let redundant = run_rewrite_prepared(
+        handle,
+        &json!({"filters":account_filters(),"targets":{"rows":filter}}),
+    );
+    assert_eq!(redundant["dax"], together["dax"], "{redundant}");
+    let conflict =
+        run_rewrite_prepared(handle, &json!({"targets":{"title":filter}, "explain":true}));
     for part in ["VAR Totals", "title", "rows"] {
         refused(&conflict, part);
     }
+    assert!(
+        conflict["explanation"]["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["role"] == "filterTarget")
+    );
+    assert!(!conflict["explanation"].to_string().contains("Totals"));
     let clear = run_rewrite_prepared(handle, &json!({"targets":{"rows":{"filters":[]}}}));
     assert_eq!(clear["dax"], RANKED);
     assert!(run_release(handle));
@@ -99,6 +113,8 @@ fn reject_invalid_or_unhandled_targets_before_emitting_either_query() {
         json!({"filter":[]}),
         json!({"filters":null}),
         json!({"highlights":[null]}),
+        json!({"highlightOutputs":[{}]}),
+        json!({"filters":[{"kind":"bad"}]}),
         json!({"filters":[{"kind":"set","column":account_type_field(),"values":["A"],"mode":"replace"}]}),
         json!({"highlights":account_filters(),"highlightOutputs":[{"name":"Value"}]}),
     ] {
@@ -136,6 +152,31 @@ fn reject_invalid_or_unhandled_targets_before_emitting_either_query() {
 }
 
 #[test]
+fn shared_literal_var_has_independent_downstream_consumers() {
+    let dax = r#"DEFINE VAR Labels = ROW("Label", "All")
+EVALUATE UNION(
+    SELECTCOLUMNS(Labels, "Panel", "sales", "Label", [Label], "Value", [Net sales EUR]),
+    SELECTCOLUMNS(Labels, "Panel", "invoices", "Label", [Label], "Value", [Invoiced EUR])
+)"#;
+    let request = json!({
+        "config":{"targets":{"sales":[{"discriminators":{"Panel":"sales"}}]}},
+        "targets":{"sales":account_request()}
+    });
+    let result = run_rewrite(dax, &request, Some(&schema_value()));
+    assert_eq!(result["status"], "ok", "{result}");
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains(r#"VAR Labels = ROW("Label", "All")"#));
+    assert!(out.contains(r#"CALCULATETABLE(SELECTCOLUMNS(Labels, "Panel", "sales""#));
+    assert!(
+        out.contains(
+            r#"[Net sales EUR]), KEEPFILTERS(TREATAS({ "Key Account" }, 'Account'[Account Type])))"#
+        ),
+        "{out}"
+    );
+    assert!(out.contains(r#"    SELECTCOLUMNS(Labels, "Panel", "invoices", "Label", [Label], "Value", [Invoiced EUR])"#));
+}
+
+#[test]
 fn project_targets_require_an_exact_path_and_survive_resolution() {
     let config = json!({"targets":{"map":[{"discriminators":{"__slot":"map"}}]}});
     let resolve = |path: &str| {
@@ -160,7 +201,9 @@ fn global_year_and_local_country_recompute_only_the_selected_panel() {
     let (branches, suffix) = branches.split_once("\n)\n").unwrap();
     let reversed = branches.rsplit(",\n").collect::<Vec<_>>().join(",\n");
     let reordered = format!("{prefix}UNION(\n{reversed}\n)\n{suffix}");
-    let global = json!({"kind":"set","column":{"table":"Dates","column":"Year"},"values":[2025]});
+    let model = parse_json(include_str!("../examples/rayfin/adventure_works.json"));
+    let global =
+        json!({"kind":"set","column":{"table":"DimDate","column":"CalendarYear"},"values":[2011]});
     let config = json!({"targets":{"chart":[{"discriminators":{"Panel":"categories"}}]}});
     for dax in [&packet, &reordered] {
         for (country, title, expected) in [
@@ -168,15 +211,13 @@ fn global_year_and_local_country_recompute_only_the_selected_panel() {
             (vec!["France"], "Empty", vec![]),
             (vec![], "Categories", vec![("A", 40), ("B", 20)]),
         ] {
-            let local =
-                json!({"kind":"set","column":{"table":"Geo","column":"Country"},"values":country});
-            let result = run_rewrite(
-                dax,
-                &json!({
-                    "config":config, "filters":[global], "targets":{"chart":{"filters":[local]}}
-                }),
-                None,
-            );
+            let local = json!({"kind":"set","column":{"table":"DimSalesTerritory","column":"SalesTerritoryCountry"},"values":country});
+            let request = json!({
+                "config":config, "filters":[global], "targets":{"chart":{"filters":[local]}}
+            });
+            let result = run_rewrite(dax, &request, Some(&model));
+            assert_eq!(result["status"], "ok", "{result}");
+            assert_eq!(result["dax"], run_rewrite(dax, &request, None)["dax"]);
             let out = result["dax"].as_str().unwrap_or_else(|| panic!("{result}"));
             let tree = parse_query_ok(out);
             let vars = query_var_initializers(&tree, out);
@@ -187,10 +228,10 @@ fn global_year_and_local_country_recompute_only_the_selected_panel() {
             // The global year excludes the largest sale; Canada changes the winners.
             let selected = |node, skip| {
                 let mut facts = vec![
-                    (2025, "Canada", "B", 20),
-                    (2025, "Canada", "C", 5),
-                    (2025, "US", "A", 40),
-                    (2024, "France", "D", 100),
+                    (2011, "Canada", "B", 20),
+                    (2011, "Canada", "C", 5),
+                    (2011, "US", "A", 40),
+                    (2010, "France", "D", 100),
                 ];
                 for arg in tree
                     .arguments(node)
@@ -203,11 +244,13 @@ fn global_year_and_local_country_recompute_only_the_selected_panel() {
                         .strip_suffix(')')
                         .unwrap();
                     match vars.get(input).map(|&n| text(n)).unwrap_or(input) {
-                        "TREATAS({ 2025 }, 'Dates'[Year])" => facts.retain(|r| r.0 == 2025),
-                        r#"TREATAS({ "Canada" }, 'Geo'[Country])"# => {
+                        "TREATAS({ 2011 }, 'DimDate'[CalendarYear])" => {
+                            facts.retain(|r| r.0 == 2011)
+                        }
+                        r#"TREATAS({ "Canada" }, 'DimSalesTerritory'[SalesTerritoryCountry])"# => {
                             facts.retain(|r| r.1 == "Canada")
                         }
-                        r#"TREATAS({ "France" }, 'Geo'[Country])"# => {
+                        r#"TREATAS({ "France" }, 'DimSalesTerritory'[SalesTerritoryCountry])"# => {
                             facts.retain(|r| r.1 == "France")
                         }
                         other => panic!("Unexpected filter: {other}"),
@@ -236,17 +279,20 @@ fn global_year_and_local_country_recompute_only_the_selected_panel() {
                     .find(|&n| {
                         tree.nodes[n.index()].kind == NodeKind::CallExpression
                             && text(n).starts_with("SUMMARIZECOLUMNS(")
-                            && text(n).contains(&format!("IGNORE('Sales'[{caption}])"))
+                            && text(n).contains(&format!("IGNORE('FactInternetSales'[{caption}])"))
                     })
                     .unwrap();
-                let actual_title = if selected(header, 0).is_empty() {
+                let header_rows = selected(header, 0);
+                let body_rows = selected(vars[group], 1);
+                assert_eq!(header_rows, body_rows, "{out}");
+                let actual_title = if header_rows.is_empty() {
                     "Empty"
                 } else {
                     panel
                 };
                 assert_eq!(actual_title, wanted, "{out}");
                 let mut totals = BTreeMap::new();
-                for (_, geo, category, value) in selected(vars[group], 1) {
+                for (_, geo, category, value) in body_rows {
                     *totals
                         .entry(if panel == "Countries" { geo } else { category })
                         .or_insert(0) += value;
@@ -257,7 +303,13 @@ fn global_year_and_local_country_recompute_only_the_selected_panel() {
                 );
                 body.sort_by_key(|(_, value)| std::cmp::Reverse(*value));
                 body.truncate(2);
-                assert!(out.contains(&format!("COUNTROWS({panel})")));
+                let header_line = out
+                    .lines()
+                    .find(|line| {
+                        line.contains(&format!("[{caption}]")) && line.contains("SELECTCOLUMNS")
+                    })
+                    .unwrap();
+                assert!(header_line.contains(&format!("COALESCE(COUNTROWS({panel}), 0)")));
                 assert_eq!(body, values, "{out}");
             }
         }

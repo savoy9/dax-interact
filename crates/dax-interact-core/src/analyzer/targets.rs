@@ -167,14 +167,20 @@ impl Plan {
                 return Err(Refusal::new(format!("Unknown interaction target '{id}'."))
                     .hint("Declare the target in query configuration before preparation."));
             }
-            let highlights = compile_all(&self.model, &effect["highlights"])?;
+            let compile = |kind: &str| {
+                compile_all(&self.model, &effect[kind]).map_err(|mut e| {
+                    e.message = format!("Target '{id}' {kind}: {}", e.message);
+                    e
+                })
+            };
+            let highlights = compile("highlights")?;
             if !highlights.is_empty() {
                 return Err(Refusal::new(format!(
                     "Target '{id}' requires a target-aware highlight strategy."
                 ))
                 .hint("Remove the highlight or use a separate query for this target."));
             }
-            for filter in compile_all(&self.model, &effect["filters"])? {
+            for filter in compile("filters")? {
                 if filter.mode() != "keepFilters" || !filter.predicate["parameter"].is_null() {
                     return Err(Refusal::new(format!(
                         "Target '{id}' requires additive, unbound filters."

@@ -295,7 +295,12 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
             let result = if kind == "targetDefinitions" {
                 validate_selectors(entry)
             } else {
-                validate_contract(entry, "targetInteraction")
+                validate_contract(entry, "targetInteraction").and_then(|_| {
+                    for reference in crate::list(&entry["highlightOutputs"]) {
+                        validate_output_reference(reference, "highlightOutputs")?;
+                    }
+                    Ok(())
+                })
             };
             result.map_err(|e| format!("Target '{id}': {e}"))?;
         }
@@ -447,6 +452,20 @@ fn validate_selectors(entry: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_output_reference(reference: &Value, field: &str) -> Result<(), String> {
+    if reference.get("name").is_none() && reference.get("ordinal").is_none()
+        || reference
+            .get("name")
+            .is_some_and(|n| !n.as_str().is_some_and(|s| !s.trim().is_empty() && s != "*"))
+        || reference.get("ordinal").is_some_and(|n| !n.is_u64())
+    {
+        return Err(format!(
+            "Expected an explicit name or zero-based ordinal in {field}."
+        ));
+    }
+    Ok(())
+}
+
 fn validate_query_binding(binding: &Value) -> Result<(), String> {
     validate_contract(binding, "queryBinding")?;
     if let Some(ids) = binding.get("componentIds") {
@@ -465,16 +484,7 @@ fn validate_query_binding(binding: &Value) -> Result<(), String> {
             return Err("Expected nonempty highlightOutputs.".into());
         }
         for reference in refs {
-            if reference.get("name").is_none() && reference.get("ordinal").is_none()
-                || reference
-                    .get("name")
-                    .is_some_and(|n| !n.as_str().is_some_and(|s| !s.trim().is_empty() && s != "*"))
-                || reference.get("ordinal").is_some_and(|n| !n.is_u64())
-            {
-                return Err(format!(
-                    "Expected an explicit name or zero-based ordinal in {field}."
-                ));
-            }
+            validate_output_reference(reference, field)?;
             if !reference["missing"].is_null() && reference["missing"] != 0 {
                 return Err("Expected missing to be null or 0.".into());
             }
