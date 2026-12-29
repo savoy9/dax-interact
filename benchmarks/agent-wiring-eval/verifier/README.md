@@ -1,4 +1,102 @@
-# Offline result parity smoke
+# SpaceParts Tier 2 verification
+
+## Frozen application traces
+
+Run the credential-free capture and reporting tests from the repository root:
+
+```sh
+node --test benchmarks/agent-wiring-eval/verifier/*.test.mjs
+```
+
+`grade.mjs` is a trusted-harness module, **not** part of the trial app. Call it
+after submission, once per trial. Use the existing scorecard's `task` and
+`trials[i]`, not the agent's query history or a concatenation of captures.
+Only `trial.steps` is consumed (T3: the tagged repair trace, never the baseline
+or untouched phase). Keep development queries separate. Never return the
+report, references or grader to an arm for a repair attempt.
+
+```js
+import { gradeTrial } from "./grade.mjs";
+import { runVerification, compareEvidence, loadBaseline } from "dax-interact/verification/replay";
+
+// Private harness inputs: a reviewed plan, local baseline directories,
+// a matching execution scope, and a host runner. No credentials in the plan.
+for (const [index, step] of plan.steps.entries()) {
+  if (Object.keys(step.targets).length) step.reference = await loadBaseline(directories[index]);
+}
+const tier2 = await gradeTrial({
+  task: scorecard.task, trial: scorecard.trials[i], plan, mode: "synthetic",
+  replay: { mode: "synthetic", runVerification, compareEvidence, scope, runner: offlineRunner },
+});
+```
+
+Use the **harness** build of the shared replay module, not the SDK revision
+being measured. The tests here use an in-memory test double for that boundary:
+they exercise capture ingestion, physical plans, evidence checks and redacted
+reports, not the shared Arrow round trip or live execution. Full integration
+requires the shared mapping, comparison and replay implementations (#93, #94,
+#96). Neither these tests nor the older smoke below establish live parity.
+
+### Private plan and evidence
+
+Freeze `{ task, steps, mappings }` independently of the candidate. Author and
+validate the reference DAX separately, preferably over closed historical
+periods. Keep it, the reviewed typed Arrow baselines and full captures **local,
+outside the trial workspace and out of source control**. Do not derive expected
+targets, values, eligibility or tolerances from either arm. The plan defines
+the scope of the grade; use the full reviewed task sequence for the study.
+
+- Each ordered step declares `name`, `page`, T3 `scenario` and `mode` when
+  applicable, and the exact captured state fields (`month`, `systems`,
+  `productTypes`, `account`, `type`, `drill`, `cursor` where present). Use
+  cursor values or null, not an implementation-specific state hash. The
+  reference scenario ID is `<task>:<zero-based index>`; its `interaction` is
+  `{ name, page, scenario?, mode?, state }`, with only present state fields in
+  `state`. Preserve empty strings, empty arrays and explicit nulls.
+- `targets` declares required dispatches, not every visible visual. For
+  example, `{ trend: { baseline: "positive", highlight: "intentionalEmpty" } }`
+  requires both `trend:baseline` and `trend:highlight`. A positive reference
+  must contain rows; an intentional empty must have a typed empty table. At
+  least one positive is required. Only the T4 packet has `targets: {}`: the
+  visible refusal/degradation is checked again, with no execution or baseline.
+- `mappings[target][role]` is an array of shared output mappings for the
+  single physical result set. For example, a synthetic baseline projection
+  is `[{ output: "trend:baseline", columns: [{ from: "Sales" }] }]`. Map **all**
+  physical columns and rows. The `paired` entry maps both named outputs,
+  including the group columns and renamed `__hl_` measures; `highlight`
+  maps only the selected series. Supply compatible, reviewed normalization
+  before making alignment or membership claims. The grader does not create
+  extra queries, infer missing membership, or turn BLANK into zero.
+- T1 and T4 default omitted roles to `baseline`. T2 requires dual requests
+  in A and paired requests in B for highlighted recipients. T3 accepts either
+  strategy per recipient. Missing, skipped, duplicated, extra or out-of-order
+  interactions and inconsistent parallel arrays block replay. Physical requests
+  retain connector order. Only `invoice-lines` gains the session-scoped
+  [invoice measure](https://github.com/savoy9/AlexsPublicPowerBIStuff/blob/d1fd8f6429701818ecff305f8031a6c69427dba7/Rayfin%20Performance/SpaceParts/measures/invoice-line-sales-eur.dax),
+  within the existing `DEFINE` if present. The capture is unchanged.
+
+The host supplies `scope` (model, effective identity, security context and
+optional data version) and `runner(request, scope)`. Return the declared typed
+`resultSets` in order, `clientElapsedMs` when available and `serverDurationMs`
+only if observed directly. Throw on engine errors, even in successful HTTP
+responses; signal truncation with `complete: false`. The shared verifier checks
+compatibility and applies the baseline's comparison policy. Freshness is
+advisory. For an authorized live run only, use `live` for both modes, the
+published SpaceParts model and `approved` baselines. Synthetic mode requires
+`synthetic` baselines. No live model access, paid trial or publication is
+part of the offline procedure.
+
+`gradeTrial` returns `{ mode, verdict, pass, steps, reason? }`. `match` is true;
+`different` and `executionFailure` are false; `invalidTest` (bad plan, setup
+or control) and `inconclusive` (missing/incompatible evidence) are null. A
+study success requires Tier 1 and **live** Tier 2. The shareable steps contain
+only their index, verdict (`noRequest` for the packet), freshness, application
+`requestCount`, replay `executedCount` and ordered request metrics (target,
+role, `clientTtqMs`, `clientElapsedMs`, `serverDurationMs`). Missing times
+stay null, including TTQ on older T4 captures. Do not append host errors,
+DAX, values, interaction state or local evidence to a shared report.
+
+## Standalone offline result parity smoke
 
 From the repository root with Node 22+, no install or credentials:
 
