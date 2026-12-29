@@ -156,8 +156,14 @@ function inspectedReference(ref: OutputReference) {
   return { name: inspectedScalar(ref.name), ordinal: inspectedScalar(ref.ordinal) };
 }
 
+function targetRecord(input: object) {
+  if (!input || typeof input !== "object") return false;
+  const proto = Object.getPrototypeOf(input);
+  return proto === null || proto === Object.prototype;
+}
+
 function targetMap<T, U>(input: Record<string, T>, convert: (item: T) => U, validate: boolean) {
-  if (!input || typeof input !== "object" || Array.isArray(input)) {
+  if (!targetRecord(input)) {
     if (!validate) return inspectedScalar(input);
     throw new TypeError("Expected a target map.");
   }
@@ -165,7 +171,7 @@ function targetMap<T, U>(input: Record<string, T>, convert: (item: T) => U, vali
 }
 
 function targetFields(input: object, keys: string[]) {
-  if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(k => !keys.includes(k)))
+  if (!targetRecord(input) || Object.keys(input).some(k => !keys.includes(k)))
     throw new TypeError(`Expected a target object with only ${keys.join(", ")}.`);
 }
 

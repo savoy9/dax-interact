@@ -1750,6 +1750,17 @@ impl Plan {
         known
     }
 
+    fn projection_input(&self, call: Id) -> Option<Id> {
+        let args = self.ast.args(call);
+        match self.ast.function(call) {
+            "TOPN" => args.get(1).copied(),
+            "CALCULATETABLE" | "FILTER" | "DISTINCT" | "ADDCOLUMNS" | "SELECTCOLUMNS"
+            | "SUMMARIZE" => args.first().copied(),
+            "ADDMISSINGITEMS" => args.into_iter().find(|&a| self.is_missing_items_source(a)),
+            _ => None,
+        }
+    }
+
     fn projection_lineage(&self, mut input: Id) -> Vec<Id> {
         let mut seen = HashSet::new();
         let mut calls = vec![];
@@ -1764,23 +1775,10 @@ impl Plan {
             }
             let args = self.ast.args(input);
             match self.ast.function(input) {
-                "TOPN" if args.len() >= 2 => input = args[1],
                 "VALUES" | "DISTINCT" if matches!(args.as_slice(), [arg] if self.qualified(*arg).is_some()) =>
                 {
                     calls.push(input);
                     break;
-                }
-                "CALCULATETABLE" | "FILTER" | "DISTINCT" if !args.is_empty() => input = args[0],
-                "ADDMISSINGITEMS" => {
-                    let Some(source) = args.into_iter().find(|&a| self.is_missing_items_source(a))
-                    else {
-                        break;
-                    };
-                    input = source;
-                }
-                "ADDCOLUMNS" | "SELECTCOLUMNS" if !args.is_empty() => {
-                    calls.push(input);
-                    input = args[0];
                 }
                 "NATURALLEFTOUTERJOIN" | "NATURALINNERJOIN" | "GENERATE" | "GENERATEALL"
                     if args.len() == 2 =>
@@ -1793,7 +1791,15 @@ impl Plan {
                     calls.push(input);
                     break;
                 }
-                _ => break,
+                kind => {
+                    let Some(source) = self.projection_input(input) else {
+                        break;
+                    };
+                    if matches!(kind, "ADDCOLUMNS" | "SELECTCOLUMNS") {
+                        calls.push(input);
+                    }
+                    input = source;
+                }
             }
         }
         calls

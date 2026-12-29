@@ -28,6 +28,9 @@ test("target routing survives SDK projection, prepared caching and clears withou
   config.targets.map[0].discriminators.__slot = "map";
   assert.equal((await client.rewrite(dax, { config, ...targeted })).dax, result.dax);
   for (const invalid of [
+    { config, targets: new Map([["map", request]]) },
+    { config, targets: { map: new Map([["filters", request.filters]]) } },
+    { config: { targets: new Map(Object.entries(config.targets)) } },
     targeted, { config, targets: { unknown: {} } }, { config, targets: { map: { filter: request.filters } } },
     { config, targets: { map: { filters: null } } }, { config, targets: { map: { highlights: request.filters, highlightOutputs: [{ name: "Value" }] } } },
     { config: { targets: { map: [{ tableVar: "Missing" }] } } },

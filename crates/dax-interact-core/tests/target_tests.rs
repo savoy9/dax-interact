@@ -70,6 +70,17 @@ fn ownership_is_exclusive_but_shared_evaluations_only_conflict_at_rewrite() {
         "{together}"
     );
     assert_eq!(together["dax"], run_rewrite(RANKED, &filter, None)["dax"]);
+    let mut variant = filter.clone();
+    variant["filters"][0]["column"] = json!({"table":"ACCOUNT","column":"account type"});
+    let compatible =
+        run_rewrite_prepared(handle, &json!({"targets":{"title":filter,"rows":variant}}));
+    assert_eq!(compatible["status"], together["status"], "{compatible}");
+    assert_eq!(compatible["appliedStrategy"]["injectedSites"], 2);
+    variant["filters"][0]["values"] = json!(["KEY ACCOUNT"]);
+    refused(
+        &run_rewrite_prepared(handle, &json!({"targets":{"title":filter,"rows":variant}})),
+        "conflicting",
+    );
     for selectors in [json!([both]), json!([header, body])] {
         let result = run_rewrite(
             RANKED,
@@ -336,4 +347,70 @@ VAR SalesCards = ROW("Sales", [Amount]) EVALUATE CROSSJOIN(OrderCards, SalesCard
         "{out}"
     );
     assert!(out.ends_with("CROSSJOIN(OrderCards, SalesCards)"));
+}
+
+#[test]
+fn target_order_preserves_the_result_and_cursor() {
+    let dax = r#"EVALUATE UNION(ROW("Panel","a","V",[Net sales EUR]), ROW("Panel","b","V",[Invoiced EUR])) ORDER BY [Panel]"#;
+    let config = json!({"targets":{"a":[{"discriminators":{"Panel":"a"}}],"b":[{"discriminators":{"Panel":"b"}}]}});
+    let selection = |value| json!({"filters":[{"kind":"set","column":account_type_field(),"values":[value,"Other"]}]});
+    let first = success(
+        dax,
+        &json!({"config":config,"targets":{"a":selection("A"),"b":selection("B")}}),
+        None,
+    );
+    let mut reverse = json!({"config":config,"targets":{"b":selection("B"),"a":selection("A")}});
+    let again = success(dax, &reverse, None);
+    assert_eq!(first["dax"], again["dax"]);
+    assert_eq!(first["stateHash"], again["stateHash"]);
+    reverse["startAt"] = json!({"values":["b"],"stateHash":first["stateHash"]});
+    let page = success(dax, &reverse, None);
+    assert!(page["dax"].as_str().unwrap().contains("START AT"), "{page}");
+}
+
+#[test]
+fn literal_selectors_follow_forwarded_aliases_and_wrapped_cards() {
+    let request = json!({"config":{"targets":{"a":[{"discriminators":{"Panel":"a"}}]}},"targets":{"a":account_request()}});
+    for dax in [
+        r#"EVALUATE UNION(ROW("Panel","a","V",[Net sales EUR]), SELECTCOLUMNS(ROW("Tag","a","Value",[Invoiced EUR]),"Panel",[Tag],"V",[Value]))"#,
+        r#"EVALUATE CROSSJOIN(ROW("Other",[Net sales EUR]), CALCULATETABLE(ROW("Panel","a","Value",[Invoiced EUR]), TREATAS({1},'Account'[Key])))"#,
+    ] {
+        let result = success(dax, &request, None);
+        assert_eq!(
+            result["appliedStrategy"]["injectedSites"],
+            if dax.contains("UNION") { 2 } else { 1 },
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn show_all_target_follows_the_row_supplier_not_the_filter_input() {
+    let dax = r#"DEFINE VAR CoreRows = SUMMARIZECOLUMNS('Account'[Key], "Sales", [Net sales EUR])
+    VAR AllRows = ADDMISSINGITEMS('Account'[Key], CoreRows, 'Account'[Key])
+    EVALUATE UNION(SELECTCOLUMNS(AllRows, "V", [Sales]), ROW("V", [Invoiced EUR]))"#;
+    let run = |name| {
+        success(
+            dax,
+            &json!({"config":{"targets":{"chart":[{"tableVar":name}]}},"targets":{"chart":account_request()}}),
+            None,
+        )
+    };
+    assert_eq!(run("CoreRows")["dax"], run("AllRows")["dax"]);
+}
+
+#[test]
+fn a_ranked_enumeration_is_required_only_for_participating_consumers() {
+    let dax = r#"EVALUATE UNION(
+        SELECTCOLUMNS(TOPN(1, SELECTCOLUMNS(FILTER(ALL('Account'[Key]), 'Account'[Key] > 0),
+            "K", 'Account'[Key]), [K], ASC), "Panel", "keys", "X", [K]),
+        ROW("Panel", "sales", "X", [Net sales EUR]))"#;
+    let request = json!({"config":{"targets":{"sales":[{"discriminators":{"Panel":"sales"}}]}},
+        "targets":{"sales":{"filters":[{"kind":"set","column":{"table":"Account","column":"Key"},"values":[2]}]}}});
+    let result = success(dax, &request, None);
+    let out = result["dax"].as_str().unwrap();
+    assert!(
+        out.contains("FILTER(ALL('Account'[Key])") && out.contains("CALCULATETABLE(ROW("),
+        "{out}"
+    );
 }

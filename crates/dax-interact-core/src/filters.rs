@@ -12,6 +12,27 @@ pub struct Filter {
 }
 
 impl Filter {
+    // Model identifiers are case insensitive. Selection values, including
+    // strings containing DAX-looking text, must retain their exact spelling.
+    pub(crate) fn context_key(&self) -> String {
+        let expression = &self.expression;
+        let mut result = String::with_capacity(expression.len());
+        let mut start = 0;
+        for token in dax_core::parse(expression, Default::default())
+            .tokens
+            .iter()
+        {
+            let text = token.span.text(expression);
+            if text.starts_with(['\'', '[']) {
+                result.push_str(&expression[start..token.span.start as usize]);
+                result.push_str(&key(text));
+                start = token.span.end() as usize;
+            }
+        }
+        result.push_str(&expression[start..]);
+        result
+    }
+
     pub fn mode(&self) -> &str {
         mode(&self.predicate)
     }

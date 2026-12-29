@@ -169,6 +169,13 @@ impl<'a, 'b> Writer<'a, 'b> {
             &plan.sites
         };
         let mut applications = Applications::new();
+        // A bound global predicate may have been consumed at just one site.
+        // Only compare the remaining global filters with the target contexts.
+        let global_context: HashSet<_> = filters
+            .iter()
+            .filter(|g| !targeted.is_empty() && g.mode() == "keepFilters")
+            .map(Filter::context_key)
+            .collect();
         for (filter, scope, highlight) in filters
             .iter()
             .map(|f| (f, None, false))
@@ -210,12 +217,7 @@ impl<'a, 'b> Writer<'a, 'b> {
                 .filter(|s| !inside_reset(s.node) || fields.len() > 1 && s.kind == "CALCULATETABLE")
                 .collect();
             if let Some(scope) = scope {
-                // Only unbound global filters reach all sites. A parameter may
-                // have consumed the same predicate for a different evaluation.
-                if filters
-                    .iter()
-                    .any(|g| g.mode() == "keepFilters" && g.expression == filter.expression)
-                {
+                if !global_context.is_empty() && global_context.contains(&filter.context_key()) {
                     continue;
                 }
                 if let Err(error) = plan.restrict_sites(scope, &mut targets) {
@@ -295,7 +297,9 @@ impl<'a, 'b> Writer<'a, 'b> {
             if targets.is_empty()
                 || !forced
                     && (sites.iter().any(|s| {
-                        s.enumerated_key.is_some() && !targets.iter().any(|t| s.node == t.node)
+                        s.enumerated_key.is_some()
+                            && scope.is_none_or(|t| plan.target_includes(t, s.node))
+                            && !targets.iter().any(|t| s.node == t.node)
                     }) || list(&plan.analysis["diagnostics"])
                         .iter()
                         .any(|d| d["code"] == AMBIGUOUS))

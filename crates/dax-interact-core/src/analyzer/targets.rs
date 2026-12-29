@@ -80,25 +80,12 @@ impl Plan {
         }
         let columns = selector["discriminators"].as_object().unwrap();
         for &consumer in self.packet_sites.keys() {
-            let output = self.resolve_input(consumer);
-            if !matches!(
-                self.ast.function(output),
-                "SELECTCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "ADDCOLUMNS"
-            ) {
-                continue;
-            }
-            let projections = self.ast.projections(output);
             let mut matched = true;
             for (name, expected) in columns {
-                let mut found = projections.iter().filter(|p| eq(&p.alias, name));
-                let Some(p) = found.next() else {
-                    matched = false;
-                    break;
-                };
-                if found.next().is_some() {
-                    return Err((output, format!("Ambiguous discriminator '{name}'.")));
-                }
-                if !self.matches_literal(p.expression, expected) {
+                if !self
+                    .discriminator(consumer, name)?
+                    .is_some_and(|expr| self.matches_literal(expr, expected))
+                {
                     matched = false;
                     break;
                 }
@@ -108,6 +95,56 @@ impl Plan {
             }
         }
         Ok(matches)
+    }
+
+    fn discriminator<'a>(
+        &'a self,
+        mut input: Id,
+        mut name: &'a str,
+    ) -> Result<Option<Id>, (Id, String)> {
+        let ast = &self.ast;
+        loop {
+            input = self.resolve_input(input);
+            let kind = ast.function(input);
+            if kind == "CROSSJOIN" {
+                let mut origin = None;
+                for side in ast.args(input) {
+                    if let Some(expr) = self.discriminator(side, name)?
+                        && origin.replace(expr).is_some()
+                    {
+                        return Err((input, format!("Ambiguous discriminator '{name}'.")));
+                    }
+                }
+                return Ok(origin);
+            }
+            if matches!(
+                kind,
+                "SELECTCOLUMNS" | "ADDCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "SUMMARIZE"
+            ) {
+                let mut found = ast
+                    .projections(input)
+                    .into_iter()
+                    .filter(|p| eq(&p.alias, name));
+                if let Some(p) = found.next() {
+                    if found.next().is_some() {
+                        return Err((input, format!("Ambiguous discriminator '{name}'.")));
+                    }
+                    let expr = ast.unwrap(p.expression);
+                    if !matches!(kind, "SELECTCOLUMNS" | "ADDCOLUMNS")
+                        || ast.kind(expr) != BracketedName
+                    {
+                        return Ok(Some(expr));
+                    }
+                    name = ast.name(expr);
+                } else if kind != "ADDCOLUMNS" {
+                    return Ok(None);
+                }
+            }
+            let Some(source) = self.projection_input(input) else {
+                return Ok(None);
+            };
+            input = source;
+        }
     }
 
     // Only the table argument supplies rows. A reference inside a scalar
@@ -125,12 +162,7 @@ impl Plan {
             {
                 input = ret;
             } else {
-                let index = match self.ast.function(input) {
-                    "TOPN" => 1,
-                    "SELECTCOLUMNS" | "ADDCOLUMNS" | "CALCULATETABLE" | "FILTER" | "SUMMARIZE" => 0,
-                    _ => return false,
-                };
-                let Some(&next) = self.ast.args(input).get(index) else {
+                let Some(next) = self.projection_input(input) else {
                     return false;
                 };
                 input = next;
@@ -186,13 +218,19 @@ impl Plan {
                         "Target '{id}' requires additive, unbound filters."
                     )));
                 }
-                let entry =
-                    scoped
-                        .entry(filter.expression.clone())
-                        .or_insert_with(|| TargetFilter {
-                            filter,
-                            consumers: indexmap::IndexSet::new(),
-                        });
+                let entry = match scoped.entry(filter.context_key()) {
+                    indexmap::map::Entry::Vacant(slot) => slot.insert(TargetFilter {
+                        filter,
+                        consumers: indexmap::IndexSet::new(),
+                    }),
+                    indexmap::map::Entry::Occupied(slot) => {
+                        let entry = slot.into_mut();
+                        if filter.expression < entry.filter.expression {
+                            entry.filter = filter;
+                        }
+                        entry
+                    }
+                };
                 for (&consumer, owner) in &self.target_owners {
                     if owner == id {
                         entry.consumers.insert(consumer);
@@ -200,7 +238,15 @@ impl Plan {
                 }
             }
         }
+        scoped.sort_unstable_by(|a, _, b, _| a.encode_utf16().cmp(b.encode_utf16()));
         Ok(scoped.into_values().collect())
+    }
+
+    pub(crate) fn target_includes(&self, scope: &TargetFilter, node: Id) -> bool {
+        scope
+            .consumers
+            .iter()
+            .any(|id| self.packet_sites[id].contains(&node))
     }
 
     pub(crate) fn restrict_sites(
@@ -208,12 +254,7 @@ impl Plan {
         scope: &TargetFilter,
         sites: &mut Vec<&Site>,
     ) -> Result<(), Refusal> {
-        let selected: HashSet<_> = scope
-            .consumers
-            .iter()
-            .flat_map(|id| self.packet_sites[id].iter().copied())
-            .collect();
-        sites.retain(|s| selected.contains(&s.node));
+        sites.retain(|s| self.target_includes(scope, s.node));
         let mut covered = HashSet::new();
         for (consumer, nodes) in &self.packet_sites {
             if let Some(site) = sites.iter().find(|s| nodes.contains(&s.node)) {
