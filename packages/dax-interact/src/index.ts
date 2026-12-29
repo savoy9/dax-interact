@@ -1,6 +1,9 @@
 export * from "./contracts.js";
 export * from "./fabric.js";
-export * from "./highlights.js";
+export {
+  normalizeHighlightResult, type HighlightOptions, type HighlightResult, type HighlightTable,
+  type SelectedHighlightOptions, type SelectedHighlightResult,
+} from "./highlights.js";
 export * from "./runtime.js";
 
 import type { CheckResult, InteractiveQuery } from "./contracts.js";
