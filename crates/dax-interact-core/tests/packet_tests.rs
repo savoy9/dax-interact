@@ -123,19 +123,46 @@ fn ranked_projection_reads_the_selection_before_topn() {
 
 #[test]
 fn bound_card_and_sibling_receive_the_same_syntax_only_filter() {
-    let dax = r#"DEFINE
-    VAR CardRows = CALCULATETABLE(ROW("S", 'Sales'[Amount]), TREATAS({2011}, 'Dates'[Year]))
-    EVALUATE UNION(SELECTCOLUMNS(CardRows, "X", [S]), ROW("X", [Amount]))"#;
-    let result = run_rewrite(dax, &account_request(), None);
+    for input in ["CardRows", "TOPN(1, CardRows, [S], DESC)"] {
+        let dax = format!(
+            r#"DEFINE
+    VAR CardRows = CALCULATETABLE(ROW("S", 'Sales'[Amount]), TREATAS({{2011}}, 'Dates'[Year]))
+    EVALUATE UNION(SELECTCOLUMNS({input}, "X", [S]), ROW("X", [Amount]))"#
+        );
+        let result = run_rewrite(&dax, &account_request(), None);
+        let out = result["dax"].as_str().unwrap();
+        assert!(
+            out.contains("'Dates'[Year]), KEEPFILTERS(__ix_f1))"),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"CALCULATETABLE(ROW("X", [Amount]), KEEPFILTERS(__ix_f1))"#),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn ranked_packet_intersects_selected_keys_before_enumeration() {
+    let dax = r#"EVALUATE UNION(
+        SELECTCOLUMNS(TOPN(1, SELECTCOLUMNS(FILTER(ALL('Account'[Key]), 'Account'[Key] > 0),
+            "K", 'Account'[Key]), [K], ASC), "X", [K]),
+        ROW("X", [Net sales EUR]))"#;
+    let request = json!({"filters":[{"kind":"set","column":{"table":"Account","column":"Key"},"values":[2]}]});
+    let result = success(dax, &request, None);
     let out = result["dax"].as_str().unwrap();
     assert!(
-        out.contains("'Dates'[Year]), KEEPFILTERS(__ix_f1))"),
+        out.contains("FILTER(INTERSECT(ALL('Account'[Key]), __ix_f1)"),
         "{out}"
     );
     assert!(
-        out.contains(r#"CALCULATETABLE(ROW("X", [Amount]), KEEPFILTERS(__ix_f1))"#),
+        out.contains(r#"CALCULATETABLE(ROW("X", [Net sales EUR]), KEEPFILTERS(__ix_f1))"#),
         "{out}"
     );
+    let unsupported = dax.replace("'Account'[Key] > 0", "TRUE()");
+    let result = run_rewrite(&unsupported, &request, Some(&schema_value()));
+    assert_eq!(result["status"], "refused", "{result}");
+    assert!(result["dax"].is_null());
 }
 
 #[test]

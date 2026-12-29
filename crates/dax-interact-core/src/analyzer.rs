@@ -3135,8 +3135,9 @@ impl Plan {
             "SELECTCOLUMNS" => {
                 self.mark_grain(args[0], Some(e));
                 self.register_output(e, output);
-                if output
-                    && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
+                if (self.filter_only_packet && materialized
+                    || output
+                        && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement))
                     && let Some(site) = self.projected_enumeration(e, forced)
                 {
                     self.sites.push(site);
@@ -3252,7 +3253,9 @@ impl Plan {
                     self.visit_table_dependencies(arg, true, false);
                 }
             }
-            "ALL" | "ALLNOBLANKROW" if materialized => {}
+            // A packet's ranked keys need a proven intersection, not a
+            // context wrapper that ALL would discard before ranking.
+            "ALL" | "ALLNOBLANKROW" if materialized && !self.filter_only_packet => {}
             "ROW" | "VALUES" | "CALENDARAUTO" | "DATATABLE" => {}
             _ if !forced => {
                 self.ambiguous(e);

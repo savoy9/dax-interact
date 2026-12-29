@@ -47,10 +47,6 @@ impl Plan {
             if self.ast.function(source) == "SELECTCOLUMNS" {
                 self.sites
                     .push(Site::new(source, "table", true, self.tables(source), false));
-            } else if self.ast.function(source) == "CALCULATETABLE"
-                && self.card_projection(source).is_some()
-            {
-                self.visit_cards(&[source]);
             } else {
                 if self.ast.function(source) == "TOPN" {
                     self.mark_materialized_input(source);
@@ -63,12 +59,18 @@ impl Plan {
         // filter context (e.g. a SELECTEDVALUE caption without a grouping key).
         for i in 0..self.sites.len() {
             let site = &self.sites[i];
-            if !site.evaluates && matches!(site.kind.as_str(), "SUMMARIZECOLUMNS" | "ROW") {
-                let columns = self.ast.projections(site.node);
-                self.sites[i].evaluates = columns
-                    .iter()
-                    .any(|p| self.model.schema.is_null() || self.reads(p.expression));
+            if site.evaluates {
+                continue;
             }
+            let projection = match site.kind.as_str() {
+                "SUMMARIZECOLUMNS" | "ROW" => site.node,
+                "CALCULATETABLE" if let Some(row) = self.card_projection(site.node) => row,
+                _ => continue,
+            };
+            let columns = self.ast.projections(projection);
+            self.sites[i].evaluates = columns
+                .iter()
+                .any(|p| self.model.schema.is_null() || self.reads(p.expression));
         }
     }
 
