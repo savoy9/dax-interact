@@ -488,11 +488,27 @@ impl Plan {
     }
 
     pub(super) fn packet_output_names(&self, branch: Id) -> Vec<String> {
-        self.shape(branch, 0, &mut HashMap::new())
+        let shape = self.shape(branch, 0, &mut HashMap::new());
+        if !shape.complete {
+            return vec![];
+        }
+        shape
             .columns
             .iter()
             .map(|column| key(column.name))
             .collect()
+    }
+
+    pub(super) fn packet_group_key(&self, input: Id, id: Id) -> bool {
+        let Some((table, name)) = self.qualified(id) else {
+            return false;
+        };
+        self.shape(input, 0, &mut HashMap::new())
+            .columns
+            .iter()
+            .any(|c| {
+                c.role == "groupingKey" && c.table.is_some_and(|t| eq(t, table)) && eq(c.name, name)
+            })
     }
 
     fn shape<'a>(

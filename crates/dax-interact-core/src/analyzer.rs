@@ -406,6 +406,9 @@ impl Plan {
                 }
             }
             for v in self.variables.values().copied().collect::<Vec<_>>() {
+                if self.filter_only_packet && self.ast.total_var_uses(v.declaration) == 0 {
+                    continue;
+                }
                 self.register_scalar(
                     v,
                     self.state
@@ -2917,6 +2920,9 @@ impl Plan {
                 return;
             }
             "TOPN" if args.len() >= 2 => {
+                if self.filter_only_packet {
+                    self.mark_materialized_input(e);
+                }
                 self.visit_top_count(e, args[0], forced);
                 if track_top {
                     self.track_top(e, output);
@@ -3146,11 +3152,12 @@ impl Plan {
                 self.visit(args[0], false, "", track_top);
                 let evaluates = self.evaluates(e);
                 if evaluates
-                    || self
-                        .ast
-                        .projections(e)
-                        .iter()
-                        .any(|p| self.reads(p.expression))
+                    || self.ast.projections(e).iter().any(|p| {
+                        self.reads(p.expression)
+                            || self.filter_only_packet
+                                && materialized
+                                && self.packet_reads_measure(args[0], p.expression)
+                    })
                 {
                     if !evaluates && !forced {
                         self.state.context_projections.insert(e);

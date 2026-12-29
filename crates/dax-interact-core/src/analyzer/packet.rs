@@ -48,9 +48,6 @@ impl Plan {
                 self.sites
                     .push(Site::new(source, "table", true, self.tables(source), false));
             } else {
-                if self.ast.function(source) == "TOPN" {
-                    self.mark_materialized_input(source);
-                }
                 self.visit(source, false, "", true);
             }
         }
@@ -68,9 +65,9 @@ impl Plan {
                 _ => continue,
             };
             let columns = self.ast.projections(projection);
-            self.sites[i].evaluates = columns
-                .iter()
-                .any(|p| self.model.schema.is_null() || self.reads(p.expression));
+            self.sites[i].evaluates = !self.literal_row(projection)
+                && (self.model.schema.is_null()
+                    || columns.iter().any(|p| self.reads(p.expression)));
         }
     }
 
@@ -82,56 +79,66 @@ impl Plan {
             return Err((union, "Cannot infer the inputs of this UNION."));
         }
         let mut sources = Vec::new();
-        let names = self.packet_output_names(branches[0]);
+        let mut names = HashSet::new();
+        let mut width = None;
         for &branch in branches {
             let call = self.resolve_input(branch);
             let kind = ast.function(call);
             let columns = ast.projections(call);
-            if self.omitted(call)
-                || columns.is_empty()
-                || !matches!(kind, "SELECTCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS")
-            {
+            if self.omitted(call) || !matches!(kind, "SELECTCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS") {
                 return Err((
                     branch,
                     "Cannot identify this UNION branch's projected evaluations.",
                 ));
             }
-            let width = if kind == "SUMMARIZECOLUMNS" {
-                self.packet_output_names(call).len()
-            } else {
-                columns.len()
-            };
-            if width != names.len() {
+            let projected = self.packet_output_names(call);
+            if projected.is_empty() || *width.get_or_insert(projected.len()) != projected.len() {
                 return Err((branch, "UNION branches have different projected widths."));
             }
+            names.extend(projected);
             if kind != "SELECTCOLUMNS" {
-                if kind != "ROW" || !columns.iter().all(|p| self.packet_constant(p.expression)) {
+                if !self.literal_row(call) {
                     sources.push(call);
                 }
                 continue;
             }
             let args = ast.args(call);
-            if args.len() != 1 + 2 * columns.len() {
+            if Some(columns.len()) != width {
                 return Err((
                     call,
                     "Cannot establish this UNION projection's input columns.",
                 ));
             }
-            let input = self.resolve_input(args[0]);
+            let projected_input = self.resolve_input(args[0]);
+            let mut input = projected_input;
+            // A projection that only forwards materialized fields doesn't
+            // supply their context. Continue through it to the real source.
+            while ast.function(input) == "SELECTCOLUMNS" {
+                let projections = ast.projections(input);
+                let Some(&source) = ast.args(input).first() else {
+                    return Err((input, "Missing intermediate UNION projection input."));
+                };
+                let parent = self.resolve_input(source);
+                if projections.is_empty()
+                    || projections.len() != self.packet_output_names(input).len()
+                    || projections
+                        .iter()
+                        .any(|p| !self.packet_read(parent, p.expression))
+                {
+                    return Err((input, "Cannot trace this intermediate UNION projection."));
+                }
+                input = parent;
+            }
             // A literal row supplies labels, not measures. Only its consuming
             // projections can see context; leave the shared VAR untouched.
-            if ast.function(input) == "ROW"
-                && ast
-                    .projections(input)
-                    .iter()
-                    .all(|p| self.packet_constant(p.expression))
-            {
+            if self.literal_row(input) {
                 if columns
                     .iter()
-                    .any(|p| !self.packet_read(input, p.expression))
+                    .any(|p| !self.packet_read(projected_input, p.expression))
                 {
                     if !columns.iter().all(|p| {
-                        self.packet_read(input, p.expression) || self.packet_measure(p.expression)
+                        self.packet_read(projected_input, p.expression)
+                            || self.packet_measure(p.expression)
                     }) {
                         return Err((
                             call,
@@ -172,7 +179,7 @@ impl Plan {
             for col in &columns {
                 let value = col.expression;
                 if let Some(counted) = self.count_input(value) {
-                    if !self.packet_body(branches, call, &columns, counted) {
+                    if !self.packet_body(branches, call, counted) {
                         return Err((
                             counted,
                             "This header does not count a matching UNION body in the same context.",
@@ -185,7 +192,7 @@ impl Plan {
                     && self.packet_read(table, member)
                 {
                     sources.push(self.resolve_input(table));
-                } else if !self.packet_read(input, value) {
+                } else if !self.packet_read(projected_input, value) {
                     return Err((
                         value,
                         "Cannot resolve this UNION projection against its materialized input.",
@@ -193,6 +200,8 @@ impl Plan {
                 }
             }
         }
+        // Keep authored ordering intact. Branch labels establish references,
+        // not the output schema (which remains the first operand's).
         for item in self.order_items() {
             if !ast.expr(item).is_some_and(|e| {
                 ast.kind(e) == BracketedName
@@ -203,19 +212,17 @@ impl Plan {
             }
         }
         let live: HashSet<_> = self.live_nodes(vec![union]).collect();
+        if let Some(use_id) = self.unplaced_measure_input(&live) {
+            return Err((use_id, "A query measure reads a materialized UNION input."));
+        }
         for var in self.active_dependencies(union) {
-            if !self.is_table(var.expression) {
+            if !self.is_table(var.expression)
+                || self.literal_row(self.resolve_input(var.expression))
+            {
                 continue;
             }
-            if ast.total_var_uses(var.declaration) != ast.var_uses(var.declaration).len() {
-                return Err((
-                    var.declaration,
-                    "A definition also consumes this UNION input.",
-                ));
-            }
-            if let Some(&other) = ast
-                .var_uses(var.declaration)
-                .iter()
+            if let Some(other) = ast
+                .all_var_uses(var.declaration)
                 .find(|id| !live.contains(id))
             {
                 return Err((
@@ -225,6 +232,78 @@ impl Plan {
             }
         }
         Ok(sources)
+    }
+
+    // A filter around a measure cannot reevaluate a query VAR captured by
+    // its definition. Follow only referenced measures, in either DEFINE order.
+    fn unplaced_measure_input(&self, live: &HashSet<Id>) -> Option<Id> {
+        let ast = &self.ast;
+        let define = ast.child(ast.root(), DefineSection)?;
+        let mut measures = HashMap::new();
+        for id in ast.children(define) {
+            if ast.kind(id) == MeasureDefinition
+                && let Some((_, name)) = self.qualified(*ast.children(id).first()?)
+            {
+                measures.insert(key(name), ast.expr(id)?);
+            }
+        }
+        if measures.is_empty() {
+            return None;
+        }
+        let references: HashMap<_, _> = self
+            .variables
+            .values()
+            .flat_map(|var| {
+                ast.all_var_uses(var.declaration)
+                    .map(move |id| (id, var.expression))
+            })
+            .collect();
+        let mut pending: Vec<_> = live.iter().copied().collect();
+        pending.sort_unstable();
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            if !live.contains(&id) && ast.kind(id) == IdentifierName {
+                if let Some(&expr) = references.get(&id) {
+                    if self.is_table(expr) && !self.literal_row(self.resolve_input(expr)) {
+                        return Some(id);
+                    }
+                    pending.extend(self.live_nodes(vec![expr]));
+                } else if let Some(expr) = ast.var_declaration(id).and_then(|local| ast.expr(local))
+                {
+                    pending.extend(self.live_nodes(vec![expr]));
+                }
+            }
+            let name = match self.qualified(id) {
+                Some((_, name)) => name,
+                None if ast.is_unqualified_member(id) => ast.name(id),
+                _ => continue,
+            };
+            if let Some(expr) = measures.remove(&key(name)) {
+                pending.extend(self.live_nodes(vec![expr]));
+            }
+        }
+        None
+    }
+
+    fn literal_row(&self, input: Id) -> bool {
+        self.ast.function(input) == "ROW"
+            && self
+                .ast
+                .projections(input)
+                .iter()
+                .all(|p| self.packet_constant(p.expression))
+    }
+
+    pub(super) fn packet_reads_measure(&self, input: Id, expr: Id) -> bool {
+        self.model.schema.is_null()
+            && self.nodes(expr).any(|id| {
+                self.ast.kind(id) == QualifiedName
+                    && !self.card_column_argument(self.consumer_expression(id))
+                    && !self.packet_group_key(input, id)
+            })
     }
 
     fn packet_constant(&self, id: Id) -> bool {
@@ -248,14 +327,7 @@ impl Plan {
                 }
                 self.has_alias(input, ast.name(id), &mut HashSet::new())
             }
-            QualifiedName => self.projection_lineage(input).iter().any(|&call| {
-                ast.function(call) == "SUMMARIZECOLUMNS"
-                    && ast
-                        .args(call)
-                        .into_iter()
-                        .take_while(|&a| !ast.is_label(a))
-                        .any(|a| self.same_column(a, id))
-            }),
+            QualifiedName => self.packet_group_key(input, id),
             CallExpression if matches!(ast.function(id), "IF" | "FORMAT" | "ISBLANK") => {
                 !self.omitted(id)
                     && ast
@@ -267,7 +339,7 @@ impl Plan {
         }
     }
 
-    fn packet_body(&self, branches: &[Id], call: Id, header: &[Projection], counted: Id) -> bool {
+    fn packet_body(&self, branches: &[Id], call: Id, counted: Id) -> bool {
         let ast = &self.ast;
         let title = self.resolve_input(ast.args(call)[0]);
         let table = self.resolve_input(counted);
@@ -279,16 +351,18 @@ impl Plan {
         {
             return false;
         }
-        let filters = |call| {
-            ast.args(call)
-                .into_iter()
-                .take_while(|&a| !ast.is_label(a))
-                .filter(|&a| !ast.is_grouping_column(a))
-                .map(|a| self.resolve_input(a))
-                .collect::<Vec<_>>()
+        let Some(filters) = self.packet_filters(title) else {
+            return false;
         };
         if !self.projection_lineage(table).iter().any(|&summary| {
-            ast.function(summary) == "SUMMARIZECOLUMNS" && filters(summary) == filters(title)
+            ast.function(summary) == "SUMMARIZECOLUMNS"
+                && self.packet_filters(summary).is_some_and(|other| {
+                    filters.len() == other.len()
+                        && filters
+                            .iter()
+                            .zip(other)
+                            .all(|(&a, b)| a == b || self.same_literal_period(a, b))
+                })
         }) {
             return false;
         }
@@ -300,14 +374,63 @@ impl Plan {
                     .args(body)
                     .first()
                     .is_some_and(|&input| self.resolve_input(input) == table)
-                && header.iter().zip(ast.projections(body)).all(|(h, b)| {
-                    self.count_input(b.expression).is_none()
-                        && eq(&h.alias, &b.alias)
-                        && (!ast.is_label(h.expression)
-                            || !ast.is_label(b.expression)
-                            || ast.name(h.expression) == ast.name(b.expression))
-                })
+                && ast
+                    .projections(body)
+                    .iter()
+                    .all(|b| self.count_input(b.expression).is_none())
         })
+    }
+
+    fn packet_filters(&self, summary: Id) -> Option<Vec<Id>> {
+        let ast = &self.ast;
+        let mut filters = vec![];
+        for arg in ast
+            .args(summary)
+            .into_iter()
+            .take_while(|&a| !ast.is_label(a))
+        {
+            let arg = ast.unwrap(arg);
+            match ast.function(arg) {
+                "ROLLUPADDISSUBTOTAL" | "ROLLUPISSUBTOTAL" => {
+                    // A grand-total or level filter changes the counted context.
+                    let args = ast.args(arg);
+                    let (groups, rest) = args.as_chunks::<2>();
+                    if !rest.is_empty()
+                        || groups.iter().any(|&[group, flag]| {
+                            !ast.is_label(flag)
+                                || !ast
+                                    .grouping_keys(group)
+                                    .iter()
+                                    .all(|&k| ast.is_grouping_column(k))
+                        })
+                    {
+                        return None;
+                    }
+                }
+                "ROLLUPGROUP" | "ROLLUP" => {}
+                _ if ast.is_grouping_column(arg) => {}
+                _ => filters.push(self.resolve_input(arg)),
+            }
+        }
+        Some(filters)
+    }
+
+    fn same_literal_period(&self, a: Id, b: Id) -> bool {
+        let ast = &self.ast;
+        let period = |call| {
+            let [values, column] = ast.args(call)[..] else {
+                return None;
+            };
+            (ast.function(call) == "TREATAS"
+                && !self.omitted(call)
+                && ast.kind(values) == TableConstructorExpression
+                && ast
+                    .children(values)
+                    .iter()
+                    .all(|&v| ast.kind(v) == LiteralExpression))
+            .then_some((ast.text(values), column))
+        };
+        matches!((period(a), period(b)), (Some((x, c)), Some((y, d))) if x == y && self.same_column(c,d))
     }
 
     // FILTER reads a materialized alias. The window measure is evaluated in

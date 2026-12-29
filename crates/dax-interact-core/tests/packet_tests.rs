@@ -119,6 +119,96 @@ fn ranked_projection_reads_the_selection_before_topn() {
         out.contains(r#"CALCULATETABLE(ROW("X", [Net sales EUR])"#),
         "{out}"
     );
+    let wrapped = dax.replace(
+        "SELECTCOLUMNS(Winner,",
+        "SELECTCOLUMNS(CALCULATETABLE(Winner),",
+    );
+    let result = success(&wrapped, &account_request(), None);
+    let out = result["dax"].as_str().unwrap();
+    assert!(
+        out.contains("VAR Candidates = CALCULATETABLE(SELECTCOLUMNS("),
+        "{out}"
+    );
+}
+
+#[test]
+fn syntax_only_ranked_projection_evaluates_qualified_measures_at_the_definition() {
+    let dax = r#"DEFINE
+    VAR Candidates = SELECTCOLUMNS(ROW("K", 1), "V", 'Sales'[Amount])
+    VAR Winner = TOPN(1, Candidates, [V], DESC)
+    EVALUATE UNION(SELECTCOLUMNS(Winner, "X", [V]), ROW("X", [Amount]))"#;
+    let result = run_rewrite(dax, &account_request(), None);
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains(r#"VAR Candidates = CALCULATETABLE(SELECTCOLUMNS(ROW("K", 1), "V", 'Sales'[Amount]), KEEPFILTERS(__ix_f1))"#), "{out}");
+}
+
+#[test]
+fn live_measure_cannot_hide_a_materialized_query_table() {
+    for definitions in [
+        "VAR KeysSeen = VALUES('Account'[Key]) MEASURE 'Account'[N] = COUNTROWS(KeysSeen)",
+        "MEASURE 'Account'[N] = COUNTROWS(KeysSeen) VAR KeysSeen = VALUES('Account'[Key])",
+    ] {
+        let dax = format!(
+            r#"DEFINE {definitions}
+        MEASURE 'Account'[Display] = [N] + 1
+        EVALUATE UNION(ROW("X", 'Account'[Display]), ROW("X", [Net sales EUR]))"#
+        );
+        let result = run_rewrite(&dax, &account_request(), None);
+        assert_eq!(result["status"], "refused", "{result}");
+        assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+        assert!(
+            result["diagnostics"].to_string().contains("KeysSeen"),
+            "{result}"
+        );
+        let unused = dax.replace("ROW(\"X\", 'Account'[Display])", "ROW(\"X\", 0)");
+        assert!(run_rewrite(&unused, &account_request(), None)["dax"].is_string());
+    }
+}
+
+#[test]
+fn grouped_keys_and_implicit_aliases_survive_intermediate_projections() {
+    let dax = r#"DEFINE
+    VAR Totals = SUMMARIZECOLUMNS('Account'[Key], "Sales", [Net sales EUR])
+    VAR Ranked = TOPN(1, Totals, [Sales], DESC)
+    VAR Projected = SELECTCOLUMNS(Ranked, "Revenue", [Sales])
+    EVALUATE UNION(SUMMARIZECOLUMNS('Account'[Key]), SELECTCOLUMNS(Projected, [Revenue]), ROW("Key", 0))"#;
+    let result = success(dax, &account_request(), None);
+    let out = result["dax"].as_str().unwrap();
+    assert_eq!(
+        out.matches("SUMMARIZECOLUMNS('Account'[Key], KEEPFILTERS(__ix_f1)")
+            .count(),
+        2,
+        "{out}"
+    );
+    assert!(out.contains(r#"VAR Projected = SELECTCOLUMNS(Ranked, "Revenue", [Sales])"#));
+    assert!(out.contains("SELECTCOLUMNS(Projected, [Revenue])"));
+}
+
+#[test]
+fn counted_rollup_uses_matching_inline_period_and_positional_body() {
+    let dax = r#"DEFINE
+    VAR Totals = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP('Account'[Key]), "Total"), TREATAS({2013}, 'Date'[Year]), "Sales", [Amount])
+    VAR Ranked = TOPN(1, Totals, [Sales], DESC, 'Account'[Key], ASC)
+    EVALUATE UNION(
+        SELECTCOLUMNS(SUMMARIZECOLUMNS(TREATAS({2013}, 'Date'[Year]), "Heading", IGNORE([Caption])), "Kind", "header", "Label", [Heading], "N", COUNTROWS(Ranked)),
+        SELECTCOLUMNS(Ranked, "RowType", "body", "Key", 'Account'[Key], "Revenue", [Sales])
+    )"#;
+    let result = run_rewrite(dax, &account_request(), None);
+    let out = result["dax"].as_str().unwrap_or_else(|| panic!("{result}"));
+    assert_eq!(
+        out.matches("TREATAS({2013}, 'Date'[Year]), KEEPFILTERS(__ix_f1)")
+            .count(),
+        2,
+        "{out}"
+    );
+    for changed in [
+        dax.replacen("{2013}", "{2014}", 1),
+        dax.replace("\"Total\")", "\"Total\", TREATAS({1}, 'Account'[Key]))"),
+    ] {
+        let result = run_rewrite(&changed, &account_request(), None);
+        assert_eq!(result["status"], "refused", "{result}");
+        assert!(result["dax"].is_null());
+    }
 }
 
 #[test]
@@ -193,6 +283,7 @@ fn packet_width_and_order_include_rollup_keys_and_flags() {
 #[test]
 fn shared_literal_inputs_leave_calculations_at_their_consumers() {
     let dax = r#"DEFINE VAR Labels = ROW("Label", "All")
+    VAR Extra = COUNTROWS(Labels)
     EVALUATE UNION(
         SELECTCOLUMNS(Labels, "Name", [Label], "Value", [Net sales EUR]),
         SELECTCOLUMNS(Labels, "Name", [Label], "Value", [Invoiced EUR])
@@ -201,6 +292,7 @@ fn shared_literal_inputs_leave_calculations_at_their_consumers() {
     assert_eq!(result["appliedStrategy"]["injectedSites"], 2, "{result}");
     let out = result["dax"].as_str().unwrap();
     assert!(out.contains(r#"VAR Labels = ROW("Label", "All")"#));
+    assert!(out.contains("VAR Extra = COUNTROWS(Labels)"));
     assert_eq!(
         out.matches("CALCULATETABLE(SELECTCOLUMNS(Labels").count(),
         2
@@ -240,6 +332,10 @@ fn show_all_packet_intersects_the_window_summary_before_adding_missing_keys() {
 // independently selected rows, including a country outside the original TOPN.
 #[test]
 fn header_and_ranked_body_intersect_the_same_selection() {
+    check_ranked_body(PACKET);
+}
+
+fn check_ranked_body(query: &str) {
     let facts = [
         ("Nov", "A", 10),
         ("Nov", "A", 8),
@@ -261,7 +357,7 @@ fn header_and_ranked_body_intersect_the_same_selection() {
         (month, "Dec", ("Empty", 0), vec![]),
     ] {
         let selection = json!({"kind":"set", "column":field, "values":[value]});
-        let result = run_rewrite(PACKET, &json!({"filters":[selection]}), None);
+        let result = run_rewrite(query, &json!({"filters":[selection]}), None);
         assert_eq!("degraded", result["status"], "{result}");
         assert_eq!(2, result["appliedStrategy"]["injectedSites"]);
         let out = result["dax"].as_str().unwrap();
@@ -343,6 +439,35 @@ fn header_and_ranked_body_intersect_the_same_selection() {
 }
 
 #[test]
+fn positional_header_count_does_not_require_identical_slot_or_projection_names() {
+    let selection =
+        json!({"kind":"set","column":{"table":"Geo","column":"Country"},"values":["C"]});
+    for (from, to) in [
+        ("\"map\", \"__part\", 1", "\"other\", \"__part\", 1"),
+        ("\"Name\", BLANK()", "\"Other\", BLANK()"),
+    ] {
+        let query = PACKET.replace(from, to);
+        assert_ne!(query, PACKET);
+        check_ranked_body(&query);
+        let result = run_rewrite(&query, &json!({"filters":[selection]}), None);
+        let expected = query
+            .replace(
+                "DEFINE",
+                "DEFINE\nVAR __ix_f1 = TREATAS({ \"C\" }, 'Geo'[Country])\n",
+            )
+            .replace("PeriodRows, ", "PeriodRows, KEEPFILTERS(__ix_f1), ");
+        assert_eq!(result["dax"], expected, "{result}");
+        let highlight = run_rewrite(
+            &query,
+            &json!({"highlights":[selection], "highlightOutputs":[{"name":"Value"}]}),
+            None,
+        );
+        assert_eq!(highlight["status"], "refused", "{highlight}");
+        assert!(highlight["dax"].is_null() && highlight["highlightDax"].is_null());
+    }
+}
+
+#[test]
 fn matching_slot_does_not_authorize_an_unknown_or_conflicting_consumer() {
     for (from, to) in [
         ("COUNTROWS(Ranked)", "COUNTROWS(Totals)"),
@@ -368,8 +493,6 @@ fn matching_slot_does_not_authorize_an_unknown_or_conflicting_consumer() {
         ),
         ("\"Value\", [Revenue]", "\"Value\", [Amount]"),
         ("[Revenue], 0", "[Amount], 0"),
-        ("\"map\", \"__part\", 1", "\"other\", \"__part\", 1"),
-        ("\"Name\", BLANK()", "\"Other\", BLANK()"),
         ("ORDER BY [__slot]", "ORDER BY COUNTROWS(Ranked)"),
         ("UNION(", "CROSSJOIN("),
     ] {

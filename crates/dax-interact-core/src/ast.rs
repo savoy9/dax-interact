@@ -50,7 +50,7 @@ pub struct Ast {
     functions: HashMap<Id, String>,
     var_declarations: HashMap<Id, Option<Id>>,
     var_uses: HashMap<Id, Vec<Id>>,
-    forward_use_counts: HashMap<Id, usize>,
+    forward_uses: HashMap<Id, Vec<Id>>,
 }
 
 impl Ast {
@@ -60,7 +60,7 @@ impl Ast {
         let mut functions = HashMap::new();
         let mut var_declarations = HashMap::new();
         let mut var_uses: HashMap<Id, Vec<Id>> = HashMap::new();
-        let mut forward_use_counts = HashMap::new();
+        let mut forward_uses: HashMap<Id, Vec<Id>> = HashMap::new();
 
         let spans: Vec<Span> = (0..tree.nodes.len())
             .map(|i| {
@@ -99,7 +99,7 @@ impl Ast {
                         // DEFINE references count in either order, but only completed
                         // declarations can be followed without introducing cycles.
                         if spans[decl_id].end > spans[ref_id].start {
-                            *forward_use_counts.entry(decl_id).or_default() += 1;
+                            forward_uses.entry(decl_id).or_default().push(ref_id);
                             continue;
                         }
                         var_uses.entry(decl_id).or_default().push(ref_id);
@@ -119,7 +119,7 @@ impl Ast {
             functions,
             var_declarations,
             var_uses,
-            forward_use_counts,
+            forward_uses,
             spans,
         }
     }
@@ -171,13 +171,15 @@ impl Ast {
         self.var_uses.get(&declaration).map_or(&[], Vec::as_slice)
     }
 
+    pub fn all_var_uses(&self, declaration: Id) -> impl Iterator<Item = Id> + '_ {
+        self.var_uses(declaration)
+            .iter()
+            .chain(self.forward_uses.get(&declaration).into_iter().flatten())
+            .copied()
+    }
+
     pub fn total_var_uses(&self, declaration: Id) -> usize {
-        self.var_uses(declaration).len()
-            + self
-                .forward_use_counts
-                .get(&declaration)
-                .copied()
-                .unwrap_or(0)
+        self.var_uses(declaration).len() + self.forward_uses.get(&declaration).map_or(0, Vec::len)
     }
 
     pub fn children(&self, i: Id) -> Vec<Id> {
