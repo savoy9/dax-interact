@@ -275,16 +275,18 @@ impl Plan {
         let live = self.live_nodes(vec![consumer]).collect();
         self.measure_input(&live, |expr| {
             let input = self.resolve_input(expr);
-            if self.literal_row(input) || self.packet_constant(input) {
+            // A dependency's site does not cover a measure evaluated by the
+            // captured expression itself. Each captured VAR is checked in turn.
+            if sites.iter().any(|site| site.node == input) {
                 return false;
             }
-            let dependencies: HashSet<_> = self.live_nodes(vec![input]).collect();
-            !sites.iter().any(|site| dependencies.contains(&site.node))
-                && (self.is_table(input)
-                    || self.evaluates(input)
-                    || self
-                        .nodes(input)
-                        .any(|n| context_function(self.ast.function(n))))
+            self.is_table(input) && self.ast.function(input) != "ROW"
+                || self.evaluates(input)
+                || self.nodes(input).any(|n| {
+                    context_function(self.ast.function(n))
+                        || matches!(self.ast.function(n), "VALUES" | "DISTINCT")
+                        || self.model.schema.is_null() && self.ast.kind(n) == QualifiedName
+                })
         })
     }
 

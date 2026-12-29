@@ -430,6 +430,22 @@ fn captured_tables_require_live_measure_references_and_a_placement() {
         &run_rewrite(captured, &request, Some(&schema_value())),
         "VAR Shared",
     );
+    let partial = captured.replace(
+        r#"VAR Shared = ROW("S", [Net sales EUR])"#,
+        r#"VAR Amt = [Net sales EUR] VAR Shared = ROW("S", Amt + [Invoiced EUR])"#,
+    );
+    refused(
+        &run_rewrite(&partial, &request, Some(&schema_value())),
+        "VAR Shared",
+    );
+    let scalar = captured
+        .replace(r#"ROW("S", [Net sales EUR])"#, "'Invoices'[Net sales EUR]")
+        .replace("SUMX(Shared, [S])", "Shared");
+    refused(&run_rewrite(&scalar, &request, None), "VAR Shared");
+    let constant = captured
+        .replace(r#"ROW("S", [Net sales EUR])"#, r#"ROW("S", 1+1)"#)
+        .replace("SUMX(Shared, [S])", "SUMX(Shared, [S]) + [Net sales EUR]");
+    success(&constant, &request, None);
 }
 
 #[test]
