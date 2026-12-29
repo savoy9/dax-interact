@@ -652,6 +652,31 @@ fn nested_card_selection_does_not_spill_into_siblings_or_other_branches() {
         success(&ranked, &local, None)["appliedStrategy"]["injectedSites"],
         1
     );
+    let mut highlight = local.clone();
+    highlight["targets"]["single"]["highlights"] = account_request()["filters"].clone();
+    highlight["targets"]["single"]["highlightOutputs"] = json!([{"name":"S"}]);
+    for mode in ["singleQuery", "dualQuery", "auto"] {
+        highlight["highlightMode"] = json!(mode);
+        refused(&run_rewrite(dax, &highlight, None), "top-level projection");
+        refused(
+            &run_rewrite(&ranked, &highlight, None),
+            "top-level projection",
+        );
+    }
+    highlight["targets"]["single"]["highlights"] = json!([]);
+    assert_eq!(success(dax, &highlight, None)["dax"], text);
+    highlight["config"]["targets"]["sibling"] = json!([{"discriminators":{"Panel":"remaining"}}]);
+    highlight["targets"]["sibling"] =
+        json!({"highlights":account_filters(),"highlightOutputs":[{"name":"S"}]});
+    let mixed = success(dax, &highlight, None);
+    let out = mixed["dax"].as_str().unwrap();
+    assert!(out.contains("VAR SalesCards = CALCULATETABLE(ROW("));
+    assert!(out.contains("VAR OtherCards = ROW("));
+    assert!(out.contains(r#""__hl_S", BLANK()"#));
+    assert_eq!(
+        mixed["addedOutputColumns"][0]["targetIds"],
+        json!(["sibling"])
+    );
     let forwarded = dax.replace(
         "CROSSJOIN(SalesCards, OtherCards)",
         r#"SELECTCOLUMNS(CROSSJOIN(SalesCards, OtherCards), "Sales", [Sales], "Other", [Other])"#,
@@ -723,6 +748,37 @@ fn a_blank_suppressing_card_cannot_remove_an_unselected_sibling() {
         );
         assert_eq!(clear["dax"], dax);
     }
+}
+
+#[test]
+fn card_highlight_does_not_bypass_sibling_membership_checks() {
+    let dax = r#"DEFINE VAR SalesCards = SUMMARIZECOLUMNS("Sales", [Net sales EUR])
+        VAR OtherCards = ROW("Other", [Invoiced EUR]) EVALUATE CROSSJOIN(SalesCards, OtherCards)"#;
+    let safe = dax.replace("[Net sales EUR]", "IGNORE([Net sales EUR])");
+    let mut request = json!({
+        "config":{"targets":{"sales":[{"tableVar":"SalesCards"}],"other":[{"tableVar":"OtherCards"}]}},
+        "targets":{"sales":account_request(),"other":{"highlights":[date_filter()],"highlightOutputs":[{"name":"Other"}]}}
+    });
+    for mode in ["singleQuery", "dualQuery"] {
+        request["highlightMode"] = json!(mode);
+        refused(
+            &run_rewrite(dax, &request, Some(&schema_value())),
+            "suppress unselected CROSSJOIN",
+        );
+        let retained = success(&safe, &request, None);
+        assert_eq!(retained["appliedStrategy"]["highlightMode"], mode);
+    }
+    request["targets"]["sales"] =
+        json!({"highlights":account_filters(),"highlightOutputs":[{"name":"Sales"}]});
+    request["highlightMode"] = json!("auto");
+    let paired = success(dax, &request, None);
+    assert_eq!(paired["appliedStrategy"]["highlightMode"], "singleQuery");
+    assert!(
+        paired["dax"]
+            .as_str()
+            .unwrap()
+            .contains("IGNORE(CALCULATE([Net sales EUR],")
+    );
 }
 
 #[test]
@@ -808,6 +864,18 @@ fn scoped_tuple_keeps_nested_partial_resets() {
     for query in [dax, mixed] {
         let result = success(query, &scoped, None);
         assert_eq!(result["dax"], success(query, &filter, None)["dax"]);
+        let mut dual = scoped.clone();
+        dual["highlightMode"] = json!("dualQuery");
+        dual["targets"]["group"]["highlights"] = json!([date_filter()]);
+        dual["targets"]["group"]["highlightOutputs"] = json!([{"name":"Sales"}]);
+        let highlighted = success(query, &dual, None);
+        assert_eq!(highlighted["dax"], result["dax"]);
+        let global = json!({"filters":filter["filters"],"highlightMode":"dualQuery",
+            "highlights":[date_filter()],"highlightOutputs":[{"name":"Sales"}]});
+        assert_eq!(
+            highlighted["highlightDax"],
+            success(query, &global, None)["highlightDax"]
+        );
         let text = result["dax"].as_str().unwrap();
         if query == dax {
             assert!(

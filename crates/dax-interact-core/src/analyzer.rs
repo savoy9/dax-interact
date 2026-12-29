@@ -489,7 +489,7 @@ impl Plan {
             .bindings
             .values()
             .any(|b| !b.is_null() && b["kind"] != "scalar");
-        let single = valid && self.highlight_outputs.iter().any(HighlightOutput::can_pair);
+        let single = valid && self.can_pair_highlight();
         if !single && let Some(expr) = self.evaluate.and_then(|e| self.ast.expr(e)) {
             self.diagnostic(
                 "DAXR3011_NO_HIGHLIGHT",

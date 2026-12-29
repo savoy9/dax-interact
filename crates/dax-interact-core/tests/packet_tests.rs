@@ -577,6 +577,104 @@ fn packet_schema() -> Value {
 }
 
 #[test]
+fn union_highlight_requires_a_calculation_on_the_selected_branch() {
+    let dax = r#"EVALUATE UNION(
+        SELECTCOLUMNS(SUMMARIZECOLUMNS('Geo'[Country], "Revenue", [Amount]),
+            "Lane", "keys", "X", 'Geo'[Country], "Y", [Revenue]),
+        ROW("Lane", "values", "X", [Amount], "Y", BLANK()))"#;
+    let schema = packet_schema();
+    let mut request = json!({
+        "config":{"targets":{"keys":[{"discriminators":{"Lane":"keys"}}]}},
+        "targets":{"keys":{"highlights":[{"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]}],"highlightOutputs":[{"name":"X"}]}},
+        "highlightMode":"dualQuery"
+    });
+    for model in [Some(&schema), None] {
+        let bad = run_rewrite(dax, &request, model);
+        assert_eq!(bad["status"], "refused", "{bad}");
+        assert!(bad["dax"].is_null() && bad["highlightDax"].is_null());
+        assert!(bad["diagnostics"].to_string().contains("recalculable"));
+        request["targets"]["keys"]["highlightOutputs"] = json!([{"ordinal":2}]);
+        let good = run_rewrite(dax, &request, model);
+        assert!(good["highlightDax"].is_string(), "{good}");
+        request["targets"]["keys"]["highlightOutputs"] = json!([{"ordinal":1}]);
+    }
+}
+
+#[test]
+fn union_highlight_capability_requires_an_achievable_pair() {
+    let schema = packet_schema();
+    let dax = r#"EVALUATE UNION(ROW("X", [Amount]), ROW("X", [Amount] * 2))"#;
+    let effect = json!({"highlights":[{"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]}],"highlightOutputs":[{"name":"X"}]});
+    let analysis = run_analyze(dax, None, Some(&schema));
+    assert_eq!(
+        analysis["capabilities"]["singleQueryHighlight"], false,
+        "{analysis}"
+    );
+    assert!(run_rewrite(dax, &effect, Some(&schema))["highlightDax"].is_string());
+    let scoped = r#"DEFINE VAR FirstRow = ROW("X", [Amount])
+        EVALUATE UNION(FirstRow, ROW("X", [Amount] * 2))"#;
+    let config = json!({"targets":{"first":[{"tableVar":"FirstRow"}]}});
+    let analysis = run_analyze(scoped, Some(&config), Some(&schema));
+    assert_eq!(
+        analysis["capabilities"]["singleQueryHighlight"], true,
+        "{analysis}"
+    );
+    let request = json!({"config":config,"targets":{"first":effect},"highlightMode":"singleQuery"});
+    let paired = success(scoped, &request, Some(&schema));
+    assert!(
+        paired["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#""__hl_X", BLANK()"#)
+    );
+}
+
+#[test]
+fn union_highlight_does_not_lose_ignored_values_to_subset_suppression() {
+    let dax = r#"EVALUATE UNION(
+        SELECTCOLUMNS(SUMMARIZECOLUMNS('Geo'[Country], "Revenue", IGNORE([Amount]), "N", [Orders]),
+            "Lane", "body", "K", 'Geo'[Country], "X", [Revenue], "Y", [N]),
+        ROW("Lane", "other", "K", BLANK(), "X", BLANK(), "Y", BLANK()))"#;
+    let mut schema = packet_schema();
+    schema["measures"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"table":"Sales","name":"Orders"}));
+    let mut request = json!({
+        "config":{"targets":{"body":[{"discriminators":{"Lane":"body"}}]}},
+        "targets":{"body":{"highlights":[{"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]}],"highlightOutputs":[{"name":"X"}]}}
+    });
+    let paired = success(dax, &request, Some(&schema));
+    assert!(
+        paired["dax"]
+            .as_str()
+            .unwrap()
+            .contains("IGNORE(CALCULATE([Amount],")
+    );
+    for mode in ["dualQuery", "highlightOnly", "auto"] {
+        request["highlightMode"] = json!(mode);
+        request["baselineCached"] = json!(true);
+        let result = run_rewrite(
+            dax,
+            &request,
+            if mode == "auto" { None } else { Some(&schema) },
+        );
+        assert_eq!(result["status"], "refused", "{result}");
+        assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+        assert!(has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+    }
+    request["highlightMode"] = json!("dualQuery");
+    for safe in [
+        dax.replace("IGNORE([Amount])", "[Amount]"),
+        dax.replace("[Orders]", "IGNORE([Orders])"),
+    ] {
+        assert!(success(&safe, &request, Some(&schema))["highlightDax"].is_string());
+    }
+    request["targets"]["body"]["highlightOutputs"] = json!([{"name":"Y"}]);
+    assert!(success(dax, &request, Some(&schema))["highlightDax"].is_string());
+}
+
+#[test]
 fn separate_packet_highlights_cannot_drop_a_displayed_winners_contribution() {
     // All channels: A=10 B=9 C=4. Web: A=10 B=1 C=4. Filtering before
     // TOPN correctly promotes C, but no missing-value fill can recover B=1.

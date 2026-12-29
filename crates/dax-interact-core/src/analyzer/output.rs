@@ -4,7 +4,7 @@ use super::*;
 pub(crate) struct HighlightOutput {
     pub name: String,
     pub ordinal: Option<usize>,
-    supported: bool,
+    pub(super) supported: bool,
     pub(super) pair: Option<Id>,
     pub(super) branches: Vec<BranchOutput>,
     pub(super) evaluations: HashSet<Id>,
@@ -188,11 +188,7 @@ impl Plan {
             role,
         } in projections
         {
-            let supported = role == "measure"
-                || matches!(role, "unknown" | "expression")
-                    && evaluations
-                        .iter()
-                        .any(|&e| self.depends_on_evaluation(e) || self.reads_filter_context(e));
+            let supported = self.recalculable(role, &evaluations);
             let pair =
                 expression.filter(|e| supported && can_pair && self.state.pairable.contains(e));
             self.highlight_outputs.push(HighlightOutput {
@@ -204,6 +200,29 @@ impl Plan {
                 evaluations,
             });
         }
+    }
+
+    fn recalculable(&mut self, role: &str, evaluations: &HashSet<Id>) -> bool {
+        role == "measure"
+            || matches!(role, "unknown" | "expression")
+                && evaluations
+                    .iter()
+                    .any(|&e| self.depends_on_evaluation(e) || self.reads_filter_context(e))
+    }
+
+    // UNION merges dependencies by ordinal. Keep each operand's own facts for
+    // selecting a logical output and checking its summary's blank suppression.
+    pub(super) fn branch_calculations(&mut self, branch: Id) -> Vec<(bool, HashSet<Id>)> {
+        let columns: Vec<_> = self
+            .shape(branch, 0, &mut HashMap::new())
+            .columns
+            .into_iter()
+            .map(|c| (c.role, c.evaluations))
+            .collect();
+        columns
+            .into_iter()
+            .map(|(role, evaluations)| (self.recalculable(role, &evaluations), evaluations))
+            .collect()
     }
 
     // Follow VAR initializers only from their uses. Both alias binding and

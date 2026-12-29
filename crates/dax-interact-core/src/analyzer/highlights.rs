@@ -25,6 +25,7 @@ pub(super) struct BranchOutput {
     projection: Id,
     rank: Option<Id>,
     padding: bool,
+    recalculable: bool,
     counted: Option<Id>,
     source: Option<(Id, Id)>,
     // CROSSJOIN appends a pair to its operand, not the end of the whole result.
@@ -32,13 +33,36 @@ pub(super) struct BranchOutput {
     separate: bool,
 }
 
-impl HighlightOutput {
-    pub(super) fn can_pair(&self) -> bool {
-        self.pair.is_some() || self.branches.iter().any(|b| b.source.is_some())
-    }
-}
-
 impl Plan {
+    pub(super) fn can_pair_highlight(&self) -> bool {
+        self.highlight_outputs
+            .iter()
+            .enumerate()
+            .any(|(index, output)| {
+                if output.branches.is_empty() {
+                    return output.pair.is_some();
+                }
+                if !output.supported || !output.branches.iter().any(|b| b.source.is_some()) {
+                    return false;
+                }
+                let targets = output
+                    .branches
+                    .iter()
+                    .filter(|b| b.source.is_some())
+                    .filter_map(|b| self.target_owners.get(&b.consumer))
+                    .filter(|id| !self.has_nested_target(id))
+                    .map(|id| Some(id.as_str()));
+                std::iter::once(None).chain(targets).any(|target| {
+                    self.highlight_pairs(&[HighlightEffect {
+                        target,
+                        filters: vec![],
+                        outputs: vec![index],
+                    }])
+                    .is_some()
+                })
+            })
+    }
+
     fn participates(&self, consumer: Id, target: Option<&str>) -> bool {
         target.is_none() || target == self.target_owners.get(&consumer).map(String::as_str)
     }
@@ -59,6 +83,7 @@ impl Plan {
                     projection,
                     rank: None,
                     padding: false,
+                    recalculable: true,
                     counted: None,
                     source: direct.then_some((projection, expr)),
                     after: Some(after),
@@ -72,25 +97,28 @@ impl Plan {
     // The packet traversal owns the set of consumers and evaluations. Resolve
     // only direct projection aliases here: a count's dependency on a ranked
     // table does not make that table the source of the header's contribution.
-    pub(super) fn highlight_branches(&self, width: usize) -> Vec<Vec<BranchOutput>> {
-        let ast = &self.ast;
+    pub(super) fn highlight_branches(&mut self, width: usize) -> Vec<Vec<BranchOutput>> {
         if self.packet_sites.is_empty() || self.state.ambiguous {
             return vec![];
         }
-        let Some(root) = self.evaluate.and_then(|e| ast.expr(e)) else {
+        let Some(root) = self.evaluate.and_then(|e| self.ast.expr(e)) else {
             return vec![];
         };
-        match ast.function(self.resolve_input(root)) {
+        match self.ast.function(self.resolve_input(root)) {
             "CROSSJOIN" => return self.card_highlights(),
             "UNION" => {}
             _ => return vec![],
         }
         let mut columns: Vec<Vec<_>> = (0..width).map(|_| vec![]).collect();
-        for (&consumer, sites) in &self.packet_sites {
+        for consumer in self.packet_sites.keys().copied().collect::<Vec<_>>() {
             let projection = self.resolve_input(consumer);
+            let calculations = self.branch_calculations(projection);
+            let ast = &self.ast;
+            let sites = &self.packet_sites[&consumer];
             let outputs = ast.projections(projection);
             if !matches!(ast.function(projection), "SELECTCOLUMNS" | "ROW")
                 || outputs.len() != width
+                || calculations.len() != width
             {
                 return vec![];
             }
@@ -106,7 +134,16 @@ impl Plan {
                 .copied()
                 .unwrap_or(input);
             let measures = ast.projections(source);
-            for (column, output) in columns.iter_mut().zip(outputs) {
+            // Only unignored expressions keep a group alive. If all are
+            // ignored the summary retains every group, including blank ones.
+            let ignored: HashSet<_> = measures
+                .iter()
+                .map(|m| m.expression)
+                .filter(|&e| ast.function(ast.unwrap(e)) == "IGNORE")
+                .collect();
+            for ((column, output), (recalculable, evaluations)) in
+                columns.iter_mut().zip(outputs).zip(calculations)
+            {
                 let value = ast.unwrap(output.expression);
                 let expression = if source == projection {
                     Some(value)
@@ -126,7 +163,8 @@ impl Plan {
                     None
                 };
                 let pair = expression.filter(|&e| {
-                    !self.model.schema.is_null()
+                    recalculable
+                        && !self.model.schema.is_null()
                         && sites.contains(&source)
                         && matches!(ast.function(source), "SUMMARIZECOLUMNS" | "ROW")
                         && self.packet_measure(e)
@@ -136,10 +174,14 @@ impl Plan {
                     projection,
                     rank,
                     padding: self.packet_constant(value),
+                    recalculable,
                     counted: self.count_input(value).map(|id| self.resolve_input(id)),
                     source: pair.map(|e| (source, e)),
                     after: None,
-                    separate: matches!(ast.function(input), "ROW" | "SUMMARIZECOLUMNS"),
+                    separate: ast.function(input) == "ROW"
+                        || ast.function(input) == "SUMMARIZECOLUMNS"
+                            && (ignored.len() == measures.len()
+                                || ignored.is_disjoint(&evaluations)),
                 });
             }
         }
@@ -186,26 +228,33 @@ impl Plan {
             let outputs = self
                 .select_highlights(&effect["highlightOutputs"])
                 .map_err(scoped)?;
-            if let Some(id) = target {
-                for &index in &outputs {
-                    let output = &self.highlight_outputs[index];
-                    if !output.branches.is_empty()
-                        && !output.branches.iter().any(|b| {
-                            !b.padding
-                                && self
-                                    .target_owners
-                                    .get(&b.consumer)
-                                    .is_some_and(|owner| owner == id)
-                        })
-                    {
-                        return Err(Refusal::new(format!(
-                            "Target '{id}' does not project highlight output '{}'.",
+            for &index in &outputs {
+                let output = &self.highlight_outputs[index];
+                let mut selected = output
+                    .branches
+                    .iter()
+                    .filter(|b| !b.padding && self.participates(b.consumer, target))
+                    .peekable();
+                if !output.branches.is_empty() && selected.peek().is_none() {
+                    return Err(scoped(
+                        Refusal::new(format!(
+                            "No projected highlight value for '{}'.",
                             output.name
                         ))
                         .hint(
                             "Select a value projected by this target, not a UNION padding column.",
-                        ));
-                    }
+                        ),
+                    ));
+                }
+                if let Some(branch) = selected.find(|b| !b.recalculable) {
+                    return Err(scoped(
+                        Refusal::new(format!(
+                            "Highlight output '{}' is not recalculable on this branch.",
+                            output.name
+                        ))
+                        .at(branch.projection)
+                        .hint("Select a measure or calculation on this branch."),
+                    ));
                 }
             }
             effects.push(HighlightEffect {
@@ -267,7 +316,7 @@ impl Plan {
                             .hint("Use singleQuery with a schema and a direct measure projection, or remove the packet TOPN."));
                     }
                     if !b.separate {
-                        return Err(Refusal::new(format!("A separate highlight cannot preserve the groups for '{}'.", output.name))
+                        return Err(Refusal::new(format!("A separate highlight could drop groups with nonblank contributions for '{}'.", output.name))
                             .code(AMBIGUOUS).at(b.projection)
                             .hint("Expose the selected measure directly in the grouped summary for pairing."));
                     }
