@@ -8,12 +8,12 @@ import { cases } from "./cases.mjs";
 
 // Snapshot both boundaries before the loader can mutate rows or reuse a cursor.
 type Rows = Extract<Result, { status: "ok" }>["rows"];
-const responses = vi.hoisted(() => [] as { query: string; rows?: Rows }[]);
+const responses = vi.hoisted(() => [] as { query: string; dispatched: number; rows?: Rows }[]);
 const requests = vi.hoisted(() => [] as Request[]);
 vi.mock(import("./src/salesModel"), async importOriginal => {
   const model = await importOriginal();
   return { executeQuery: async input => {
-    const offset = responses.push({ query: input.query }) - 1;
+    const offset = responses.push({ query: input.query, dispatched: performance.now() }) - 1;
     const result = await model.executeQuery(input);
     if (result.status === "error") return result;
     // Expose stale measures without changing account labels or Detail cursor keys.
@@ -38,6 +38,7 @@ test("advanced interactions and packet safety", async () => {
   let start = 0;
   for (const { name, button, term, month, count } of cases) {
     const index = loader.calls.length;
+    const started = performance.now();
     try {
       if (term) fireEvent.change(screen.getByLabelText("Search"), { target: { value: term } });
       if (month) {
@@ -63,6 +64,7 @@ test("advanced interactions and packet safety", async () => {
       const request = requests[index];
       steps.push({
         name, queries: responses.slice(start).map(response => response.query),
+        clientTtqMs: responses.slice(start).map(response => response.dispatched - started),
         cursor: request?.target === "detail" ? request.cursor ?? null : undefined,
         result: settled?.type === "fulfilled" ? structuredClone(settled.value) : undefined,
         alert: screen.queryByRole("alert")?.textContent,

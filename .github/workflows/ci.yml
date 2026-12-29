@@ -36,6 +36,8 @@ jobs:
           npm run build
           npm run typecheck
           npm test
+      - name: Check offline agent-wiring matrix, verifier and scorecards
+        run: node --test benchmarks/agent-wiring-eval/matrix.test.mjs benchmarks/agent-wiring-eval/verifier/*.test.mjs
       - name: Verify Vite 6 and 7 consumers
         working-directory: packages/dax-interact
         run: |

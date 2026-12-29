@@ -4,9 +4,9 @@ import { gradeMode, trendRows, validateFixtures } from "./grade.mjs";
 
 export const replacement = new URL("../../../../crates/dax-interact-core/tests/fixtures/04-round-2.dax", import.meta.url);
 
-export function footprint(git, snapshot) {
-  git("add", "-A");
-  const records = git("diff", "--cached", "--no-renames", "--numstat", "-z", snapshot).split("\0").filter(Boolean);
+export function footprint(git, snapshot, ...paths) {
+  git("add", "-Af", "--", ".", ":(exclude)node_modules");
+  const records = git("diff", "--cached", "--no-renames", "--numstat", "-z", snapshot, "--", ...paths).split("\0").filter(Boolean);
   let added = 0, removed = 0, daxFilesModified = 0;
   for (const record of records) {
     const [plus, minus] = record.split("\t");
