@@ -185,6 +185,35 @@ fn grouped_keys_and_implicit_aliases_survive_intermediate_projections() {
 }
 
 #[test]
+fn count_follows_a_row_preserving_rename() {
+    let dax = r#"DEFINE
+    VAR Ranked = TOPN(1, SUMMARIZECOLUMNS('Geo'[Country], "V", [Amount]), [V], DESC)
+    VAR Projected = SELECTCOLUMNS(Ranked, "Revenue", [V])
+    EVALUATE UNION(
+        SELECTCOLUMNS(SUMMARIZECOLUMNS("H", IGNORE([Caption])), "Title", [H], "N", COUNTROWS(Ranked)),
+        SELECTCOLUMNS(Projected, "Country", "body", "Sales", [Revenue]))
+    "#;
+    let result = run_rewrite(dax, &account_request(), None);
+    let out = result["dax"].as_str().unwrap_or_else(|| panic!("{result}"));
+    assert!(out.contains("TOPN(1, SUMMARIZECOLUMNS('Geo'[Country], KEEPFILTERS(__ix_f1)"));
+    assert!(out.contains(r#"SUMMARIZECOLUMNS(KEEPFILTERS(__ix_f1), "H""#));
+    assert!(out.contains("COUNTROWS(Ranked)"));
+    assert!(out.contains(r#"SELECTCOLUMNS(Ranked, "Revenue", [V])"#));
+}
+
+#[test]
+fn enclosing_period_on_the_ranked_summary_does_not_match_an_unfiltered_title() {
+    let dax = r#"DEFINE
+    VAR Ranked = TOPN(1, CALCULATETABLE(SUMMARIZECOLUMNS('Geo'[Country], "V", [Amount]), TREATAS({2013}, 'Date'[Year])), [V], DESC)
+    EVALUATE UNION(
+        SELECTCOLUMNS(SUMMARIZECOLUMNS("H", IGNORE([Caption])), "Title", [H], "N", COUNTROWS(Ranked)),
+        SELECTCOLUMNS(Ranked, "Country", 'Geo'[Country], "Sales", [V]))"#;
+    let result = run_rewrite(dax, &account_request(), None);
+    assert_eq!(result["status"], "refused", "{result}");
+    assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+}
+
+#[test]
 fn counted_rollup_uses_matching_inline_period_and_positional_body() {
     let dax = r#"DEFINE
     VAR Totals = SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL(ROLLUPGROUP('Account'[Key]), "Total"), TREATAS({2013}, 'Date'[Year]), "Sales", [Amount])

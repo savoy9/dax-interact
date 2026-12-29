@@ -110,25 +110,10 @@ impl Plan {
                 ));
             }
             let projected_input = self.resolve_input(args[0]);
-            let mut input = projected_input;
-            // A projection that only forwards materialized fields doesn't
-            // supply their context. Continue through it to the real source.
-            while ast.function(input) == "SELECTCOLUMNS" {
-                let projections = ast.projections(input);
-                let Some(&source) = ast.args(input).first() else {
-                    return Err((input, "Missing intermediate UNION projection input."));
-                };
-                let parent = self.resolve_input(source);
-                if projections.is_empty()
-                    || projections.len() != self.packet_output_names(input).len()
-                    || projections
-                        .iter()
-                        .any(|p| !self.packet_read(parent, p.expression))
-                {
-                    return Err((input, "Cannot trace this intermediate UNION projection."));
-                }
-                input = parent;
-            }
+            let input = self.packet_rows(projected_input).ok_or((
+                projected_input,
+                "Cannot trace this intermediate UNION projection.",
+            ))?;
             // A literal row supplies labels, not measures. Only its consuming
             // projections can see context; leave the shared VAR untouched.
             if self.literal_row(input) {
@@ -234,6 +219,27 @@ impl Plan {
         Ok(sources)
     }
 
+    // Renaming fields doesn't change the row set a header counts. Use the
+    // same proof for locating evaluations and matching body consumers.
+    fn packet_rows(&self, source: Id) -> Option<Id> {
+        let ast = &self.ast;
+        let mut input = self.resolve_input(source);
+        while ast.function(input) == "SELECTCOLUMNS" {
+            let projections = ast.projections(input);
+            let parent = self.resolve_input(*ast.args(input).first()?);
+            if projections.is_empty()
+                || projections.len() != self.packet_output_names(input).len()
+                || projections
+                    .iter()
+                    .any(|p| !self.packet_read(parent, p.expression))
+            {
+                return None;
+            }
+            input = parent;
+        }
+        Some(input)
+    }
+
     // A filter around a measure cannot reevaluate a query VAR captured by
     // its definition. Follow only referenced measures, in either DEFINE order.
     fn unplaced_measure_input(&self, live: &HashSet<Id>) -> Option<Id> {
@@ -265,15 +271,22 @@ impl Plan {
             if !seen.insert(id) {
                 continue;
             }
-            if !live.contains(&id) && ast.kind(id) == IdentifierName {
-                if let Some(&expr) = references.get(&id) {
-                    if self.is_table(expr) && !self.literal_row(self.resolve_input(expr)) {
-                        return Some(id);
+            if !live.contains(&id) {
+                match ast.kind(id) {
+                    VariableExpression => pending.extend(ast.expr(id)),
+                    IdentifierName => {
+                        if let Some(&expr) = references.get(&id) {
+                            if self.is_table(expr) && !self.literal_row(self.resolve_input(expr)) {
+                                return Some(id);
+                            }
+                            pending.push(expr);
+                        } else {
+                            pending
+                                .extend(ast.var_declaration(id).and_then(|local| ast.expr(local)));
+                        }
                     }
-                    pending.extend(self.live_nodes(vec![expr]));
-                } else if let Some(expr) = ast.var_declaration(id).and_then(|local| ast.expr(local))
-                {
-                    pending.extend(self.live_nodes(vec![expr]));
+                    QualifiedName => {}
+                    _ => pending.extend(ast.children(id)),
                 }
             }
             let name = match self.qualified(id) {
@@ -282,7 +295,7 @@ impl Plan {
                 _ => continue,
             };
             if let Some(expr) = measures.remove(&key(name)) {
-                pending.extend(self.live_nodes(vec![expr]));
+                pending.push(expr);
             }
         }
         None
@@ -342,7 +355,9 @@ impl Plan {
     fn packet_body(&self, branches: &[Id], call: Id, counted: Id) -> bool {
         let ast = &self.ast;
         let title = self.resolve_input(ast.args(call)[0]);
-        let table = self.resolve_input(counted);
+        let Some(table) = self.packet_rows(counted) else {
+            return false;
+        };
         if ast.function(title) != "SUMMARIZECOLUMNS"
             || !ast
                 .projections(title)
@@ -354,15 +369,15 @@ impl Plan {
         let Some(filters) = self.packet_filters(title) else {
             return false;
         };
-        if !self.projection_lineage(table).iter().any(|&summary| {
-            ast.function(summary) == "SUMMARIZECOLUMNS"
-                && self.packet_filters(summary).is_some_and(|other| {
-                    filters.len() == other.len()
-                        && filters
-                            .iter()
-                            .zip(other)
-                            .all(|(&a, b)| a == b || self.same_literal_period(a, b))
-                })
+        let Some(summary) = self.counted_summary(table) else {
+            return false;
+        };
+        if !self.packet_filters(summary).is_some_and(|other| {
+            filters.len() == other.len()
+                && filters
+                    .iter()
+                    .zip(other)
+                    .all(|(&a, b)| a == b || self.same_literal_period(a, b))
         }) {
             return false;
         }
@@ -373,12 +388,30 @@ impl Plan {
                 && ast
                     .args(body)
                     .first()
-                    .is_some_and(|&input| self.resolve_input(input) == table)
+                    .is_some_and(|&input| self.packet_rows(input) == Some(table))
                 && ast
                     .projections(body)
                     .iter()
                     .all(|b| self.count_input(b.expression).is_none())
         })
+    }
+
+    // Projection lineage alone strips context-changing wrappers. Do not
+    // match a filtered body to a title just because their inner filters agree.
+    fn counted_summary(&self, mut input: Id) -> Option<Id> {
+        loop {
+            let args = self.ast.args(input);
+            let source = match self.ast.function(input) {
+                "SUMMARIZECOLUMNS" => return Some(input),
+                "TOPN" => *args.get(1)?,
+                "ADDMISSINGITEMS" => args
+                    .into_iter()
+                    .find(|&a| self.is_missing_items_source(a))?,
+                "CALCULATETABLE" if args.len() == 1 => args[0],
+                _ => return None,
+            };
+            input = self.packet_rows(source)?;
+        }
     }
 
     fn packet_filters(&self, summary: Id) -> Option<Vec<Id>> {
