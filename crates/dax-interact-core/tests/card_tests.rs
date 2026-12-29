@@ -412,6 +412,19 @@ fn shared_operand_hints_take_effect_in_either_order() {
 }
 
 #[test]
+fn delegated_target_cannot_override_an_excluded_input() {
+    let query = r#"DEFINE
+-- @dax-interact: ignore-filters
+VAR keysSeen = VALUES('Account'[Key])
+EVALUATE CROSSJOIN(ROW("Sales", [Net sales EUR]),
+-- @dax-interact: filter-target
+TOPN(1, keysSeen, 'Account'[Key], ASC))"#;
+    let result = run_rewrite(query, &account_request(), Some(&schema_value()));
+    assert_eq!(result["status"], "refused", "{result}");
+    assert!(result["dax"].is_null() && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+}
+
+#[test]
 fn explicit_card_targets_survive_topn_count_and_rank_dependencies() {
     let keys = "VAR keysSeen = VALUES('Account'[Key])";
     let card = r#"VAR cardData = ROW("N", COUNTROWS('Account'))"#;

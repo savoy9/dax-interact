@@ -112,12 +112,17 @@ impl Plan {
         if self.has_hints {
             for &operand in args {
                 let mut hint = "";
-                let source = self.follow_input(operand, |node| {
-                    let placement = self.hint(node);
-                    if !placement.is_empty() {
-                        hint = placement;
-                    }
-                });
+                let mut conflict = false;
+                let mut resolve = |input, hint: &mut &'static str| {
+                    self.follow_input(input, |node| {
+                        let placement = self.hint(node);
+                        if !placement.is_empty() {
+                            conflict |= !hint.is_empty() && *hint != placement;
+                            *hint = placement;
+                        }
+                    })
+                };
+                let source = resolve(operand, &mut hint);
                 if hint.is_empty() {
                     continue;
                 }
@@ -126,7 +131,11 @@ impl Plan {
                     && self.ast.function(target) == "TOPN"
                     && let Some(&input) = self.ast.args(target).get(1)
                 {
-                    target = self.resolve_input(input);
+                    target = resolve(input, &mut hint);
+                }
+                if conflict {
+                    self.invalid_card_placement(operand);
+                    return;
                 }
                 for node in [source, target] {
                     if let Some(previous) = self.state.card_placements.insert(node, hint)
