@@ -47,7 +47,7 @@ fn spaceparts_trend_generate_row_filters_bounds_grain_and_measures() {
     let [slicer, cross_filter] = trend_rewrites(query);
     assert!(slicer.contains("VAR Grain = SUMMARIZE("), "{slicer}");
     assert!(
-        cross_filter.contains("VAR Grain = CALCULATETABLE(SUMMARIZE("),
+        cross_filter.contains("VAR Grain = SUMMARIZE(FILTER(CALCULATETABLE('Trend Date', ALL('Trend Date'), KEEPFILTERS(__ix_f1)),"),
         "{cross_filter}"
     );
     let (_, tail) = query.split_once("RETURN ").unwrap();
@@ -59,7 +59,6 @@ fn spaceparts_trend_generate_row_filters_bounds_grain_and_measures() {
             dax.contains("VAR WindowStart = CALCULATE([Trend start month], KEEPFILTERS(__ix_f1))")
         );
         assert!(dax.contains("VAR WindowEnd = CALCULATE([Trend end month], KEEPFILTERS(__ix_f1))"));
-        assert!(dax.contains("SUMMARIZE(FILTER(ALL('Trend Date'),"), "{dax}");
         assert!(
             dax.ends_with(&format!(
                 "RETURN CALCULATETABLE({iterator}, KEEPFILTERS(__ix_f1))\nORDER BY{order}"

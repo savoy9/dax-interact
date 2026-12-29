@@ -78,7 +78,7 @@ pub(crate) struct Plan {
     pub parameters: Vec<Id>,
     pub sites: Vec<Site>,
     placement_resets: Vec<PlacementReset>,
-    context_ranks: HashSet<Id>,
+    context_ranks: HashSet<Span>,
     context_sort_aliases: HashSet<String>,
     pub tops: Vec<Id>,
     pub aliases: IndexMap<String, Id>,
@@ -90,10 +90,11 @@ pub(crate) struct Plan {
     pub highlight_site: Option<Id>,
     pub output_ranks: IndexMap<usize, Span>,
     pub dynamic_sort_sites: Vec<Site>,
-    pub rank_only_owners: HashMap<usize, usize>,
+    pub rank_only_owners: HashMap<usize, Span>,
     pub grain_scalars: HashSet<usize>,
     pub shared_bound_scalars: HashSet<usize>,
     pub inline_top_counts: Vec<(Span, bool, Vec<String>)>,
+    pub iterator_ranks: Vec<(Id, bool, Vec<String>)>,
     pub grain_table_spans: HashSet<Span>,
     pub shared_top_count_tables: HashSet<Span>,
     pub top_after_output: bool,
@@ -112,6 +113,7 @@ struct AnalysisState {
     pairable: HashSet<Id>,
     visited: HashSet<(usize, bool, bool)>,
     materialized_inputs: HashSet<Id>,
+    context_projections: HashSet<Id>,
     iterator_scopes: HashSet<Id>,
     count_only_expressions: HashSet<Span>,
     top_count_variables: HashMap<usize, bool>,
@@ -174,6 +176,7 @@ impl Plan {
             grain_scalars: HashSet::new(),
             shared_bound_scalars: HashSet::new(),
             inline_top_counts: vec![],
+            iterator_ranks: vec![],
             grain_table_spans: HashSet::new(),
             shared_top_count_tables: HashSet::new(),
             top_after_output: false,
@@ -607,27 +610,31 @@ impl Plan {
     }
 
     // Follow the table input through wrappers, not their scalar expressions.
-    fn mark_materialized_input(&mut self, mut input: Id) {
-        let mut filter_source = false;
-        loop {
+    fn mark_materialized_input(&mut self, input: Id) {
+        let mut pending = vec![(input, false)];
+        while let Some((input, filter_source)) = pending.pop() {
             let kind = self.ast.function(input);
             // These operators already supply context to their inline input.
             if !filter_source && matches!(kind, "ADDCOLUMNS" | "DISTINCT" | "SUMMARIZE") {
-                break;
+                continue;
             }
-            if !self.state.materialized_inputs.insert(input) && !filter_source {
-                break;
+            if self.ast.kind(input) == QualifiedName
+                || !self.state.materialized_inputs.insert(input)
+            {
+                continue;
             }
-            filter_source |= kind == "FILTER";
+            let filter_source = filter_source || kind == "FILTER";
             let args = self.ast.args(input);
-            let table = match kind {
-                "TOPN" => args.get(1),
+            let tables = match kind {
+                "TOPN" => args.get(1..2),
+                "NATURALINNERJOIN" | "NATURALLEFTOUTERJOIN" => Some(args.as_slice()),
                 "FILTER" | "CALCULATETABLE" | "SELECTCOLUMNS" | "ADDCOLUMNS" | "DISTINCT"
-                | "SUMMARIZE" => args.first(),
+                | "SUMMARIZE" => args.get(..1),
                 _ => None,
             };
-            let Some(&table) = table else { break };
-            input = self.resolve_input(table);
+            for &table in tables.unwrap_or_default() {
+                pending.push((self.resolve_input(table), filter_source));
+            }
         }
     }
 
@@ -1576,8 +1583,13 @@ impl Plan {
                     "MIN" | "MAX" => self.ast.argument_slot_count(n) == 1,
                     // A constructor supplies its own rows. Its expressions are
                     // visited separately, so measures inside it still count.
-                    "COUNTROWS" => !matches!(self.ast.args(n)[..], [arg]
-                        if self.ast.kind(self.ast.unwrap(arg)) == TableConstructorExpression),
+                    name if name == "COUNTROWS" || iterator_aggregate(name) => {
+                        !self.ast.args(n).first().is_some_and(|&arg| {
+                            let input = self.resolve_input(arg);
+                            self.ast.kind(input) == TableConstructorExpression
+                                || self.ast.function(input) == "DATATABLE"
+                        })
+                    }
                     name => name == "CALCULATE" || aggregate(name),
                 },
                 _ => false,
@@ -1698,6 +1710,11 @@ impl Plan {
             let args = self.ast.args(input);
             match self.ast.function(input) {
                 "TOPN" if args.len() >= 2 => input = args[1],
+                "VALUES" | "DISTINCT" if matches!(args.as_slice(), [arg] if self.qualified(*arg).is_some()) =>
+                {
+                    calls.push(input);
+                    break;
+                }
                 "CALCULATETABLE" | "FILTER" | "DISTINCT" if !args.is_empty() => input = args[0],
                 "ADDMISSINGITEMS" => {
                     let Some(source) = args.into_iter().find(|&a| self.is_missing_items_source(a))
@@ -1815,7 +1832,7 @@ impl Plan {
                         (1..=width).any(|i| eq(name, &format!("Value{i}")))
                     };
                 }
-                "SUMMARIZECOLUMNS" | "SUMMARIZE"
+                "SUMMARIZECOLUMNS" | "SUMMARIZE" | "VALUES" | "DISTINCT"
                     if self
                         .ast
                         .args(call)
@@ -2062,20 +2079,38 @@ impl Plan {
         {
             self.ambiguous(node);
         }
+        let forced = self.has_hints
+            && self
+                .sites
+                .iter()
+                .any(|s| s.forced && self.ast.span(node).contains(self.ast.span(s.node)));
         self.sites.push(Site::new(
             node,
             "table",
             self.evaluates(node),
             self.tables(node),
-            false,
+            forced,
         ));
     }
 
     fn finish_sites(&mut self) {
+        // A scalar consumer (e.g. the TOPN count) can visit a shared projection
+        // before a later iterator establishes that it must be materialized.
+        self.sites.retain(|s| {
+            !self.state.context_projections.contains(&s.node)
+                || self.state.materialized_inputs.contains(&s.node)
+        });
         // CALCULATE inside an iterator would transition the current row.
         // Inline sites (including late-registered locals) inherit the iterator's
         // context; VARs materialized outside it still need their own sites.
         if !self.state.iterator_scopes.is_empty() {
+            for reset in &mut self.placement_resets {
+                reset.scoped |= self
+                    .ast
+                    .ancestors(reset.call)
+                    .iter()
+                    .any(|a| self.state.iterator_scopes.contains(a));
+            }
             self.sites.retain(|site| {
                 // Grouping filters (including NONVISUAL) go in the summary itself.
                 site.kind == "SUMMARIZECOLUMNS"
@@ -2147,8 +2182,12 @@ impl Plan {
                 continue;
             }
             let span = self.ast.span(expr);
-            if self.in_output_rank(expr) || self.rank_only_owners.contains_key(&span.start) {
-                self.context_ranks.insert(expr);
+            if let Some(owner) = self.rank_only_owners.get(&span.start).or_else(|| {
+                self.output_ranks
+                    .values()
+                    .find(|&&rank| contains(rank, span))
+            }) {
+                self.context_ranks.insert(*owner);
                 continue;
             }
             for reset in &mut self.placement_resets {
@@ -2181,7 +2220,7 @@ impl Plan {
         }
         let ast = &self.ast;
         if order.is_empty() {
-            return self.context_ranks.iter().map(|&r| ast.span(r)).collect();
+            return self.context_ranks.iter().copied().collect();
         }
         let Some(&top) = self.tops.first() else {
             return vec![];
@@ -2190,11 +2229,11 @@ impl Plan {
         let mut ranks = vec![];
         if self.aligned(top) {
             for rank in ast.args(top).into_iter().skip(4).step_by(2) {
-                if self.context_ranks.contains(&rank) {
+                if self.context_ranks.contains(&ast.span(rank)) {
                     ranks.push(ast.span(rank));
                 }
                 for var in self.active_dependencies(rank) {
-                    if self.context_ranks.contains(&var.expression) {
+                    if self.context_ranks.contains(&ast.span(var.expression)) {
                         ranks.push(ast.span(var.expression));
                     }
                 }
@@ -2379,14 +2418,19 @@ impl Plan {
                 self.classify_count_variable(v.expression, &uses);
             }
         }
-        for site in &self.sites {
-            let span = self.ast.span(site.node);
+        for node in self
+            .sites
+            .iter()
+            .map(|s| s.node)
+            .chain(self.state.reset_scalars.iter().map(|&(expr, _)| expr))
+        {
+            let span = self.ast.span(node);
             if let Some(owner) = rank_only.values().find(|&&s| contains(s, span)) {
-                self.rank_only_owners.insert(span.start, owner.start);
+                self.rank_only_owners.insert(span.start, *owner);
             } else if !self.output_ranks.contains_key(&span.start)
                 && let Some(owner) = self.output_ranks.values().find(|&&s| contains(s, span))
             {
-                self.rank_only_owners.insert(span.start, owner.start);
+                self.rank_only_owners.insert(span.start, *owner);
             }
         }
     }
@@ -2704,6 +2748,7 @@ impl Plan {
         let forced = hint == "target";
         let materialized = self.state.materialized_inputs.contains(&e);
         if materialized && self.ast.kind(e) == TableConstructorExpression {
+            self.state.reset_scalars.push((e, None));
             self.visit_table_dependencies(e, true, false);
             if forced || self.evaluates(e) || self.reads(e) {
                 self.sites.push(Site::new(e, "table", true, vec![], forced));
@@ -2758,6 +2803,25 @@ impl Plan {
                 self.visit_top_count(e, args[0], forced);
                 if track_top {
                     self.track_top(e, output);
+                } else if self
+                    .ast
+                    .ancestors(e)
+                    .iter()
+                    .any(|&a| matches!(self.ast.function(a), "GENERATE" | "GENERATEALL"))
+                {
+                    let computed = self.computed_columns(args[1], &mut HashMap::new());
+                    let evaluates = args.iter().skip(2).step_by(2).any(|&r| {
+                        self.rank_evaluates(r, e) || self.reads(r) || self.references(r, &computed)
+                    });
+                    // Scalar extensions need not affect membership. Only
+                    // consider them above when the ranking reads their aliases.
+                    let mut rows = self.ast.unwrap(args[1]);
+                    while matches!(self.ast.function(rows), "ADDCOLUMNS" | "SELECTCOLUMNS")
+                        && let Some(&input) = self.ast.args(rows).first()
+                    {
+                        rows = self.ast.unwrap(input);
+                    }
+                    self.iterator_ranks.push((e, evaluates, self.tables(rows)));
                 }
                 self.mark_grain(args[1], Some(e));
                 self.visit(args[1], output, hint, track_top);
@@ -2776,9 +2840,18 @@ impl Plan {
                 return;
             }
             "GENERATE" | "GENERATEALL" if args.len() == 2 && !forced => {
-                // Either operand can reach a shared definition first.
+                // A counted iterator is a scalar dependency, not a new row
+                // consumer of a previously declared grouping calculation.
+                let count_only = self.counted_only(e);
                 for &input in &args {
-                    self.mark_materialized_input(self.resolve_input(input));
+                    let source = self.resolve_input(input);
+                    if count_only
+                        && self.ast.function(source) == "CALCULATETABLE"
+                        && !contains(self.ast.span(e), self.ast.span(source))
+                    {
+                        continue;
+                    }
+                    self.mark_materialized_input(source);
                 }
                 let dependencies = self.active_dependencies(e);
                 for dep in &dependencies {
@@ -2948,14 +3021,17 @@ impl Plan {
                     return;
                 }
                 self.visit(args[0], false, "", track_top);
-                if self.evaluates(e)
-                    || materialized
-                        && self
-                            .ast
-                            .projections(e)
-                            .iter()
-                            .any(|p| self.reads(p.expression))
+                let evaluates = self.evaluates(e);
+                if evaluates
+                    || self
+                        .ast
+                        .projections(e)
+                        .iter()
+                        .any(|p| self.reads(p.expression))
                 {
+                    if !evaluates && !forced {
+                        self.state.context_projections.insert(e);
+                    }
                     self.sites
                         .push(Site::new(e, "table", true, self.tables(e), forced));
                 }
@@ -2993,6 +3069,17 @@ impl Plan {
                 return;
             }
             "ADDCOLUMNS" | "SUMMARIZE" | "DISTINCT" => {
+                if kind == "SUMMARIZE"
+                    && !forced
+                    && !output
+                    && !materialized
+                    && let Some(site) = self.grouped_enumeration(e)
+                {
+                    self.visit_input(args[0], false);
+                    self.mark_grain(args[0], Some(e));
+                    self.sites.push(site);
+                    return;
+                }
                 if !forced {
                     self.visit_input(args[0], track_top && kind != "SUMMARIZE");
                 } else {
@@ -3033,6 +3120,9 @@ impl Plan {
             "FIRSTDATE" | "LASTDATE" | "FIRSTNONBLANK" | "LASTNONBLANK" | "CALENDAR"
             | "GENERATESERIES" => {
                 for &arg in &args {
+                    if matches!(kind.as_str(), "CALENDAR" | "GENERATESERIES") {
+                        self.state.reset_scalars.push((arg, None));
+                    }
                     self.visit_table_dependencies(arg, true, false);
                 }
             }
@@ -3061,9 +3151,27 @@ impl Plan {
             .push(Site::new(e, &kind, self.evaluates(e), tables, forced));
     }
 
+    fn counted_only(&self, call: Id) -> bool {
+        matches!(
+            self.parent_kind(self.consumer_expression(call)),
+            Some(VariableDeclaration | QueryVariableDefinition)
+        ) && !self.has_bound_use(call, |expr| {
+            self.ast
+                .ancestors(expr)
+                .into_iter()
+                .find(|&a| self.ast.kind(a) == CallExpression)
+                .is_none_or(|a| self.ast.function(a) != "COUNTROWS")
+        })
+    }
+
     fn bound_row_source(&self, call: Id) -> bool {
-        // Assigning another name is not itself a row use. Follow aliases until
-        // a consumer uses the value as something other than a filter argument.
+        self.has_bound_use(call, |expr| {
+            !parameters::is_filter_argument(&self.ast, expr)
+        })
+    }
+
+    fn has_bound_use(&self, call: Id, matches_use: impl Fn(Id) -> bool) -> bool {
+        // Assigning another name is not itself a use. Follow lexical aliases.
         let mut pending = vec![call];
         let mut seen = HashSet::new();
         while let Some(node) = pending.pop() {
@@ -3077,7 +3185,7 @@ impl Plan {
                 if seen.insert(declaration) {
                     pending.extend_from_slice(self.ast.var_uses(declaration));
                 }
-            } else if node != call && !parameters::is_filter_argument(&self.ast, expression) {
+            } else if node != call && matches_use(expression) {
                 return true;
             }
         }
@@ -3114,6 +3222,9 @@ impl Plan {
                 self.state.reset_scalars.push((p, Some(*table)));
                 // The consumer's context cannot reach a predicate evaluated in a VAR.
                 if materialized && (self.evaluates(p) || self.reads(p)) {
+                    if !self.counted_only(value) {
+                        self.grain_table_spans.insert(self.ast.span(value));
+                    }
                     self.sites
                         .push(Site::new(value, "FILTER", true, vec![], false));
                 }
@@ -3329,14 +3440,61 @@ impl Plan {
 }
 
 impl Plan {
+    fn grouped_enumeration(&mut self, summary: Id) -> Option<Site> {
+        let args = self.ast.args(summary);
+        let [filter, keys @ ..] = args.as_slice() else {
+            return None;
+        };
+        if keys.is_empty()
+            || self.ast.function(*filter) != "FILTER"
+            || !self.hint(*filter).is_empty()
+        {
+            return None;
+        }
+        let [all, predicate] = self.ast.args(*filter)[..] else {
+            return None;
+        };
+        if self.ast.function(all) != "ALL"
+            || !self.hint(all).is_empty()
+            || self.evaluates(predicate)
+            || self.reads(predicate)
+        {
+            return None;
+        }
+        let [source] = self.ast.args(all)[..] else {
+            return None;
+        };
+        if !matches!(self.ast.kind(source), QuotedName | IdentifierName)
+            || self.ast.is_variable(source)
+        {
+            return None;
+        }
+        let table = self.ast.name(source);
+        keys.iter()
+            .all(|&k| self.qualified(k).is_some_and(|(t, _)| eq(t, table)))
+            .then(|| Site::new(all, "enumeratedTable", false, vec![table.to_owned()], false))
+    }
+
     fn projected_enumeration(&mut self, projection: Id, forced: bool) -> Option<Site> {
         if self.ast.function(projection) != "SELECTCOLUMNS" || self.omitted(projection) {
             return None;
         }
-        let [filter, label, column] = self.ast.args(projection)[..] else {
+        let args = self.ast.args(projection);
+        let [filter, label, column, ref rest @ ..] = args[..] else {
             return None;
         };
         let bound_input = self.ast.kind(self.ast.unwrap(filter)) == IdentifierName;
+        if !rest.is_empty()
+            && (!bound_input
+                || rest.len() % 2 != 0
+                || rest.as_chunks::<2>().0.iter().any(|p| {
+                    !self.ast.is_label(p[0])
+                        || self.is_measure(self.ast.name(p[0]))
+                        || !self.same_column(column, p[1])
+                }))
+        {
+            return None;
+        }
         if bound_input
             && self.has_hints
             && (!self.hint(filter).is_empty()
@@ -3716,49 +3874,56 @@ impl Plan {
     }
 }
 
-fn aggregate(name: &str) -> bool {
+fn iterator_aggregate(name: &str) -> bool {
     matches!(
         name,
-        "SUM"
-            | "SUMX"
+        "SUMX"
             | "RANKX"
-            | "GEOMEAN"
             | "GEOMEANX"
-            | "COUNTROWS"
-            | "AVERAGE"
-            | "MIN"
-            | "MAX"
-            | "DISTINCTCOUNT"
-            | "DISTINCTCOUNTNOBLANK"
-            | "COUNT"
-            | "COUNTA"
             | "COUNTAX"
             | "COUNTX"
-            | "COUNTBLANK"
             | "AVERAGEX"
-            | "AVERAGEA"
-            | "MINA"
-            | "MAXA"
             | "MINX"
             | "MAXX"
-            | "PRODUCT"
             | "PRODUCTX"
-            | "MEDIAN"
             | "MEDIANX"
             | "CONCATENATEX"
-            | "STDEV.S"
-            | "STDEV.P"
             | "STDEVX.S"
             | "STDEVX.P"
-            | "VAR.S"
-            | "VAR.P"
             | "VARX.S"
             | "VARX.P"
-            | "PERCENTILE.INC"
-            | "PERCENTILE.EXC"
             | "PERCENTILEX.INC"
             | "PERCENTILEX.EXC"
     )
+}
+
+fn aggregate(name: &str) -> bool {
+    iterator_aggregate(name)
+        || matches!(
+            name,
+            "SUM"
+                | "GEOMEAN"
+                | "COUNTROWS"
+                | "AVERAGE"
+                | "MIN"
+                | "MAX"
+                | "DISTINCTCOUNT"
+                | "DISTINCTCOUNTNOBLANK"
+                | "COUNT"
+                | "COUNTA"
+                | "COUNTBLANK"
+                | "AVERAGEA"
+                | "MINA"
+                | "MAXA"
+                | "PRODUCT"
+                | "MEDIAN"
+                | "STDEV.S"
+                | "STDEV.P"
+                | "VAR.S"
+                | "VAR.P"
+                | "PERCENTILE.INC"
+                | "PERCENTILE.EXC"
+        )
 }
 
 fn filter_modifier(name: &str) -> bool {
