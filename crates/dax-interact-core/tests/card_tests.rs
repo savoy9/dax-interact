@@ -413,15 +413,23 @@ fn shared_operand_hints_take_effect_in_either_order() {
 
 #[test]
 fn delegated_target_cannot_override_an_excluded_input() {
-    let query = r#"DEFINE
--- @dax-interact: ignore-filters
-VAR keysSeen = VALUES('Account'[Key])
-EVALUATE CROSSJOIN(ROW("Sales", [Net sales EUR]),
+    let ignore = "-- @dax-interact: ignore-filters\n";
+    for (vars, input) in [
+        (
+            format!("DEFINE\n{ignore}VAR keysSeen = VALUES('Account'[Key])\n"),
+            "keysSeen".to_owned(),
+        ),
+        (String::new(), format!("({ignore}(VALUES('Account'[Key])))")),
+    ] {
+        let query = format!(
+            r#"{vars}EVALUATE CROSSJOIN(ROW("Sales", [Net sales EUR]),
 -- @dax-interact: filter-target
-TOPN(1, keysSeen, 'Account'[Key], ASC))"#;
-    let result = run_rewrite(query, &account_request(), Some(&schema_value()));
-    assert_eq!(result["status"], "refused", "{result}");
-    assert!(result["dax"].is_null() && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+TOPN(1, {input}, 'Account'[Key], ASC))"#
+        );
+        let result = run_rewrite(&query, &account_request(), Some(&schema_value()));
+        assert_eq!(result["status"], "refused", "{result}");
+        assert!(result["dax"].is_null() && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+    }
 }
 
 #[test]

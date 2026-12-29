@@ -1393,13 +1393,12 @@ impl Plan {
         let mut seen = HashSet::new();
         loop {
             visit(e);
-            let original = e;
-            e = self.ast.unwrap(e);
-            if original != e {
-                visit(e);
-            }
             match self.ast.kind(e) {
-                VariableExpression if let Some(ret) = self.ast.expr(e) => e = ret,
+                ParenthesizedExpression | VariableExpression
+                    if let Some(inner) = self.ast.expr(e) =>
+                {
+                    e = inner
+                }
                 IdentifierName
                     if seen.insert(e)
                         && let Some(v) = self.resolve_variable(e, true) =>
