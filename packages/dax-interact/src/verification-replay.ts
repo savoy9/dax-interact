@@ -64,10 +64,18 @@ function checkScope(scope: ExecutionScope) {
     throw new Error("Execution scope needs explicit model, effective identity and security context.");
 }
 
-function checkInteraction(value: unknown) {
-  if (value == null || (typeof value === "string" && !nonempty(value)) ||
-      !isDeepStrictEqual(JSON.parse(JSON.stringify(value)), value))
-    throw new Error("Expected a lossless JSON interaction state.");
+function interactionState(value: unknown): unknown {
+  if (value == null || (typeof value === "string" && !nonempty(value)))
+    throw new Error("Expected declared interaction state.");
+  // Fabric may include absent optional fields (e.g. highlight: undefined).
+  // Omit these, but never turn an unsupported selection into a JSON null.
+  return JSON.parse(JSON.stringify(value, function (_key, item) {
+    if (item === undefined && !Array.isArray(this)) return undefined;
+    if (item === null || typeof item === "boolean" || typeof item === "string" || Number.isFinite(item) ||
+        Array.isArray(item) || (typeof item === "object" && Object.getPrototypeOf(item) === Object.prototype))
+      return item;
+    throw new Error("Expected portable interaction values.");
+  }));
 }
 
 function elapsed(value: unknown): value is number {
@@ -76,16 +84,17 @@ function elapsed(value: unknown): value is number {
 
 export async function runVerification(input: VerificationRun): Promise<VerificationEvidence> {
   const plan = validateQueryPlan(input.plan);
-  const { interaction, scope } = structuredClone({ interaction: input.interaction, scope: input.scope });
+  const interaction = interactionState(input.interaction);
+  const { model, effectiveIdentity, securityContext, dataVersion } = input.scope;
+  const scope = Object.freeze({ model, effectiveIdentity, securityContext, dataVersion });
   checkScope(scope);
-  checkInteraction(interaction);
   const results: QueryResult[] = [];
   const metrics: Metrics = { physicalQueryCount: 0, clientElapsedMs: 0 };
   for (const request of plan.requests) {
     metrics.physicalQueryCount++;
     let response;
     try {
-      response = await input.runner(structuredClone(request), Object.freeze(scope));
+      response = await input.runner(structuredClone(request), scope);
     } catch (error) {
       return evidence({ ...metrics, clientElapsedMs: null }, { status: "executionFailed", error });
     }
@@ -209,7 +218,7 @@ export async function loadBaseline(directory: string): Promise<VerificationEvide
       mappings, accounting, complete, outputs } = manifest;
     checkApproval(approval);
     checkScope(scope);
-    checkInteraction(interaction);
+    interactionState(interaction);
     if (version !== 1 || !nonempty(scenarioId) || !nonempty(capturedAt) ||
         !Number.isFinite(Date.parse(capturedAt)) || !Array.isArray(accounting) || !Array.isArray(mappings) ||
         !Array.isArray(outputs) || metrics.physicalQueryCount !== mappings.length ||

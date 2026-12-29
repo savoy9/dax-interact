@@ -51,7 +51,7 @@ test("one host call per request, not per result set; a changed physical plan is 
 
 test("saved comparison policy and freshness are independent of age and verdict", async t => {
   const dir = await directory(t);
-  const policy = { tolerance: { absTol: "0.1" } };
+  const policy = { tolerance: { absTol: "0.1" }, outputs: { sales: { ordered: true } } };
   await saveBaseline(dir, await run(), { approval: "approved", policy });
   const path = join(dir, "manifest.json");
   const manifest = JSON.parse(await readFile(path, "utf8"));
@@ -106,6 +106,10 @@ test("Arrow round-trips positional cells, typed empty tables and all-BLANK colum
 
 test("scope differences require individual acknowledgment; interaction and requested outputs cannot be waived", async () => {
   const a = await run();
+  const optional = await run({ interaction: { ...interaction, highlight: undefined } });
+  assert.equal(summary(a, optional).status, "match");
+  await assert.rejects(run({ interaction: { filters: [NaN] } }), /portable/);
+  await assert.rejects(run({ interaction: { filters: [undefined] } }), /portable/);
   for (const key of ["model", "effectiveIdentity", "securityContext"]) {
     const b = await run({ scope: { ...scope, [key]: "other" } });
     assert.equal(summary(a, b).status, "inconclusive");

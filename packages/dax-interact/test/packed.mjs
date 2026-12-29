@@ -20,6 +20,8 @@ export function installPacked(root) {
 
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "vite-example", type: "module" }));
   npm(root, "install", "--offline", "--no-audit", "--no-fund", "./" + pack.filename);
+  // The optional Arrow peer must not be required for in-memory host verification.
+  execFileSync(process.execPath, ["--input-type=module", "-e", 'import "dax-interact/verification/replay"'], { cwd: root });
   const installed = join(root, "node_modules", "dax-interact");
   const { rayfinDocs } = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
   for (const page of ["SKILL.md", "examples.md"])
