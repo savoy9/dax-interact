@@ -41,10 +41,10 @@ export interface HighlightComparison extends ComparisonResult {
 }
 
 // The connector normalizer expects exact large IDs as strings, not JS numbers.
-function connectorTable(table: LogicalTable) {
-  if (!table.rows.some(row => row.some(cell => typeof cell === "bigint"))) return table;
-  return { ...table, rows: table.rows.map(row => row.map((cell, i) =>
-    typeof cell === "bigint" && (table.columns[i]?.type === "wholeNumber" || table.columns[i]?.type === "fixedDecimal")
+function connectorTable({ columns, rows }: LogicalTable) {
+  if (!rows.some(row => row.some(cell => typeof cell === "bigint"))) return { columns, rows };
+  return { columns, rows: rows.map(row => row.map((cell, i) =>
+    typeof cell === "bigint" && (columns[i]?.type === "wholeNumber" || columns[i]?.type === "fixedDecimal")
       ? String(cell) : cell)) };
 }
 
