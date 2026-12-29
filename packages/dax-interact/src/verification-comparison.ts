@@ -37,7 +37,8 @@ export interface ComparisonResult {
   getCounterexample(output: string): { reference?: ExampleSide; candidate?: ExampleSide } | undefined;
 }
 
-type ScenarioEvidence = MappedOutputs | { status: "executionFailed" };
+type ExecutionFailure = { status: "executionFailed" };
+type ScenarioEvidence = MappedOutputs | ExecutionFailure;
 export interface ScenarioComparisonInput {
   coverage: ScenarioCoverage;
   meaningfulness?: ReturnType<typeof assessMeaningfulness>;
@@ -50,6 +51,10 @@ function exclusions(side: MappedOutputs) {
     rows: side.accounting.filter(entry => entry.kind === "excludedRow").length,
     columns: side.accounting.filter(entry => entry.kind === "excludedColumn").length,
   };
+}
+
+function failed(side?: ScenarioEvidence): side is ExecutionFailure {
+  return !!side && "status" in side && side.status === "executionFailed";
 }
 
 export type ScenarioComparison = { scenarioId: string } & (
@@ -67,8 +72,7 @@ export function compareScenario({ coverage, meaningfulness, reference, candidate
   const scenarioId = coverage.id;
   if (coverage.status !== "covered") return { scenarioId, status: coverage.status };
   if (meaningfulness?.status === "invalidTestCase") return { scenarioId, status: "invalidTestCase" };
-  if ((reference && "status" in reference) || (candidate && "status" in candidate))
-    return { scenarioId, status: "executionFailed" };
+  if (failed(reference) || failed(candidate)) return { scenarioId, status: "executionFailed" };
   if (meaningfulness?.status === "notObserved")
     return { scenarioId, status: "inconclusive", reason: "notObserved" };
   if (!reference || !candidate)
