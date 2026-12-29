@@ -259,17 +259,18 @@ test("an explicitly included uppercase literal-star query loads and gets a decla
     assert.match(readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8"), /"\*\.DAX\?interact"/);
   });
 
-// Change a directory after inventory but before the selection is cached.
+// Change a directory immediately after reading one input, before the selection is cached.
 async function retargetDuringRead(t, file, link, destination, compile) {
   const read = fs.readFileSync, target = realpathSync.native(file);
   let retargeted = false;
   const hook = t.mock.method(fs, "readFileSync", (path, ...args) => {
-    if (!retargeted && path === target) {
+    const contents = read(path, ...args);
+    if (!retargeted && (path === file || path === target)) {
       fs.unlinkSync(link);
       symlinkSync(destination, link, "junction");
       retargeted = true;
     }
-    return read(path, ...args);
+    return contents;
   });
   syncBuiltinESMExports();
   try {
@@ -318,6 +319,11 @@ test("retargeted selected ancestors refresh membership even when all existing fi
 });
 
 test("retargeting the project root during compilation refreshes membership on the next edit", async t => {
+  await t.test("after reading config", t => retargetProjectRoot(t, "dax-interact.config.json"));
+  await t.test("after reading a shared query", t => retargetProjectRoot(t, join("nested", "count.dax")));
+});
+
+async function retargetProjectRoot(t, input) {
   const parent = mkdtempSync(join(tmpdir(), "dax-root-"));
   t.after(() => rmSync(parent, { recursive: true, force: true }));
   const root = join(parent, "project"), shared = join(parent, "shared");
@@ -325,7 +331,8 @@ test("retargeting the project root during compilation refreshes membership on th
   mkdirSync(shared);
   for (const dir of [first, second]) {
     mkdirSync(dir);
-    writeFileSync(join(dir, "dax-interact.config.json"), JSON.stringify({ include: ["**/*.dax"] }));
+    const include = dir === first ? ["nested/*.dax"] : ["**/*.dax"];
+    writeFileSync(join(dir, "dax-interact.config.json"), JSON.stringify({ include }));
     symlinkSync(shared, join(dir, "nested"), "junction");
   }
   symlinkSync(first, root, "junction");
@@ -338,14 +345,14 @@ test("retargeting the project root during compilation refreshes membership on th
   const plugin = daxPlugin();
   plugin.configResolved(dev.config);
   plugin.configureServer(dev);
-  await retargetDuringRead(t, file, root, second,
+  await retargetDuringRead(t, join(root, input), root, second,
     () => plugin.buildStart.call({ addWatchFile() {}, warn() {} }));
   const types = () => readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
   assert.doesNotMatch(types(), /new\.dax\?interact/);
   await plugin.hotUpdate.call({ environment: dev.environments.client },
     { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
   assert.match(types(), /new\.dax\?interact/);
-});
+}
 
 test("query edits reuse selection and parse a shared model once, but retargeting refreshes membership", async t => {
   const { root } = buildProject(t, JSON.stringify({ include: ["selected/*.dax"], schema: "model.json" }), "");

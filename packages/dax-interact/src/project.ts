@@ -87,8 +87,7 @@ export interface InventoryOptions {
 function collectQueries(path: string, files: string[], ancestors: Set<string>, options: InventoryOptions, linked = false) {
   // Only suppress cycles; distinct aliases must each appear under their original path.
   const target = realpathSync.native(path);
-  // The root has no parent entry here and may itself resolve through a link.
-  if (linked || ancestors.size === 0) options.onDirectoryLink?.(path, target);
+  if (linked) options.onDirectoryLink?.(path, target);
   if (ancestors.has(target)) return;
   ancestors.add(target);
   const base = prefix(path);
@@ -142,6 +141,8 @@ export function resolveQueries(engine: WasmEngine, start: string,
     result = queryPaths(path, hasConfig).map(path => ({ path, strict: false }));
   } else {
     const root = dirname(project);
+    // The config determines membership, so snapshot its root before reading either input.
+    options.onDirectoryLink?.(root, realpathSync.native(root));
     const raw = read(project);
     const paths = (file ? [path] : inventory(root, options)).map(p => {
       const child = relative(root, p);
