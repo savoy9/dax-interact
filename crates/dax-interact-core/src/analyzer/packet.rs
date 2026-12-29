@@ -47,7 +47,14 @@ impl Plan {
             if self.ast.function(source) == "SELECTCOLUMNS" {
                 self.sites
                     .push(Site::new(source, "table", true, self.tables(source), false));
+            } else if self.ast.function(source) == "CALCULATETABLE"
+                && self.card_projection(source).is_some()
+            {
+                self.visit_cards(&[source]);
             } else {
+                if self.ast.function(source) == "TOPN" {
+                    self.mark_materialized_input(source);
+                }
                 self.visit(source, false, "", true);
             }
         }
@@ -73,20 +80,7 @@ impl Plan {
             return Err((union, "Cannot infer the inputs of this UNION."));
         }
         let mut sources = Vec::new();
-        let first = self.resolve_input(branches[0]);
-        let mut names: Vec<_> = ast
-            .projections(first)
-            .iter()
-            .map(|c| key(&c.alias))
-            .collect();
-        if ast.function(first) == "SUMMARIZECOLUMNS" {
-            names.extend(
-                ast.args(first)
-                    .into_iter()
-                    .take_while(|&a| !ast.is_label(a))
-                    .filter_map(|a| self.qualified(a).map(|(_, c)| key(c))),
-            );
-        }
+        let names = self.packet_output_names(branches[0]);
         for &branch in branches {
             let call = self.resolve_input(branch);
             let kind = ast.function(call);
@@ -100,7 +94,12 @@ impl Plan {
                     "Cannot identify this UNION branch's projected evaluations.",
                 ));
             }
-            if kind != "SUMMARIZECOLUMNS" && columns.len() != names.len() {
+            let width = if kind == "SUMMARIZECOLUMNS" {
+                self.packet_output_names(call).len()
+            } else {
+                columns.len()
+            };
+            if width != names.len() {
                 return Err((branch, "UNION branches have different projected widths."));
             }
             if kind != "SELECTCOLUMNS" {
@@ -171,7 +170,7 @@ impl Plan {
             for col in &columns {
                 let value = col.expression;
                 if let Some(counted) = self.count_input(value) {
-                    if !self.packet_body(branches, input, &columns, counted) {
+                    if !self.packet_body(branches, call, &columns, counted) {
                         return Err((
                             counted,
                             "This header does not count a matching UNION body in the same context.",
@@ -266,8 +265,9 @@ impl Plan {
         }
     }
 
-    fn packet_body(&self, branches: &[Id], title: Id, header: &[Projection], counted: Id) -> bool {
+    fn packet_body(&self, branches: &[Id], call: Id, header: &[Projection], counted: Id) -> bool {
         let ast = &self.ast;
+        let title = self.resolve_input(ast.args(call)[0]);
         let table = self.resolve_input(counted);
         if ast.function(title) != "SUMMARIZECOLUMNS"
             || !ast
@@ -292,13 +292,15 @@ impl Plan {
         }
         branches.iter().any(|&branch| {
             let body = self.resolve_input(branch);
-            ast.function(body) == "SELECTCOLUMNS"
+            body != call
+                && ast.function(body) == "SELECTCOLUMNS"
                 && ast
                     .args(body)
                     .first()
                     .is_some_and(|&input| self.resolve_input(input) == table)
                 && header.iter().zip(ast.projections(body)).all(|(h, b)| {
-                    eq(&h.alias, &b.alias)
+                    self.count_input(b.expression).is_none()
+                        && eq(&h.alias, &b.alias)
                         && (!ast.is_label(h.expression)
                             || !ast.is_label(b.expression)
                             || ast.name(h.expression) == ast.name(b.expression))

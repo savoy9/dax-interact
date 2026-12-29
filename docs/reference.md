@@ -360,11 +360,10 @@ The example requires 199 files, including repeated templates. It reuses the hist
 | Rust build | Automatic check / slicer / cross-filter passes | Configured passes | Filtering refusals / other failures | Highlight single / dual / refused / no outputs |
 |---|---:|---:|---:|---:|
 | `8bd21c0` | 113 / 113 / 113 | 0 | 86 / 0 | 88 / 25 / 83 / 3 |
-| UNION traversal | 192 / 192 / 192 | 0 | 7 / 0 | 88 / 25 / 83 / 3 |
-| With card support (`a3e2b56` plus traversal fixes) | 199 / 199 / 199 | 0 | 0 / 0 | 88 / 30 / 81 / 0 |
-| With cards and targeting (`0f1b605` plus traversal fixes) | 199 / 199 / 199 | 0 | 0 / 0 | 88 / 30 / 81 / 0 |
+| UNION traversal alone on `8bd21c0` | 192 / 192 / 192 | 0 | 7 / 0 | 88 / 25 / 83 / 3 |
+| UNION traversal with cards and the merged context fixes (base `a2ae6cf`) | 199 / 199 / 199 | 0 | 0 / 0 | 88 / 30 / 81 / 0 |
 
-The seven cases requiring card support are two standalone comparison rows, three wide card joins and two mixed packets. The last two rows are isolated integration checks, not additional features of the UNION traversal. No query configuration was needed or supplied.
+The seven cases requiring card support are two standalone comparison rows, three wide card joins and two mixed packets. The integrated run needed no query configuration.
 
 These counts measure rewriting, not live execution. For the original sparse countries and countries/categories packets, Canada, December and clear rewrites matched explicit title and pre-rank placements. The available live model lacked the corpus month and category fields. An [adapted two-visual control](../crates/dax-interact-core/tests/fixtures/fused.dax.txt) used 2011, country and color instead. Its ordered labels, sales, titles and counts matched independent per-key calculations for clear, Canada (outside the unfiltered top two) and a disjoint year. The disjoint result retained both empty headers and the static metadata row.
 

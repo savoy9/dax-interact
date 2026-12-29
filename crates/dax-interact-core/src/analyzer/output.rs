@@ -487,6 +487,14 @@ impl Plan {
         Ok((pairs.len() == selected.len()).then_some(pairs))
     }
 
+    pub(super) fn packet_output_names(&self, branch: Id) -> Vec<String> {
+        self.shape(branch, 0, &mut HashMap::new())
+            .columns
+            .iter()
+            .map(|column| key(column.name))
+            .collect()
+    }
+
     fn shape<'a>(
         &'a self,
         expr: Id,

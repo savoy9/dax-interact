@@ -103,6 +103,67 @@ fn context_reading_summary_is_not_skipped_when_another_branch_has_a_measure() {
 }
 
 #[test]
+fn ranked_projection_reads_the_selection_before_topn() {
+    let dax = r#"DEFINE
+    VAR Candidates = SELECTCOLUMNS(ROW("K", 1), "Flag", IF(ISFILTERED('Account'[Account Type]), 1, 0))
+    VAR Winner = TOPN(1, Candidates, [Flag], DESC)
+    EVALUATE UNION(SELECTCOLUMNS(Winner, "X", [Flag]), ROW("X", [Net sales EUR]))"#;
+    let result = success(dax, &account_request(), None);
+    let out = result["dax"].as_str().unwrap();
+    assert!(
+        out.contains("VAR Candidates = CALCULATETABLE(SELECTCOLUMNS("),
+        "{out}"
+    );
+    assert!(out.contains("TOPN(1, Candidates, [Flag], DESC)"), "{out}");
+    assert!(
+        out.contains(r#"CALCULATETABLE(ROW("X", [Net sales EUR])"#),
+        "{out}"
+    );
+}
+
+#[test]
+fn bound_card_and_sibling_receive_the_same_syntax_only_filter() {
+    let dax = r#"DEFINE
+    VAR CardRows = CALCULATETABLE(ROW("S", 'Sales'[Amount]), TREATAS({2011}, 'Dates'[Year]))
+    EVALUATE UNION(SELECTCOLUMNS(CardRows, "X", [S]), ROW("X", [Amount]))"#;
+    let result = run_rewrite(dax, &account_request(), None);
+    let out = result["dax"].as_str().unwrap();
+    assert!(
+        out.contains("'Dates'[Year]), KEEPFILTERS(__ix_f1))"),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#"CALCULATETABLE(ROW("X", [Amount]), KEEPFILTERS(__ix_f1))"#),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_header_cannot_be_its_own_counted_body() {
+    let title = r#"SUMMARIZECOLUMNS(PeriodRows, "Title", IGNORE('FactInternetSales'[Caption]))"#;
+    let dax = FUSED
+        .replacen(title, "CountryTitle", 1)
+        .replace("EVALUATE", &format!("VAR CountryTitle = {title}\nEVALUATE"))
+        .replace("COUNTROWS(RankedCountries)", "COUNTROWS(CountryTitle)");
+    let result = run_rewrite(&dax, &account_request(), None);
+    assert_eq!(result["status"], "refused", "{result}");
+    assert!(has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+    assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+}
+
+#[test]
+fn packet_width_and_order_include_rollup_keys_and_flags() {
+    let dax = r#"EVALUATE UNION(
+        SUMMARIZECOLUMNS(ROLLUPADDISSUBTOTAL('Account'[Account Type], "Total"), "Sales", [Net sales EUR]),
+        ROW("Kind", "Static", "Flag", FALSE(), "Value", 0)
+    ) ORDER BY [Total]"#;
+    let result = success(dax, &account_request(), None);
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains(r#""Total"), KEEPFILTERS("#), "{out}");
+    assert!(out.ends_with("ORDER BY [Total]"), "{out}");
+}
+
+#[test]
 fn shared_literal_inputs_leave_calculations_at_their_consumers() {
     let dax = r#"DEFINE VAR Labels = ROW("Label", "All")
     EVALUATE UNION(
