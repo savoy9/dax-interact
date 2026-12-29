@@ -426,6 +426,34 @@ return { all, highlighted }; // Interaction Manager target data; already aligned
 
 Calls without `analysis` retain the legacy `groupingKeys` and `measures` interface: unique headers, `paired` defaulting to a `__hl_` prefix inside connector brackets, and paired rows considered present unless `pairedPresence` says otherwise. Use the analysis-aware interface for selected outputs and unknown membership.
 
+### Verify highlight strategies offline
+
+Use `dax-interact/verification/highlights` for **one resolved interaction** and one prepared binding at a time. Supply observed tables with unique logical column names, Power BI semantic `type` descriptors and positional cells (`null` for BLANK). Keep grouping key representations consistent between each baseline and subset. Use the actual rewrite metadata and physical query counts, not the requested strategy.
+
+```ts
+import { compareHighlightOutputs } from "dax-interact/verification/highlights";
+
+const contract = {
+  analysis: prepared.analysis, groupingKeys, highlightOutputs, active: true, expectedBaselineId,
+};
+const reference = {
+  appliedStrategy: paired.appliedStrategy, addedOutputColumns: paired.addedOutputColumns,
+  table: pairedTable, pairedPresence, physicalQueryCount: 1,
+};
+const report = compareHighlightOutputs(contract, reference, {
+  appliedStrategy: dual.appliedStrategy, addedOutputColumns: dual.addedOutputColumns,
+  table: baseline, highlightTable: subset, physicalQueryCount: 2,
+});
+const replay = compareHighlightOutputs(contract, reference, {
+  appliedStrategy: cached.appliedStrategy, addedOutputColumns: cached.addedOutputColumns,
+  table: subset, cachedBaseline, physicalQueryCount: 1,
+});
+```
+
+The `baseline` and `highlighted` outputs use the same exact grouping keys and logical comparison policy. The optional fourth argument accepts `columns`, `ordered`, `tolerance`, `tolerances` and `numericCompatibility`. The highlighted table retains unselected baseline values but uses the observed selected columns' types. `membership` compares independent presence evidence by key. Set `active: false` for a clear (no applied highlight mode), not for an empty active subset.
+
+Missing paired presence or subset-only groups prevent a match; observed differences still count. A duplicate reference identity is inconclusive, while a new candidate duplicate is a difference. A missing or mismatched host baseline ID makes cached evidence inconclusive. A refresh difference alone does not invalidate compatible evidence. Physical counts are reported separately. Keep `highlightEvidence(contract, observation)` and `report.getCounterexample("highlighted")` local: they expose values. Serializing the report omits the rows. No queries are run and no cache keys are generated.
+
 ## Suggest bindings at authoring time
 
 Use `client.suggestBindings(query)` or `suggestBindings(query, client)` with a DAX string or query definition. For example, with a client whose schema includes `Item[Color]`:
