@@ -120,13 +120,35 @@ EVALUATE CROSSJOIN(totals, comparisons)"#
 }
 
 #[test]
-fn syntax_only_card_filters_an_earlier_qualified_measure_at_its_definition() {
-    let query = r#"DEFINE VAR earlier = INT('Invoices'[Net sales EUR])
-EVALUATE CROSSJOIN(ROW("Before", earlier), ROW("Now", [Net sales EUR]))"#;
+fn card_filters_an_earlier_qualified_measure_at_its_definition() {
+    for value in ["earlier", r#"FORMAT(earlier, "0")"#, "ROUND(earlier, 0)"] {
+        let query = format!(
+            r#"DEFINE VAR earlier = INT('Invoices'[Net sales EUR])
+EVALUATE CROSSJOIN(ROW("Before", {value}), ROW("Now", [Net sales EUR]))"#
+        );
+        for model in [None, Some(&schema_value())] {
+            let result = run_rewrite(&query, &account_request(), model);
+            let dax = result["dax"].as_str().unwrap();
+            assert!(
+                dax.contains(
+                    "VAR earlier = CALCULATE(INT('Invoices'[Net sales EUR]), KEEPFILTERS("
+                ),
+                "{dax}"
+            );
+        }
+    }
+}
+
+#[test]
+fn syntax_only_card_filters_a_materialized_row_with_a_qualified_measure() {
+    let query = r#"DEFINE VAR earlier = ROW("Val", 'Invoices'[Net sales EUR])
+EVALUATE CROSSJOIN(ROW("Before", MAXX(earlier, [Val])), ROW("Now", [Net sales EUR]))"#;
     let result = run_rewrite(query, &account_request(), None);
     let dax = result["dax"].as_str().unwrap();
     assert!(
-        dax.contains("VAR earlier = CALCULATE(INT('Invoices'[Net sales EUR]), KEEPFILTERS("),
+        dax.contains(
+            r#"VAR earlier = CALCULATETABLE(ROW("Val", 'Invoices'[Net sales EUR]), KEEPFILTERS("#
+        ),
         "{dax}"
     );
 }
@@ -145,19 +167,23 @@ fn qualified_card_local_keeps_interaction_outside_the_authored_reset() {
 
 #[test]
 fn an_external_table_consumer_cannot_be_treated_as_a_scalar_initializer() {
-    let query = format!(
-        r#"{PERIOD}
-VAR candidates = SAMPLE(1, SUMMARIZECOLUMNS('Account'[Key], "Value", [Net sales EUR]), [Value], DESC)
-EVALUATE CROSSJOIN({SUMMARY}, CALCULATETABLE(
-    VAR n = COUNTROWS(candidates)
-    RETURN ROW("Sampled", n), PeriodRows))"#
-    );
-    for consumer in [
-        "COUNTROWS(candidates)",
-        "TOCSV(candidates)",
-        "GEOMEANX(candidates, [Value])",
+    let summary = r#"SUMMARIZECOLUMNS('Account'[Key], "Value", [Net sales EUR]), [Value]"#;
+    for (input, consumer) in [
+        (summary, "COUNTROWS(candidates)"),
+        (summary, "TOCSV(candidates)"),
+        (summary, "GEOMEANX(candidates, [Value])"),
+        (
+            "'Account', 'Account'[Key]",
+            "MAXX(candidates, 'Account'[Key])",
+        ),
     ] {
-        let query = query.replace("COUNTROWS(candidates)", consumer);
+        let query = format!(
+            r#"{PERIOD}
+VAR candidates = SAMPLE(1, {input}, DESC)
+EVALUATE CROSSJOIN({SUMMARY}, CALCULATETABLE(
+    VAR n = {consumer}
+    RETURN ROW("Sampled", n), PeriodRows))"#
+        );
         let result = run_rewrite(&query, &account_request(), Some(&schema_value()));
         assert_eq!(result["status"], "refused", "{result}");
         assert!(result["dax"].is_null() && result["highlightDax"].is_null());

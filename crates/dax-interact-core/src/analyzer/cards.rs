@@ -1,38 +1,35 @@
 use super::*;
 
 impl Plan {
-    // Unknown initializer functions may return tables. A direct card value
-    // or scalar operator establishes the role; an arbitrary argument cannot.
-    pub(super) fn scalar_card_uses(&self, var: Variable) -> bool {
+    pub(super) fn card_column_argument(&self, node: Id) -> bool {
         let ast = &self.ast;
-        let mut pending = self.visible_uses(var);
-        let mut seen = HashSet::new();
-        while let Some(id) = pending.pop() {
-            let expr = self.consumer_expression(id);
-            match self.parent_kind(expr) {
-                Some(BinaryExpression | PrefixUnaryExpression) => continue,
-                Some(VariableDeclaration | QueryVariableDefinition) => {
-                    let declaration = ast.parent(expr).unwrap();
-                    if seen.insert(declaration) {
-                        pending.extend_from_slice(ast.var_uses(declaration));
-                    }
-                }
-                Some(Argument) => {
-                    let Some(call) = parameters::argument_call(ast, expr) else {
-                        return false;
-                    };
-                    if ast.function(call) == "IGNORE" {
-                        pending.push(call);
-                    } else if !matches!(ast.function(call), "ROW" | "SUMMARIZECOLUMNS")
-                        || !ast.projections(call).iter().any(|p| p.expression == expr)
-                    {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-        true
+        parameters::requires_table_or_column(ast, node)
+            || parameters::argument_call(ast, node).is_some_and(|call| {
+                let args = ast.args(call);
+                ast.function(call) == "LOOKUPVALUE"
+                    && args
+                        .iter()
+                        .position(|&arg| arg == node)
+                        .is_some_and(|i| i == 0 || i % 2 == 1 && i + 1 < args.len())
+            })
+    }
+
+    // Check both ends of a materialization. A scalar consumer can coerce a
+    // single-cell table, but that does not make its producer a scalar.
+    pub(super) fn ambiguous_card_value(&self, expr: Id) -> bool {
+        let ast = &self.ast;
+        let value = self.resolve_input(expr);
+        ast.kind(value) == TableConstructorExpression
+            || matches!(ast.function(value), "SAMPLE" | "TOPNSKIP")
+            || self.has_bound_use(expr, |usage| {
+                self.card_column_argument(usage)
+                    || parameters::is_filter_argument(ast, usage)
+                    || parameters::argument_call(ast, usage).is_some_and(|call| {
+                        let name = ast.function(call);
+                        (iterator_aggregate(name) || matches!(name, "TOCSV" | "TOJSON"))
+                            && ast.args(call).first() == Some(&usage)
+                    })
+            })
     }
 
     pub(super) fn card_projection(&self, operand: Id) -> Option<Id> {
@@ -78,20 +75,24 @@ impl Plan {
                 return;
             };
             self.visit(operand, false, "", false);
-            // A card has no grouping columns to supply lineage. Without a
-            // schema, even a qualified member may be a measure.
-            let source = self.resolve_input(operand);
-            if self.model.schema.is_null()
-                || self
-                    .ast
-                    .projections(projection)
-                    .iter()
-                    .any(|p| self.reads(p.expression))
-            {
-                for site in &mut self.sites {
-                    if site.node == projection || site.node == source {
-                        site.evaluates = true;
-                    }
+            self.mark_card_evaluation(operand, projection);
+        }
+    }
+
+    pub(super) fn mark_card_evaluation(&mut self, operand: Id, projection: Id) {
+        // A card has no grouping columns to supply lineage. Without a
+        // schema, even a qualified member may be a measure.
+        let source = self.resolve_input(operand);
+        if self.model.schema.is_null()
+            || self
+                .ast
+                .projections(projection)
+                .iter()
+                .any(|p| self.reads(p.expression))
+        {
+            for site in &mut self.sites {
+                if site.node == projection || site.node == source {
+                    site.evaluates = true;
                 }
             }
         }

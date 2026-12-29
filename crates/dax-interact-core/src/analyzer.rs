@@ -1551,7 +1551,10 @@ impl Plan {
         // before the card or inside an authored reset.
         if self.model.schema.is_null()
             && self.state.card_scalars.contains(&expr)
-            && self.nodes(expr).any(|n| self.ast.kind(n) == QualifiedName)
+            && self.nodes(expr).any(|n| {
+                self.ast.kind(n) == QualifiedName
+                    && !self.card_column_argument(self.consumer_expression(n))
+            })
         {
             return true;
         }
@@ -2341,14 +2344,13 @@ impl Plan {
             TableConstructorExpression | VariableExpression
         ) || self.ast.kind(value) == CallExpression && !scalar_function(self.ast.function(value))
         {
-            if !evaluates && forced.is_none() && !required {
-                return;
-            }
             if !self.state.card_scalars.contains(&expr) {
-                self.ambiguous(expr);
+                if evaluates || forced.is_some() || required {
+                    self.ambiguous(expr);
+                }
                 return;
             }
-            if self.ast.kind(value) == TableConstructorExpression || !self.scalar_card_uses(v) {
+            if self.ambiguous_card_value(expr) {
                 self.state.ambiguous = true;
                 self.diagnostic(
                     "DAXR2004_AMBIGUOUS_FILTER_TARGET",
@@ -2360,6 +2362,9 @@ impl Plan {
                     expr,
                     "warning",
                 );
+                return;
+            }
+            if !evaluates && forced.is_none() && !required {
                 return;
             }
         }
@@ -3527,6 +3532,9 @@ impl Plan {
                         continue;
                     }
                     self.visit(dep.expression, false, hint, false);
+                    if card && let Some(projection) = self.card_projection(dep.expression) {
+                        self.mark_card_evaluation(dep.expression, projection);
+                    }
                     pairable = false;
                 } else {
                     let reads = self.reads_filter_context(value);
