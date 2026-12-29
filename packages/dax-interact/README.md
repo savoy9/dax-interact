@@ -473,7 +473,29 @@ In development, edits to DAX, config or model snapshots refresh the imports. Wit
 
 New queries matching project include patterns also refresh imports and declarations, even in sibling directories outside the Vite root. An empty sibling directory still produces the CLI's no-match diagnostic; adding the first matching query clears it without restarting Vite.
 
-Vite's `server.fs` policy must allow both the selected path and its real target for `?interact` imports. Denied queries are still checked, but their dev declarations use general SDK types without literal settings. If a denied query fails validation, the overlay directs you to run `dax-interact check` locally. Allowed diagnostics retain their details and one-based columns, as in the CLI. Correct any errors shown in the Vite overlay to resume. Production builds fail on incompatible queries or strict warnings.
+#### Sibling queries in development
+
+Client and SSR `?interact` imports follow the same Vite `server.fs` policy. It must allow both the selected path and its real target. By default, direct requests outside the workspace are restricted. Vite can allow files imported by app code, so a working relative import does not imply that a direct request will work.
+
+For example, let `app/` be the Vite root and `queries/` its sibling, with `"include": ["queries/*.dax"]` in their parent's `dax-interact.config.json`. To import `../queries/count.dax?interact` from `app/entry.js`, explicitly allow the query directory, not the entire parent. Setting `server.fs.allow` replaces Vite's automatic workspace detection, so keep the workspace in the list:
+
+```ts
+// app/vite.config.ts
+import { fileURLToPath } from "node:url";
+import { defineConfig, searchForWorkspaceRoot } from "vite";
+import { daxPlugin } from "dax-interact/build";
+
+const root = fileURLToPath(new URL(".", import.meta.url));
+const queries = fileURLToPath(new URL("../queries/", import.meta.url));
+
+export default defineConfig({
+  root,
+  plugins: [daxPlugin()],
+  server: { fs: { allow: [searchForWorkspaceRoot(root), queries] } },
+});
+```
+
+Denied queries are still checked, but their dev declarations use general SDK types without literal settings. If a denied query fails validation, the overlay directs you to run `dax-interact check` locally. Allowed diagnostics retain their details and one-based columns, as in the CLI. Correct any errors shown in the Vite overlay to resume. Production builds fail on incompatible queries or strict warnings.
 
 ### Explicit file checks
 

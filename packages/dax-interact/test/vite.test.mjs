@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
-import { build, createLogger, createServer, normalizePath, preview } from "vite";
+import { build, createLogger, createServer, normalizePath, preview, searchForWorkspaceRoot } from "vite";
 import { installPacked } from "./packed.mjs";
 import { DaxClient } from "dax-interact";
 import { daxPlugin } from "dax-interact/build";
@@ -627,6 +627,50 @@ test("dev declarations omit denied selected paths and real targets without chang
     assert.doesNotMatch(types(), /LOCAL_VALUE|DENIED_/);
   } finally {
     await duplicate.close();
+  }
+});
+
+test("SSR and browser imports of sibling queries share Vite's development file policy", async t => {
+  const project = mkdtempSync(join(tmpdir(), "dax-sibling-"));
+  t.after(() => rmSync(project, { recursive: true, force: true }));
+  const root = join(project, "app"), queries = join(project, "queries");
+  mkdirSync(root);
+  mkdirSync(queries);
+  writeFileSync(join(root, "package.json"), JSON.stringify({ workspaces: ["packages/*"] }));
+  writeFileSync(join(project, "dax-interact.config.json"), JSON.stringify({ include: ["queries/*.dax"] }));
+  const dax = 'EVALUATE ROW("N", 1)';
+  writeFileSync(join(queries, "count.dax"), dax);
+  writeFileSync(join(root, "index.html"), "<!doctype html>");
+  writeFileSync(join(root, "entry.js"), 'export { default } from "../queries/count.dax?interact";');
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const allow = [searchForWorkspaceRoot(root), queries];
+  for (const fs of [undefined, { allow }, { allow, deny: ["**/count.dax"] }]) {
+    const logger = createLogger("silent"), errors = [];
+    logger.error = message => errors.push(message);
+    const dev = await (await createServer({ root, customLogger: logger, plugins: [daxPlugin()],
+      server: { port: 0, fs } })).listen();
+    try {
+      // Vite can mark files as safe when resolving an import from app code.
+      // Check the default restriction on direct requests before resolving that entry.
+      const url = `/@fs/${normalizePath(join(queries, "count.dax"))}`;
+      const ssr = () => dev.ssrLoadModule(fs ? "/entry.js" : `${url}?interact`);
+      const page = await browser.newPage();
+      await page.goto(dev.resolvedUrls.local[0]);
+      const client = () => page.evaluate(async id => (await import(id)).default, fs ? "/entry.js" : `${url}?import&interact`);
+      if (fs && !fs.deny) {
+        assert.equal((await ssr()).default.dax, dax);
+        assert.equal((await client()).dax, dax);
+      } else {
+        await assert.rejects(ssr(), /server\.fs/);
+        errors.length = 0;
+        await assert.rejects(client());
+        assert.match(errors.join("\n"), /server\.fs/);
+      }
+      await page.close();
+    } finally {
+      await dev.close();
+    }
   }
 });
 
