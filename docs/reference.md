@@ -186,6 +186,8 @@ At preparation, each target ID maps to a nonempty list of selectors. Each select
 
 Pass configuration once to `prepare`, then send only request `targets`. Omit a target or clear its predicates to keep just global and authored context. Target filters intersect; replacement and parameter bindings remain query-wide. Different targets cannot own the same expression. Distinct consumers can share a materialized evaluation until a request needs incompatible filters there: supply the same filters or author independent table VARs. Unknown targets and unsafe placements refuse the entire rewrite without DAX.
 
+For `SELECTCOLUMNS(CROSSJOIN(SalesCards, OtherCards), ...)`, a `tableVar` selector for `SalesCards` filters just that card when its evaluation is independent. A literal discriminator on the projection instead selects the whole branch. Do not assign the branch and a nested card to different targets. To highlight a nested card independently, expose it as a top-level operand.
+
 `highlights` and `highlightOutputs` belong together within a target; `highlightMode` and `baselineCached` are packet-wide. Active target highlights currently refuse rather than falling back to ordinary filtering. For paired outputs, `addedOutputColumns` can carry `targetIds` on a highlight column to identify participating targets; absence denotes a global pair.
 
 ### Named query bindings

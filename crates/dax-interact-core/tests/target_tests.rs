@@ -498,8 +498,36 @@ fn nested_card_selection_does_not_spill_into_siblings_or_other_branches() {
         .replace("\"Other\", [Invoiced EUR]", "\"Other\", Shared");
     let local =
         json!({"config":{"targets":{"single":sales}},"targets":{"single":account_request()}});
+    let forwarded = dax.replace(
+        "CROSSJOIN(SalesCards, OtherCards)",
+        r#"SELECTCOLUMNS(CROSSJOIN(SalesCards, OtherCards), "Sales", [Sales], "Other", [Other])"#,
+    );
+    assert_eq!(
+        success(&forwarded, &local, None)["appliedStrategy"]["injectedSites"],
+        1
+    );
     refused(
         &run_rewrite(&shared, &local, Some(&schema_value())),
         "VAR Shared",
     );
+}
+
+#[test]
+fn projected_signed_and_boolean_labels_select_only_the_downstream_evaluation() {
+    let dax = r#"DEFINE VAR Labels = ROW("Tag", "a", "N", -1, "Active", TRUE(), "Hidden", FALSE())
+    EVALUATE UNION(
+        SELECTCOLUMNS(Labels, "Panel", [Tag], "Part", [N], "On", [Active], "Off", [Hidden], "V", [Net sales EUR]),
+        SELECTCOLUMNS(Labels, "Panel", "b", "Part", [N], "On", [Active], "Off", [Hidden], "V", [Invoiced EUR]))"#;
+    let config = json!({"targets":{"selected":[{"discriminators":{"Panel":"a","Part":-1,"On":true,"Off":false}}]}});
+    let result = success(
+        dax,
+        &json!({"config":config,"targets":{"selected":account_request()}}),
+        None,
+    );
+    let text = result["dax"].as_str().unwrap();
+    assert!(
+        text.contains(r#"CALCULATETABLE(SELECTCOLUMNS(Labels, "Panel", [Tag]"#),
+        "{text}"
+    );
+    assert_eq!(result["appliedStrategy"]["injectedSites"], 1);
 }

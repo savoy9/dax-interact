@@ -70,13 +70,13 @@ impl Plan {
     }
 
     fn projected_cards(&self, consumer: Id) -> Vec<Id> {
-        let call = self.resolve_input(consumer);
-        if self.ast.function(call) == "SELECTCOLUMNS"
+        let mut call = self.resolve_input(consumer);
+        while self.ast.function(call) == "SELECTCOLUMNS"
             && let Some(input) = self.projection_input(call)
         {
-            let join = self.resolve_input(input);
-            if self.ast.function(join) == "CROSSJOIN" {
-                return self.ast.args(join);
+            call = self.resolve_input(input);
+            if self.ast.function(call) == "CROSSJOIN" {
+                return self.ast.args(call);
             }
         }
         vec![]
