@@ -471,7 +471,7 @@ When the only bound parameter is a `filterValues` input, the plugin also checks 
 
 In development, edits to DAX, config or model snapshots refresh the imports. With `server.hmr: false` and file watching enabled, reload the page manually to see the changes. Because Vite skips `node_modules` by default, the plugin polls only selected inputs there, unless you disable watching or set custom `server.watch.ignored` rules. If removing a polled query or model makes the project invalid, imports report the error instead of serving stale results. Restoring the file triggers another check without a restart.
 
-New queries matching project include patterns also refresh imports and declarations, even in sibling directories outside the Vite root. An empty sibling directory still produces the CLI's no-match diagnostic; adding the first matching query clears it without restarting Vite.
+With file watching enabled, new queries matching project include patterns refresh imports and declarations. If an external include directory exists but is empty when Vite starts, adding the first matching query clears the CLI's no-match diagnostic automatically. If the directory itself was **missing at startup**, create it and add the query, then restart Vite or edit `dax-interact.config.json` to trigger a new scan.
 
 #### Sibling queries in development
 
