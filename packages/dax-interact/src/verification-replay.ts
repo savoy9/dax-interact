@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { mapQueryResults, type LogicalTable, type MappedOutputs, type QueryPlan, type QueryRequest,
+import { mapQueryResults, validateQueryPlan, type LogicalTable, type MappedOutputs, type QueryPlan, type QueryRequest,
   type QueryResult } from "./verification.js";
 import { compareLogicalOutputs, type ComparisonPolicy as Policy } from "./verification-comparison.js";
 
@@ -25,7 +25,7 @@ export interface VerificationRun {
   /** One call per physical request. Throw on transport or engine errors, including errors inside HTTP 200. */
   runner(request: QueryRequest, scope: Readonly<ExecutionScope>): Promise<{
     resultSets: readonly LogicalTable[];
-    clientElapsedMs?: number;
+    clientElapsedMs?: number | null;
     complete?: boolean;
   }>;
 }
@@ -64,10 +64,10 @@ function checkScope(scope: ExecutionScope) {
     throw new Error("Execution scope needs explicit model, effective identity and security context.");
 }
 
-function portable(value: unknown) {
-  const json = JSON.stringify(value);
-  if (!json || !isDeepStrictEqual(JSON.parse(json), value)) throw new Error("Expected lossless JSON evidence.");
-  return json;
+function checkInteraction(value: unknown) {
+  if (value == null || (typeof value === "string" && !nonempty(value)) ||
+      !isDeepStrictEqual(JSON.parse(JSON.stringify(value)), value))
+    throw new Error("Expected a lossless JSON interaction state.");
 }
 
 function elapsed(value: unknown): value is number {
@@ -75,13 +75,10 @@ function elapsed(value: unknown): value is number {
 }
 
 export async function runVerification(input: VerificationRun): Promise<VerificationEvidence> {
-  const { plan, interaction, scope } = structuredClone({
-    plan: input.plan, interaction: input.interaction, scope: input.scope,
-  });
+  const plan = validateQueryPlan(input.plan);
+  const { interaction, scope } = structuredClone({ interaction: input.interaction, scope: input.scope });
   checkScope(scope);
-  if (interaction == null || (typeof interaction === "string" && !nonempty(interaction)))
-    throw new Error("Expected declared interaction state.");
-  portable(interaction);
+  checkInteraction(interaction);
   const results: QueryResult[] = [];
   const metrics: Metrics = { physicalQueryCount: 0, clientElapsedMs: 0 };
   for (const request of plan.requests) {
@@ -94,6 +91,8 @@ export async function runVerification(input: VerificationRun): Promise<Verificat
     }
     const ms = response?.clientElapsedMs;
     metrics.clientElapsedMs = elapsed(ms) && metrics.clientElapsedMs !== null ? metrics.clientElapsedMs + ms : null;
+    if (response && "error" in response && response.error != null)
+      return evidence(metrics, { status: "executionFailed", error: response.error });
     if (!response || (response.complete !== undefined && response.complete !== true) ||
         !Array.isArray(response.resultSets) || response.resultSets.length !== request.resultSets.length)
       return evidence(metrics, { status: "inconclusive", error: new Error("Incomplete physical result sets.") });
@@ -120,7 +119,9 @@ function requested(capture: Capture) {
 
 function complete(capture: Capture) {
   const outputs = requested(capture);
-  return capture.complete === true && outputs.length > 0 && outputs.every(nonempty) &&
+  return capture.complete === true && !capture.accounting.some(entry =>
+    entry.kind === "unmappedColumn" || entry.kind === "unmappedRow") &&
+    outputs.length > 0 && outputs.every(nonempty) &&
     isDeepStrictEqual(outputs, Object.keys(capture.outputs).sort());
 }
 
@@ -129,11 +130,13 @@ export function compareEvidence(reference: VerificationEvidence, candidate: Veri
   const a = reference.getLocal(), b = candidate.getLocal();
   const left = a.status === "captured" && a.scope.dataVersion;
   const right = b.status === "captured" && b.scope.dataVersion;
-  const freshness = !left || !right ? "unknown" : left === right ? "same" : "different";
-  const metrics = { reference: reference.metrics, candidate: candidate.metrics, freshness } as const;
+  const metrics = { reference: reference.metrics, candidate: candidate.metrics,
+    freshness: !left || !right ? "unknown" : left === right ? "same" : "different" } as const;
   function unavailable(reason: "executionFailed" | "incomplete" | "interaction" | "outputs" | "scope") {
-    const status = reason === "executionFailed" ? "executionFailed" : "inconclusive";
-    return { summary: { ...metrics, status, reason } as const, getLocal: () => ({ reference: a, candidate: b }) };
+    return {
+      summary: { ...metrics, status: reason === "executionFailed" ? "executionFailed" : "inconclusive", reason } as const,
+      getLocal: () => ({ reference: a, candidate: b }),
+    };
   }
   if (a.status === "executionFailed" || b.status === "executionFailed") return unavailable("executionFailed");
   if (a.status !== "captured" || b.status !== "captured" || !complete(a) || !complete(b))
@@ -172,17 +175,19 @@ function checkBaseline(capture: Capture, policy: Policy) {
 }
 
 export async function saveBaseline(directory: string, source: VerificationEvidence,
-  { approval, policy = {} }: { approval: Approval; policy?: Policy }) {
+  { approval, policy }: { approval: Approval; policy?: Policy }) {
   checkApproval(approval);
   const local = source.getLocal();
   if (local.status !== "captured" || !source.metrics) throw new Error("Cannot save failed evidence.");
+  policy ??= local.policy ?? {};
   checkBaseline(local, policy);
   const { encodeOutput } = await import("./verification-arrow.js");
   const { outputs, status, ...provenance } = local;
   const manifest: Manifest = { ...provenance, version: 1, approval, policy, metrics: source.metrics, outputs: [] };
   const write = (file: string, data: string | Uint8Array) =>
     writeFile(join(directory, file), data, { flag: "wx", mode: 0o600 });
-  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await mkdir(dirname(directory), { recursive: true, mode: 0o700 });
+  await mkdir(directory, { mode: 0o700 });
   await write(".gitignore", "*\n");
   for (const [name, table] of Object.entries(outputs)) {
     const bytes = encodeOutput(table);
@@ -190,7 +195,10 @@ export async function saveBaseline(directory: string, source: VerificationEviden
     manifest.outputs.push({ name, columns: table.columns, rowCount: table.rows.length, sha256: digest(bytes) });
   }
   // Publish the manifest last. A partial write cannot be replayed as an empty table.
-  await write("manifest.json", portable(manifest));
+  await write("manifest.json", JSON.stringify(manifest, (_key, value) => {
+    if (typeof value === "number" && !Number.isFinite(value)) throw new Error("Expected finite manifest numbers.");
+    return value;
+  }));
 }
 
 export async function loadBaseline(directory: string): Promise<VerificationEvidence> {
@@ -201,11 +209,14 @@ export async function loadBaseline(directory: string): Promise<VerificationEvide
       mappings, accounting, complete, outputs } = manifest;
     checkApproval(approval);
     checkScope(scope);
-    if (version !== 1 || !nonempty(scenarioId) || interaction == null || !nonempty(capturedAt) ||
+    checkInteraction(interaction);
+    if (version !== 1 || !nonempty(scenarioId) || !nonempty(capturedAt) ||
         !Number.isFinite(Date.parse(capturedAt)) || !Array.isArray(accounting) || !Array.isArray(mappings) ||
         !Array.isArray(outputs) || metrics.physicalQueryCount !== mappings.length ||
         !(metrics.clientElapsedMs === null || elapsed(metrics.clientElapsedMs)))
       throw new Error("Unsupported or incomplete verification manifest.");
+    // Validate the same projection contract without storing or executing the physical query.
+    validateQueryPlan({ version, scenarioId, requests: mappings.map(request => ({ ...request, dax: "omitted" })) });
     const tables = new Map<string, LogicalTable>();
     for (const [index, { name, columns, rowCount, sha256 }] of outputs.entries()) {
       const bytes = await readFile(join(directory, `${index}.arrow`));

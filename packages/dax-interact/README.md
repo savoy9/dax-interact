@@ -443,6 +443,62 @@ if (colors && authorApproved(colors)) {
 
 `authorApproved` is your application's review step. Suggestions never register bindings or choose defaults, empty-selection behavior, replacement or scope. `filterValues` requires a direct single-column `TREATAS` constructor; `scalar` requires a direct comparison with a qualified column on either side. Spans refer to the original placeholders (one-based line/column, UTF-16 length). `schemaConfirmed` includes a known `column.dataType`; `syntaxOnly` omits it when the schema or type is unavailable. Missing or ambiguous columns and unsupported positions get no suggestion. Conflicting references or configuration yield diagnostics, never an override.
 
+## Host verification and local replay (Node)
+
+`dax-interact/verification/replay` calls your host runner, not a built-in connector.
+For live A/B, opt in from an authorized development host with two plans built
+from the same covered case. Use Rayfin's existing REST runner and authentication;
+neither Daxwright nor a profiler is required. `execute` below is your adapter,
+not a new SDK or REST API:
+
+```ts
+import { runVerification, compareEvidence, saveBaseline, loadBaseline } from "dax-interact/verification/replay";
+import type { VerificationRun } from "dax-interact/verification/replay";
+
+const runner: VerificationRun["runner"] = async (request, scope) => {
+  // Reject engine errors even inside a successful HTTP response.
+  const result = await execute(request.dax, scope);
+  return { resultSets: result.tables, complete: result.complete, clientElapsedMs: result.clientElapsedMs };
+};
+// interaction: resolved JSON state including probes, or a stable content ID, not just a scenario name.
+// scope: opaque model, effectiveIdentity and securityContext strings, plus optional dataVersion.
+const common = { runner, interaction, scope };
+const reference = await runVerification({ ...common, plan: referencePlan });
+const candidate = await runVerification({ ...common, plan: candidatePlan });
+console.log(compareEvidence(reference, candidate, { policy }).summary);
+
+// Optional: only after independent approval, into a fresh private directory.
+await saveBaseline(".dax-verification/closed-period", reference, { approval: "approved", policy });
+const saved = await loadBaseline(".dax-verification/closed-period");
+console.log(compareEvidence(saved, candidate).summary);
+```
+
+Return one complete `LogicalTable` per declared result set in order, with typed
+columns even for empty results, positional cells and `null` for BLANK. Preserve
+exact integers and currency at the REST boundary; don't pass lossy JSON numbers.
+Throw on errors; set `complete: false` for truncation. Each runner call counts
+as one physical query, including a failed attempt. Reported client elapsed is
+the sum of supplied request times or `null` if unavailable, never server time.
+
+Only persistence needs the optional `apache-arrow@^21.2.0` peer. Use
+`approval: "synthetic"` for fabricated fixtures. Each directory contains a
+versioned JSON manifest (scope, capture time, interaction, mappings, accounting,
+completeness, policy and checksums) and one Arrow IPC file per normalized output.
+Semantic types are field metadata; Whole Number uses Int64, Boolean uses Bool,
+and exact decimal and temporal spellings use UTF-8. No DAX or physical rows are
+required for replay. Keep the directory private; it contains sensitive values
+and gets its own `.gitignore`. Share only `.summary`, never `getLocal()` results.
+
+`compareEvidence` uses the supplied policy or the saved reference policy. Different
+physical plans are fine. Missing evidence, unsupported formats, changed scenario,
+interaction or requested output names are inconclusive. To accept known scope
+differences explicitly, pass e.g. `{ acknowledge: ["model"] }`; identity and
+security context still have to match. `freshness` compares declared data versions
+(`same`, `different` or `unknown`) independently of the verdict. Age and refresh
+alone neither invalidate a match nor establish why data changed. Evaluate probe
+assertions and coverage separately. The offline replay tests use synthetic host
+responses only; they do not establish live parity.
+
 ## Dev and build checks
 
 ### Configured Vite imports
