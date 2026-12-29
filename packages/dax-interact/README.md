@@ -589,7 +589,9 @@ Only persistence needs the optional `apache-arrow@^21.2.0` peer. Use
 versioned JSON manifest (scope, capture time, interaction, mappings, accounting,
 completeness, policy and checksums) and one Arrow IPC file per normalized output.
 Semantic types are field metadata; Whole Number uses Int64, Boolean uses Bool,
-and exact decimal and temporal spellings use UTF-8. No DAX or physical rows are
+and exact decimal and temporal spellings use UTF-8. Whole Number and Fixed Decimal
+must fit signed 64-bit storage (scaled by 10,000 for currency). Use a logical alias
+for a column name beginning with U+FEFF; text cells preserve it. No DAX or physical rows are
 required for replay. Keep the directory private; it contains sensitive values
 and gets its own `.gitignore`. Share only `.summary`, never `getLocal()` results.
 

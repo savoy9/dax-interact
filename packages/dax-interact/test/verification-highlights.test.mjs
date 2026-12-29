@@ -138,12 +138,26 @@ test("active-empty is comparable across strategies but not interchangeable with 
   assert.equal(clear.outputs.membership, undefined);
 });
 
+test("empty paired results need explicit membership and incomplete subset columns are not a verdict", () => {
+  const left = { ...paired, table: { ...paired.table, rows: [] }, pairedPresence: undefined };
+  const right = { ...empty, table: { ...baseline, rows: [] } };
+  const unknown = compareHighlightOutputs(contract, left, right);
+  assert.equal(unknown.status, "inconclusive");
+  assert.equal(unknown.outputs.membership, undefined);
+  assert.equal(compareHighlightOutputs(contract, { ...left, pairedPresence: [] }, right).status, "match");
+  for (const columns of [subset.columns.filter(c => c.name !== "Sales"),
+    subset.columns.map(c => c.name === "Sales" ? { ...c, name: "Wrong" } : c)]) {
+    const missing = { ...dual, highlightTable: { columns, rows: [] } };
+    assert.equal(compareHighlightOutputs(contract, paired, missing).status, "inconclusive");
+  }
+});
+
 test("identity and evidence failures are not refresh differences or successful empty results", () => {
   const stale = { ...cached, cachedBaseline: { ...cached.cachedBaseline, id: "other" } };
   const extra = { ...cached, table: { ...subset, rows: [...subset.rows, [1, 7, 5, 2]] } };
   const missingType = { ...subset, columns: [columns[3], { name: "Sales" }, columns[0], columns[2]] };
   for (const candidate of [stale, extra, { ...dual, highlightTable: undefined }, { ...cached, table: missingType },
-    { ...paired, addedOutputColumns: undefined }])
+    { ...paired, addedOutputColumns: undefined }, { ...paired, addedOutputColumns: paired.addedOutputColumns.slice(1) }])
     assert.equal(compareHighlightOutputs(contract, paired, candidate).status, "inconclusive");
   assert.deepEqual(compareHighlightOutputs(contract, paired, stale).issues.candidate, ["baselineIdentity"]);
   assert.equal(compareHighlightOutputs(contract, paired, { ...cached, freshness: "different" }).status, "match");

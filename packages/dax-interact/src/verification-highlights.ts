@@ -1,5 +1,5 @@
 import type { QueryBinding } from "./contracts.js";
-import { alignHighlights, DuplicateHighlightKey, type SelectedHighlightOptions } from "./highlights.js";
+import { alignHighlights, DuplicateHighlightKey, MissingHighlightColumn, type SelectedHighlightOptions } from "./highlights.js";
 import { compareLogicalOutputs, type ComparisonResult, type NumericTolerance, type OutputPolicy } from "./verification-comparison.js";
 import type { LogicalCell, LogicalTable } from "./verification-mapping.js";
 
@@ -26,9 +26,11 @@ interface Aligned {
   baseline: LogicalTable;
   highlighted: LogicalTable;
   matched: (boolean | null)[] | null;
+  missingMembership: boolean;
   extraSubsetRows: number[];
 }
-type EvidenceIssue = "interactionState" | "baselineIdentity" | "missingTable" | "missingPairs" | "duplicateIdentity" | "invalidRow";
+type EvidenceIssue = "interactionState" | "baselineIdentity" | "missingTable" | "missingColumns" | "missingPairs" |
+  "duplicateIdentity" | "invalidRow";
 type Evidence = Aligned | { issue: EvidenceIssue };
 type Issue = EvidenceIssue | "missingMembership" | "extraSubsetRows";
 
@@ -65,7 +67,8 @@ export function highlightEvidence(contract: HighlightContract, observation: High
   const baseline = mode === "highlightOnly" ? cachedBaseline?.table : table;
   const subset = mode === "dualQuery" ? highlightTable : mode === "highlightOnly" ? table : undefined;
   if (!baseline || !table || (mode === "dualQuery" && !subset)) return { issue: "missingTable" };
-  if (mode === "singleQuery" && !addedOutputColumns?.some(c => c.role === "highlight"))
+  if (mode === "singleQuery" && (!addedOutputColumns ||
+      addedOutputColumns.filter(c => c.role === "highlight").length !== highlightOutputs.length))
     return { issue: "missingPairs" };
 
   let aligned;
@@ -77,6 +80,7 @@ export function highlightEvidence(contract: HighlightContract, observation: High
       expectedBaselineId, pairedPresence });
   } catch (error) {
     if (error instanceof DuplicateHighlightKey) return { issue: "duplicateIdentity" };
+    if (error instanceof MissingHighlightColumn) return { issue: "missingColumns" };
     throw error;
   }
   const { result, keep, keys, sourceKeys, output, sources, extraSubsetRows } = aligned;
@@ -99,6 +103,7 @@ export function highlightEvidence(contract: HighlightContract, observation: High
     baseline: { columns, rows: result.all.rows },
     highlighted: { columns: selected, rows: result.highlighted.rows },
     matched: result.matched,
+    missingMembership: mode === "singleQuery" && pairedPresence === undefined,
     extraSubsetRows,
   };
 }
@@ -106,13 +111,13 @@ export function highlightEvidence(contract: HighlightContract, observation: High
 function issues(evidence: Evidence): Issue[] {
   if (evidence.issue) return [evidence.issue];
   const result: Issue[] = [];
-  if (evidence.matched?.includes(null)) result.push("missingMembership");
+  if (evidence.missingMembership) result.push("missingMembership");
   if (evidence.extraSubsetRows.length) result.push("extraSubsetRows");
   return result;
 }
 
-function membership({ baseline, keyPositions, matched }: Aligned): LogicalTable | undefined {
-  if (!matched || matched.includes(null)) return;
+function membership({ baseline, keyPositions, matched, missingMembership }: Aligned): LogicalTable | undefined {
+  if (!matched || missingMembership) return;
   return {
     columns: [...keyPositions.map(i => ({ ...baseline.columns[i], name: `key:${baseline.columns[i].name}` })),
       { name: "matched", type: "boolean" }],

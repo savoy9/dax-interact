@@ -55,6 +55,26 @@ test("empty and all-BLANK outputs still need Power BI type evidence", () => {
     assert.equal(result(invalid, invalid).reason, "invalidRow");
 });
 
+test("a type change cannot mask missing type evidence when columns are reordered", () => {
+  const a = table([], [{ name: "id" }, value]), b = table([], [id, { ...value, type: "text" }]);
+  for (const columns of [[id, value], [value, id]]) {
+    assert.equal(result(a, b, { columns }).status, "inconclusive");
+    assert.equal(result(table([]), table([], [{ name: "id" }, b.columns[1]]), { columns }).status, "inconclusive");
+  }
+});
+
+test("Whole Number and scaled Fixed Decimal reject out-of-range evidence before comparison", () => {
+  for (const [type, min, max, below, above] of [
+    ["wholeNumber", -(2n ** 63n), 2n ** 63n - 1n, -(2n ** 63n) - 1n, 2n ** 63n],
+    ["fixedDecimal", "-922337203685477.5808", "922337203685477.5807", "-922337203685477.5809", "922337203685477.5808"],
+  ]) {
+    const valid = series(type, min, max), invalid = series(type, below, above);
+    assert.equal(result(valid, valid).status, "match");
+    assert.equal(result(invalid, invalid).status, "inconclusive");
+    assert.equal(result(valid, series(type, min, above)).status, "inconclusive");
+  }
+});
+
 test("keyed comparison detects swaps with identical counts and totals; examples stay local", () => {
   const a = table([["private A", 51], ["private B", 42]]);
   const b = table([["private B", 51], ["private A", 42]]);

@@ -49,6 +49,20 @@ test("one host call per request, not per result set; a changed physical plan is 
   assert.equal(summary(reference, untimed).candidate.clientElapsedMs, null);
 });
 
+test("a host may reuse its result buffer between requests without rewriting history", async () => {
+  const table = { ...sales, rows: [[0]] };
+  const capture = first => run({
+    plan: { ...plan, requests: [request("a", set("sales", table)), request("b", set("sales", table))] },
+    runner: async ({ id }) => {
+      table.rows[0][0] = id === "a" ? first : 2;
+      return { resultSets: [table] };
+    },
+  });
+  const a = await capture(1), b = await capture(9);
+  assert.deepEqual(a.getLocal().outputs.sales.rows, [[1], [2]]);
+  assert.equal(summary(a, b).status, "different");
+});
+
 test("saved comparison policy and freshness are independent of age and verdict", async t => {
   const dir = await directory(t);
   const policy = { tolerance: { absTol: "0.1" }, outputs: { sales: { ordered: true } } };
@@ -102,6 +116,26 @@ test("Arrow round-trips positional cells, typed empty tables and all-BLANK colum
     assert.deepEqual(table.schema.fields.map(f => ({ name: f.name, type: f.metadata.get("semanticType") })), columns);
   }
   await assert.rejects(saveBaseline(dir, source, { approval: "synthetic" }), /EEXIST/);
+});
+
+test("replay preserves leading U+FEFF in text and accepts equivalent exact integer spellings", async t => {
+  const dir = await directory(t);
+  const table = { columns: [{ name: "key", type: "wholeNumber" }, { name: "label", type: "text" }],
+    rows: [["1.0", "\uFEFFabc"], ["1e2", "abc"]] };
+  const source = await run({ plan: { ...plan, requests: [request("letters", set("letters", table))] },
+    runner: async () => ({ resultSets: [table] }) });
+  await saveBaseline(dir, source, { approval: "synthetic" });
+  const saved = await loadBaseline(dir);
+  assert.deepEqual(saved.getLocal().outputs.letters.rows, [[1n, "\uFEFFabc"], [100n, "abc"]]);
+  assert.equal(summary(saved, source).status, "match");
+});
+
+test("invalid Unicode is not silently rewritten into a different approved baseline", async t => {
+  const dir = await directory(t);
+  const text = { columns: [{ name: "value", type: "text" }], rows: [["\uD800"]] };
+  const source = await run({ runner: async () => ({ resultSets: [text, margin] }) });
+  await assert.rejects(saveBaseline(dir, source, { approval: "synthetic" }), /Invalid Unicode/);
+  assert.equal((await loadBaseline(dir)).getLocal().status, "inconclusive");
 });
 
 test("scope differences require individual acknowledgment; interaction and requested outputs cannot be waived", async () => {
@@ -159,6 +193,7 @@ test("missing or incompatible manifest, schema, completeness or IPC data is inco
     m => m.version++, m => delete m.approval, m => delete m.scope.securityContext,
     m => m.complete = false, m => m.accounting.push({ kind: "unmappedRow", row: 0 }),
     m => delete m.mappings[0].resultSets[0].mappings[0].columns, m => m.outputs.pop(), m => m.outputs[0].rowCount++,
+    m => m.mappings[0].resultSets[0].mappings[0].columns[0].as = "Wrong",
     m => m.outputs[0].columns[0].type = "fixedDecimal",
   ]) {
     const manifest = JSON.parse(json);

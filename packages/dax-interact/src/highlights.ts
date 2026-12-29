@@ -65,6 +65,8 @@ export interface SelectedHighlightResult<T extends HighlightTable = HighlightTab
   extraSubsetRows: number[];
 }
 
+export class MissingHighlightColumn extends Error {}
+
 function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
   if (!Array.isArray(table?.columns) || !Array.isArray(table.rows))
     throw new Error(`Expected a ${role} table with columns and rows.`);
@@ -87,7 +89,7 @@ function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
     if (typeof ref !== "string" && ref.table) names.push(`${ref.table}[${ref.name}]`);
     const matches = names.map(name => columns.get(name)).filter(i => i !== undefined);
     if (optional && (matches.length !== 1 || matches[0] < 0)) return -1;
-    if (!matches.length) throw new Error(`Missing ${role} column: ${names[0]}.`);
+    if (!matches.length) throw new MissingHighlightColumn(`Missing ${role} column: ${names[0]}.`);
     const index = matches[0];
     if (matches.length > 1 || index < 0) throw new Error(`Ambiguous ${role} column: ${names[0]}.`);
     return index;
@@ -126,7 +128,7 @@ function connectorHeader({ analysis, addedOutputColumns: added = [], connectorMa
   const width = outputs.length + added.length;
   if (analysis.outputColumnsComplete &&
       (baseline.columns.length !== width || (subset && subset.columns.length !== width)))
-    throw new Error(`Expected ${width} columns in each result table. Pass result.addedOutputColumns and the full rewritten tables.`);
+    throw new MissingHighlightColumn(`Expected ${width} columns in each result table. Pass result.addedOutputColumns and the full rewritten tables.`);
   if (connectorMapping === "name") return (output: OutputIdentity) => output;
   if (connectorMapping !== "ordinal")
     throw new Error("Expected name or ordinal connectorMapping.");

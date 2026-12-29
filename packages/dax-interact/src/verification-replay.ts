@@ -106,7 +106,7 @@ export async function runVerification(input: VerificationRun): Promise<Verificat
         !Array.isArray(response.resultSets) || response.resultSets.length !== request.resultSets.length)
       return evidence(metrics, { status: "inconclusive", error: new Error("Incomplete physical result sets.") });
     request.resultSets.forEach(({ id }, index) => {
-      results.push({ requestId: request.id, resultSet: id, table: response.resultSets[index] });
+      results.push({ requestId: request.id, resultSet: id, table: structuredClone(response.resultSets[index]) });
     });
   }
   try {
@@ -181,6 +181,17 @@ function checkBaseline(capture: Capture, policy: Policy) {
   if (!complete(capture) || !policy || typeof policy !== "object" || Array.isArray(policy) ||
       compareLogicalOutputs(capture.outputs, capture.outputs, policy).status !== "match")
     throw new Error("Incomplete or invalid reference evidence.");
+  for (const request of capture.mappings) {
+    for (const set of request.resultSets) {
+      for (const mapping of set.mappings) {
+        const { columns } = capture.outputs[mapping.output];
+        if (columns.length !== mapping.columns.length || mapping.columns.some(({ from, as }, i) => {
+          const name = as ?? (typeof from === "string" ? from : undefined);
+          return name !== undefined && name !== columns[i].name;
+        })) throw new Error("Saved projection differs from its logical schema.");
+      }
+    }
+  }
 }
 
 export async function saveBaseline(directory: string, source: VerificationEvidence,

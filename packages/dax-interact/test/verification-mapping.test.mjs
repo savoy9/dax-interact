@@ -20,6 +20,16 @@ const fused = dax => request("kpis", dax, Object.keys(metrics).map(output => ({
 const declared = plan(fused(`EVALUATE CALCULATETABLE(${union}, TREATAS({ "Retail" }, 'Account'[Account Type]))`));
 const rows = [["Sales", "90071992547409.0001"], ["Margin", null]];
 
+test("plans snapshot state before either generator can mutate the resolver's selections", async () => {
+  const state = { region: "West" };
+  const generate = ({ region }) => [fused(region)];
+  const pending = createQueryPlans({ id: "select:slicer" }, () => state, { reference: generate, candidate: generate });
+  state.region = "East";
+  const { reference, candidate } = await pending;
+  assert.equal(reference.requests[0].dax, "West");
+  assert.deepEqual(candidate, reference);
+});
+
 test("the same resolved case drives a host factory and real dax-interact rewrites without executing DAX", async t => {
   const config = resolveInteractionConfiguration({
     semanticModelId: "demo", fields,

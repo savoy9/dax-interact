@@ -145,7 +145,7 @@ export function validateQueryPlan(plan: QueryPlan): QueryPlan {
 export async function createQueryPlans<State>(testCase: VerificationCase, resolve: (testCase: VerificationCase) => State,
   sources: { reference: QueryPlanSource<State>; candidate: QueryPlanSource<State> }) {
   const scenarioId = testCase.id;
-  const state = resolve(testCase);
+  const state = structuredClone(resolve(testCase));
   async function build(source: QueryPlanSource<State>) {
     const plan = typeof source === "function"
       ? { version: 1 as const, scenarioId, requests: await source(structuredClone(state)) }

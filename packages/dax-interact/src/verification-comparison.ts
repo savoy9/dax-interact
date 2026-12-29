@@ -1,4 +1,5 @@
 import type { assessMeaningfulness, LogicalColumn, LogicalTable, MappedOutputs, ScenarioCoverage, SemanticType } from "./verification.js";
+import { decimal, exactNumber, type Decimal } from "./verification-numeric.js";
 
 export interface NumericTolerance {
   absTol?: number | string;
@@ -86,24 +87,7 @@ export function compareScenario({ coverage, meaningfulness, reference, candidate
   return { ...summary, status: comparison.status, comparison };
 }
 
-// Canonical base-ten rationals keep exact keys and inclusive tolerance boundaries.
-interface Decimal { n: bigint; d: bigint }
 type Cell = Decimal | string | boolean | null;
-const zero = { n: 0n, d: 1n };
-function decimal(value: unknown): Decimal | undefined {
-  if (typeof value === "bigint") return { n: value, d: 1n };
-  if (typeof value === "number" && Number.isFinite(value)) value = String(value);
-  if (typeof value !== "string" || value.length > 1024) return;
-  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value);
-  if (!match) return;
-  const [, sign, whole, fraction = "", exponent = "0"] = match;
-  if (Math.abs(Number(exponent)) > 1024) return;
-  const digits = whole + fraction, significant = digits.replace(/0+$/, "");
-  if (!significant) return zero;
-  const power = Number(exponent) - fraction.length + digits.length - significant.length;
-  const n = BigInt(sign + significant);
-  return power >= 0 ? { n: n * 10n ** BigInt(power), d: 1n } : { n, d: 10n ** BigInt(-power) };
-}
 
 function tolerance({ absTol = 0, relTol = 0 }: NumericTolerance) {
   const absolute = decimal(absTol), relative = decimal(relTol);
@@ -130,13 +114,9 @@ function numeric(type: SemanticType) {
 function cell(value: unknown, type: SemanticType): Cell | undefined {
   if (value === null) return null;
   if (type === "boolean") return typeof value === "boolean" ? value : undefined;
-  if (!numeric(type)) return typeof value === "string" ? value : undefined;
-  if (type !== "decimalNumber" && typeof value === "number" && !Number.isSafeInteger(value)) return;
-  if (type === "decimalNumber" && typeof value === "bigint") return;
-  const parsed = decimal(value);
-  if (!parsed || (type === "wholeNumber" && parsed.d !== 1n) ||
-      (type === "fixedDecimal" && parsed.d > 10000n)) return;
-  return parsed;
+  if (type === "wholeNumber" || type === "fixedDecimal") return exactNumber(value, type);
+  if (type === "decimalNumber") return typeof value === "bigint" ? undefined : decimal(value);
+  return typeof value === "string" ? value : undefined;
 }
 
 function signature(row: Cell[], positions: number[]) {
@@ -268,6 +248,8 @@ function compareTable(reference: LogicalTable, candidate: LogicalTable,
   const positions = (table: LogicalTable) => expected.map(c => table.columns.findIndex(other => c.name === other.name));
   const left = positions(reference), right = positions(candidate);
   if (reference.columns.length !== expected.length || left.includes(-1)) return insufficient("referenceSchema");
+  if (reference.columns.some(c => !known(c.type)) || candidate.columns.some(c => !known(c.type)))
+    return insufficient("missingType");
   if (candidate.columns.length !== expected.length || right.includes(-1)) return different("columnMismatch");
   const names = expected.map(c => c.name);
   const keys = policy.keys?.map(key => names.indexOf(key));
@@ -279,14 +261,15 @@ function compareTable(reference: LogicalTable, candidate: LogicalTable,
     if (!names.includes(name)) throw new Error("Unknown comparison policy column.");
   }
   const tolerances: Tolerance[] = [];
+  let typeMismatch = false;
   for (const [i, column] of expected.entries()) {
-    const a = reference.columns[left[i]].type, b = candidate.columns[right[i]].type;
+    const a = reference.columns[left[i]].type!, b = candidate.columns[right[i]].type!;
     const type = column.type ?? a;
-    if (!known(type) || !known(a) || !known(b)) return insufficient("missingType");
+    if (!known(type)) return insufficient("missingType");
     const allows = (actual: SemanticType) => actual === type ||
       (compatible.has(column.name) && numeric(type) && numeric(actual));
     if (!allows(a)) return insufficient("referenceSchema");
-    if (!allows(b)) return different("typeMismatch");
+    if (!allows(b)) typeMismatch = true;
     const override = overrides.get(column.name);
     if ((override || compatible.has(column.name)) && !numeric(type))
       throw new Error("Numeric policy requires a numeric column.");
@@ -295,6 +278,7 @@ function compareTable(reference: LogicalTable, candidate: LogicalTable,
   }
   const a = normalize(reference, left), b = normalize(candidate, right);
   if (typeof a === "number") return insufficient("invalidRow", a);
+  if (typeMismatch) return different("typeMismatch");
   if (typeof b === "number") return insufficient("invalidRow", undefined, b);
   return compareRows(a, b, keys, policy.ordered ?? false, tolerances);
 }
