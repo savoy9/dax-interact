@@ -382,16 +382,19 @@ fn explicit_placement_on_a_non_card_operand_precedes_card_inference() {
 #[test]
 fn shared_operand_hints_take_effect_in_either_order() {
     let card = r#"ROW("Sales", [Net sales EUR], "Seen", COUNTROWS(keysSeen))"#;
-    for (row, hint, sites) in [
-        (card.to_owned(), "ignore-filters", 1),
-        (card.to_owned(), "filter-target", 1),
+    let forced = format!("-- @dax-interact: filter-target\n{card}");
+    for (row, hint, source, sites) in [
+        (card, "ignore-filters", "keysSeen", 1),
+        (card, "filter-target", "keysSeen", 1),
+        (&forced, "filter-target", "keysSeen", 2),
         (
-            format!("-- @dax-interact: filter-target\n{card}"),
+            &forced,
             "filter-target",
+            "TOPN(1, keysSeen, 'Account'[Key], ASC)",
             2,
         ),
     ] {
-        let marked = format!("-- @dax-interact: {hint}\nkeysSeen");
+        let marked = format!("-- @dax-interact: {hint}\n{source}");
         for operands in [format!("{row}, {marked}"), format!("{marked}, {row}")] {
             let query = format!(
                 "DEFINE VAR keysSeen = VALUES('Account'[Key])\nEVALUATE CROSSJOIN({operands})"

@@ -121,7 +121,14 @@ impl Plan {
                 if hint.is_empty() {
                     continue;
                 }
-                if let Some((_, previous)) = placements.insert(source, (operand, hint))
+                let mut target = source;
+                while hint == "target"
+                    && self.ast.function(target) == "TOPN"
+                    && let Some(&input) = self.ast.args(target).get(1)
+                {
+                    target = self.resolve_input(input);
+                }
+                if let Some((_, previous, _)) = placements.insert(source, (operand, hint, target))
                     && previous != hint
                 {
                     self.invalid_card_placement(operand);
@@ -129,15 +136,9 @@ impl Plan {
                 }
             }
             // A VAR's definition precedes all consumers in its lexical scope.
-            placements.sort_by_key(|&source, _| self.ast.span(source).start);
-            for (&source, &(operand, hint)) in &placements {
+            placements.sort_by_key(|_, &(_, _, target)| self.ast.span(target).start);
+            for &(operand, hint, target) in placements.values() {
                 self.visit(operand, false, hint, false);
-                let mut target = source;
-                while self.ast.function(target) == "TOPN"
-                    && let Some(&input) = self.ast.args(target).get(1)
-                {
-                    target = self.resolve_input(input);
-                }
                 if hint == "target" && !self.sites.iter().any(|s| s.node == target && s.forced) {
                     self.invalid_card_placement(operand);
                     return;
