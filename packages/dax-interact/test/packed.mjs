@@ -9,8 +9,8 @@ export function installPacked(root) {
   const [pack] = JSON.parse(npm(process.cwd(), "pack", "--json", "--pack-destination", root));
   const modules = ["build", "bypass", "cli", "contracts", "coverage", "dax_interact_wasm", "engine", "fabric",
     "highlights", "identifiers", "index", "json", "project", "react", "runtime", "schema-import", "schema-provider", "target",
-    "verification", "verification-arrow", "verification-comparison", "verification-fabric", "verification-mapping",
-    "verification-replay", "vite"];
+    "verification", "verification-arrow", "verification-comparison", "verification-fabric", "verification-highlights",
+    "verification-mapping", "verification-replay", "vite"];
   const expected = ["LICENSE", "README.md", "package.json", "dax-interact.config.schema.json", "dist/dax_interact_wasm_bg.wasm",
     "skills/dax-interact/SKILL.md", "skills/dax-interact/examples.md",
     "skills/dax-interact/targets.mjs", "skills/dax-interact/sales.dax",
@@ -21,7 +21,12 @@ export function installPacked(root) {
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "vite-example", type: "module" }));
   npm(root, "install", "--offline", "--no-audit", "--no-fund", "./" + pack.filename);
   // The optional Arrow peer must not be required for in-memory host verification.
-  execFileSync(process.execPath, ["--input-type=module", "-e", 'import "dax-interact/verification/replay"'], { cwd: root });
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import { createQueryPlans, mapQueryResults, validateQueryPlan } from "dax-interact/verification";
+    import { compareLogicalOutputs, compareScenario } from "dax-interact/verification/comparison";
+    import { compareHighlightOutputs, highlightEvidence } from "dax-interact/verification/highlights";
+    import { runVerification, compareEvidence, saveBaseline, loadBaseline } from "dax-interact/verification/replay";
+  `], { cwd: root });
   const installed = join(root, "node_modules", "dax-interact");
   const { rayfinDocs } = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
   for (const page of ["SKILL.md", "examples.md"])

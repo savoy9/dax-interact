@@ -25,6 +25,7 @@
     "./verification": "./dist/verification.js",
     "./verification/comparison": "./dist/verification-comparison.js",
     "./verification/fabric": "./dist/verification-fabric.js",
+    "./verification/highlights": "./dist/verification-highlights.js",
     "./verification/replay": "./dist/verification-replay.js",
     "./react": "./dist/react.js"
   },

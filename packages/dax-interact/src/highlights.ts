@@ -288,6 +288,8 @@ function safeCurrency(value: number) {
     (scaled - 1) / 10_000 !== value && (scaled + 1) / 10_000 !== value;
 }
 
+export class DuplicateHighlightKey extends Error {}
+
 function indexRows(table: HighlightTable, role: string, keys: number[], measures: number[], legacy: boolean,
   currencyKeys?: ReadonlySet<number>) {
   const rows = new Map<string, readonly unknown[]>();
@@ -305,7 +307,7 @@ function indexRows(table: HighlightTable, role: string, keys: number[], measures
       return value;
     });
     const key = JSON.stringify(tuple);
-    if (rows.has(key)) throw new Error(`Duplicate ${role} grouping key at row ${index}. Include all identity columns.`);
+    if (rows.has(key)) throw new DuplicateHighlightKey(`Duplicate ${role} grouping key at row ${index}. Include all identity columns.`);
     for (const i of measures) {
       if (!legacy && (typeof row[i] === "boolean" || typeof row[i] === "string")) continue;
       if (row[i] !== null && !Number.isFinite(row[i])) {
@@ -349,6 +351,12 @@ export function normalizeHighlightResult<
   HighlightResult<"highlightOnly" extends M ? T | B : T>;
 export function normalizeHighlightResult(options: HighlightOptions | SelectedHighlightOptions):
   Omit<SelectedHighlightResult, "extraSubsetRows"> & { extraSubsetRows?: number[] } {
+  const { result, extraSubsetRows } = alignHighlights(options);
+  return "analysis" in options ? { ...result, extraSubsetRows } : result;
+}
+
+/** Internal: verification also needs the physical positions that supplied the aligned cells. */
+export function alignHighlights(options: HighlightOptions | SelectedHighlightOptions) {
   const { appliedStrategy, table, highlightTable, cachedBaseline, expectedBaselineId, pairedPresence } = options;
   const mode = appliedStrategy?.highlightMode;
   if (!appliedStrategy || (mode != null && mode !== "singleQuery" && mode !== "dualQuery" && mode !== "highlightOnly"))
@@ -411,14 +419,13 @@ export function normalizeHighlightResult(options: HighlightOptions | SelectedHig
     highlighted.rows.push(overlay);
   }
   const result = mode == null ? { all, highlighted: all, matched: null } : { all, highlighted, matched };
-  if (legacy) return result;
   const extraSubsetRows: number[] = [];
-  if (subset) {
+  if (!legacy && subset) {
     let index = 0;
     for (const key of highlights.keys()) {
       if (!rows.has(key)) extraSubsetRows.push(index);
       index++;
     }
   }
-  return { ...result, extraSubsetRows };
+  return { result, extraSubsetRows, keep, keys, sourceKeys, output, sources };
 }
