@@ -159,7 +159,7 @@ function inspectedReference(ref: OutputReference) {
 function targetRecord(input: object) {
   if (!input || typeof input !== "object") return false;
   const proto = Object.getPrototypeOf(input);
-  return proto === null || proto === Object.prototype;
+  return proto === null || (Object.getPrototypeOf(proto) === null && Object.prototype.toString.call(input) === "[object Object]");
 }
 
 function targetMap<T, U>(input: Record<string, T>, convert: (item: T) => U, validate: boolean) {

@@ -2,6 +2,7 @@ use super::*;
 
 pub(crate) struct TargetFilter {
     pub filter: Filter,
+    pub context: String,
     consumers: indexmap::IndexSet<Id>,
 }
 
@@ -53,6 +54,85 @@ impl Plan {
                 }
             }
         }
+        if self
+            .target_owners
+            .keys()
+            .any(|id| !self.packet_sites.contains_key(id))
+        {
+            self.index_nested_targets();
+        }
+    }
+
+    pub(crate) fn has_nested_target(&self, id: &str) -> bool {
+        self.target_owners
+            .iter()
+            .any(|(node, owner)| owner == id && !self.packet_sites.contains_key(node))
+    }
+
+    fn projected_cards(&self, consumer: Id) -> Vec<Id> {
+        let call = self.resolve_input(consumer);
+        if self.ast.function(call) == "SELECTCOLUMNS"
+            && let Some(input) = self.projection_input(call)
+        {
+            let join = self.resolve_input(input);
+            if self.ast.function(join) == "CROSSJOIN" {
+                return self.ast.args(join);
+            }
+        }
+        vec![]
+    }
+
+    // Keep packet_sites ordered by final projections. Only filters can split
+    // a projection into its named cards, and every sibling remains a consumer.
+    fn index_nested_targets(&mut self) {
+        let mut sites = self.packet_sites.clone();
+        for branch in self.packet_sites.keys().copied().collect::<Vec<_>>() {
+            let cards = self.projected_cards(branch);
+            if !cards.iter().any(|id| self.target_owners.contains_key(id)) {
+                continue;
+            }
+            if let Some(owner) = self.target_owners.get(&branch) {
+                if let Some(other) = cards
+                    .iter()
+                    .filter_map(|id| self.target_owners.get(id))
+                    .find(|id| *id != owner)
+                {
+                    self.diagnostic(
+                        AMBIGUOUS,
+                        &format!("Targets '{owner}' and '{other}' own the same table expression."),
+                        "Select the whole projection or its individual cards, not both.",
+                        branch,
+                        "error",
+                    );
+                }
+                continue;
+            }
+            let mut remaining: HashSet<_> = self.packet_sites[&branch].iter().copied().collect();
+            for side in cards {
+                let nodes = self.consumer_sites(side);
+                for node in &nodes {
+                    remaining.remove(node);
+                }
+                sites.insert(side, nodes);
+            }
+            if !remaining.is_empty() {
+                self.diagnostic(
+                    AMBIGUOUS,
+                    "The projection has evaluations outside its CROSSJOIN operands.",
+                    "Select the whole projection or expose the cards at the top level.",
+                    branch,
+                    "error",
+                );
+            }
+            sites.shift_remove(&branch);
+        }
+        self.nested_filter_sites = Some(sites);
+    }
+
+    fn filter_consumers(&self) -> &IndexMap<Id, Vec<Id>> {
+        self.nested_filter_sites
+            .as_ref()
+            .unwrap_or(&self.packet_sites)
     }
 
     fn match_selector(&self, selector: &Value) -> Result<Vec<Id>, (Id, String)> {
@@ -74,6 +154,12 @@ impl Plan {
             for &consumer in self.packet_sites.keys() {
                 if self.uses_table_input(consumer, var.declaration) {
                     matches.push(consumer);
+                } else {
+                    matches.extend(
+                        self.projected_cards(consumer)
+                            .into_iter()
+                            .filter(|&side| self.uses_table_input(side, var.declaration)),
+                    );
                 }
             }
             return Ok(matches);
@@ -206,6 +292,12 @@ impl Plan {
                 })
             };
             let highlights = compile("highlights")?;
+            if !highlights.is_empty() && self.has_nested_target(id) {
+                return Err(Refusal::new(format!(
+                    "Target '{id}' highlights require a top-level projection."
+                ))
+                .hint("Expose the selected card as a top-level operand or clear its highlight."));
+            }
             if !highlights.is_empty() {
                 return Err(Refusal::new(format!(
                     "Target '{id}' requires a target-aware highlight strategy."
@@ -218,21 +310,25 @@ impl Plan {
                         "Target '{id}' requires additive, unbound filters."
                     )));
                 }
-                let entry = match scoped.entry(filter.context_key()) {
-                    indexmap::map::Entry::Vacant(slot) => slot.insert(TargetFilter {
-                        filter,
-                        consumers: indexmap::IndexSet::new(),
-                    }),
+                let entry = match scoped.entry(filter.context_key(&self.model)?) {
+                    indexmap::map::Entry::Vacant(slot) => {
+                        let context = slot.key().clone();
+                        slot.insert(TargetFilter {
+                            filter,
+                            context,
+                            consumers: indexmap::IndexSet::new(),
+                        })
+                    }
                     indexmap::map::Entry::Occupied(slot) => {
                         let entry = slot.into_mut();
-                        if filter.expression < entry.filter.expression {
+                        if filter.placement_order() < entry.filter.placement_order() {
                             entry.filter = filter;
                         }
                         entry
                     }
                 };
                 for (&consumer, owner) in &self.target_owners {
-                    if owner == id {
+                    if owner == id && self.filter_consumers().contains_key(&consumer) {
                         entry.consumers.insert(consumer);
                     }
                 }
@@ -246,7 +342,7 @@ impl Plan {
         scope
             .consumers
             .iter()
-            .any(|id| self.packet_sites[id].contains(&node))
+            .any(|id| self.filter_consumers()[id].contains(&node))
     }
 
     pub(crate) fn restrict_sites(
@@ -256,7 +352,7 @@ impl Plan {
     ) -> Result<(), Refusal> {
         sites.retain(|s| self.target_includes(scope, s.node));
         let mut covered = HashSet::new();
-        for (consumer, nodes) in &self.packet_sites {
+        for (consumer, nodes) in self.filter_consumers() {
             if let Some(site) = sites.iter().find(|s| nodes.contains(&s.node)) {
                 if !scope.consumers.contains(consumer) {
                     return Err(self.shared_target_conflict(site.node));
@@ -292,7 +388,7 @@ impl Plan {
                 |v| format!("VAR {}", self.ast.name(v.declaration)),
             );
         let consumers = self
-            .packet_sites
+            .filter_consumers()
             .iter()
             .filter(|(_, nodes)| nodes.contains(&site))
             .map(|(consumer, _)| {

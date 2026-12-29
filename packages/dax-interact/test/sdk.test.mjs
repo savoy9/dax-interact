@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { compileDaxFilters, resolveInteractionConfiguration } from "@microsoft/fabric-interaction-manager";
 import { DaxClient, defineInteractiveQuery, fromCachedSchema, fromFabric, checkQueries, suggestBindings } from "dax-interact";
 import { checkFiles, daxPlugin } from "dax-interact/build";
@@ -27,6 +28,8 @@ test("target routing survives SDK projection, prepared caching and clears withou
   assert.equal((await prepared.rewrite()).dax, dax);
   config.targets.map[0].discriminators.__slot = "map";
   assert.equal((await client.rewrite(dax, { config, ...targeted })).dax, result.dax);
+  const otherRealm = runInNewContext("JSON.parse(input)", { input: JSON.stringify(targeted) });
+  assert.equal((await prepared.rewrite(otherRealm)).dax, result.dax);
   for (const invalid of [
     { config, targets: new Map([["map", request]]) },
     { config, targets: { map: new Map([["filters", request.filters]]) } },

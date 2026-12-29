@@ -12,15 +12,18 @@ impl Plan {
             return;
         }
         for branch in self.ast.args(packet) {
-            let live: HashSet<_> = self.live_nodes(vec![branch]).collect();
-            let sites = self
-                .sites
-                .iter()
-                .map(|s| s.node)
-                .filter(|n| live.contains(n))
-                .collect();
-            self.packet_sites.insert(branch, sites);
+            self.packet_sites
+                .insert(branch, self.consumer_sites(branch));
         }
+    }
+
+    pub(super) fn consumer_sites(&self, branch: Id) -> Vec<Id> {
+        let live: HashSet<_> = self.live_nodes(vec![branch]).collect();
+        self.sites
+            .iter()
+            .map(|s| s.node)
+            .filter(|n| live.contains(n))
+            .collect()
     }
 
     pub(super) fn visit_packet(&mut self, union: Id, branches: &[Id]) {

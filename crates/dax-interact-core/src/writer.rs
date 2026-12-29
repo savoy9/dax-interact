@@ -174,8 +174,8 @@ impl<'a, 'b> Writer<'a, 'b> {
         let global_context: HashSet<_> = filters
             .iter()
             .filter(|g| !targeted.is_empty() && g.mode() == "keepFilters")
-            .map(Filter::context_key)
-            .collect();
+            .map(|g| g.context_key(&plan.model))
+            .collect::<Result<_, _>>()?;
         for (filter, scope, highlight) in filters
             .iter()
             .map(|f| (f, None, false))
@@ -217,7 +217,7 @@ impl<'a, 'b> Writer<'a, 'b> {
                 .filter(|s| !inside_reset(s.node) || fields.len() > 1 && s.kind == "CALCULATETABLE")
                 .collect();
             if let Some(scope) = scope {
-                if !global_context.is_empty() && global_context.contains(&filter.context_key()) {
+                if global_context.contains(&scope.context) {
                     continue;
                 }
                 if let Err(error) = plan.restrict_sites(scope, &mut targets) {

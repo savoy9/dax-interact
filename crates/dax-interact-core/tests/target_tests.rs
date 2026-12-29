@@ -414,3 +414,92 @@ fn a_ranked_enumeration_is_required_only_for_participating_consumers() {
         "{out}"
     );
 }
+
+#[test]
+fn equivalent_filters_share_sites_even_when_identifier_case_changes_sort_order() {
+    let config = json!({"targets":{"title":[{"discriminators":{"__part":0}}],"rows":[{"tableVar":"Totals"}]}});
+    let disjunction = |name| {
+        let field = json!({"table":"Account","column":name});
+        let key = json!({"table":"Account","column":"Key"});
+        json!({"kind":"anyOf","columns":[field,key],"alternatives":[[
+            {"kind":"blank","column":field,"operator":"isBlank"},
+            {"kind":"blank","column":key,"operator":"isBlank"}
+        ]]})
+    };
+    let rank = |order| json!({"kind":"topN","rankingFields":[account_type_field()],"count":1,"orderBy":order});
+    for (left, right) in [
+        (disjunction("Account Type"), disjunction("account type")),
+        (rank("SUM(Sales[Price])"), rank("SUM(sales[Price])")),
+    ] {
+        let result = run_rewrite(
+            RANKED,
+            &json!({"config":config,"targets":{"title":{"filters":[left]},"rows":{"filters":[right]}}}),
+            None,
+        );
+        assert_eq!(result["appliedStrategy"]["injectedSites"], 2, "{result}");
+    }
+}
+
+#[test]
+fn identical_set_and_text_expressions_choose_a_stable_placement() {
+    let dax = r#"DEFINE VAR Totals = SUMMARIZECOLUMNS('Account'[Key], "Total", [Net sales EUR])
+        EVALUATE UNION(SELECTCOLUMNS(Totals, "Tag", "a", "V", [Total]), SELECTCOLUMNS(Totals, "Tag", "b", "V", [Total])) ORDER BY [Tag]"#;
+    let config = json!({"targets":{"a":[{"discriminators":{"Tag":"a"}}],"b":[{"discriminators":{"Tag":"b"}}]}});
+    let set = account_request();
+    let text = json!({"filters":[{"kind":"text","column":account_type_field(),"operator":"equals","value":"Key Account"}]});
+    let a = success(
+        dax,
+        &json!({"config":config,"targets":{"a":set,"b":text}}),
+        None,
+    );
+    let b = success(
+        dax,
+        &json!({"config":config,"targets":{"b":text,"a":set}}),
+        None,
+    );
+    assert_eq!(a["dax"], b["dax"]);
+    assert_eq!(a["stateHash"], b["stateHash"]);
+}
+
+#[test]
+fn nested_card_selection_does_not_spill_into_siblings_or_other_branches() {
+    let dax = r#"DEFINE VAR SalesCards = ROW("Sales", [Net sales EUR])
+    VAR OtherCards = ROW("Other", [Invoiced EUR])
+    EVALUATE UNION(
+        SELECTCOLUMNS(CROSSJOIN(SalesCards, OtherCards), "Panel", "cards", "S", [Sales], "O", [Other]),
+        ROW("Panel", "remaining", "S", [Net sales EUR], "O", BLANK()))"#;
+    let sales = json!([{"tableVar":"SalesCards"}]);
+    let cards = json!([{"discriminators":{"Panel":"cards"}}]);
+    let route = |selector| {
+        success(
+            dax,
+            &json!({"config":{"targets":{"chosen":selector}},"targets":{"chosen":account_request()}}),
+            None,
+        )
+    };
+    let nested = route(sales.clone());
+    let text = nested["dax"].as_str().unwrap();
+    assert!(
+        text.contains("VAR SalesCards = CALCULATETABLE(ROW(")
+            && text.contains("VAR OtherCards = ROW("),
+        "{text}"
+    );
+    assert_eq!(nested["appliedStrategy"]["injectedSites"], 1);
+    assert_eq!(route(cards.clone())["appliedStrategy"]["injectedSites"], 2);
+    assert_eq!(
+        success(dax, &account_request(), None)["appliedStrategy"]["injectedSites"],
+        3
+    );
+    let overlap = json!({"config":{"targets":{"single":sales,"whole":cards}}});
+    refused(&run_rewrite(dax, &overlap, None), "same table expression");
+    let shared = dax
+        .replace("DEFINE ", "DEFINE VAR Shared = [Net sales EUR] ")
+        .replace("\"Sales\", [Net sales EUR]", "\"Sales\", Shared")
+        .replace("\"Other\", [Invoiced EUR]", "\"Other\", Shared");
+    let local =
+        json!({"config":{"targets":{"single":sales}},"targets":{"single":account_request()}});
+    refused(
+        &run_rewrite(&shared, &local, Some(&schema_value())),
+        "VAR Shared",
+    );
+}
