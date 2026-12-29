@@ -127,6 +127,8 @@ fn reject_invalid_or_unhandled_targets_before_emitting_either_query() {
         json!({"highlightOutputs":[{}]}),
         json!({"filters":[{"kind":"bad"}]}),
         json!({"filters":[{"kind":"set","column":account_type_field(),"values":["A"],"mode":"replace"}]}),
+        json!({"filters":[{"kind":"set","column":account_type_field(),"values":[],"mode":"replace"}]}),
+        json!({"filters":[{"kind":"set","column":account_type_field(),"values":[],"parameter":"region"}]}),
         json!({"highlights":account_filters(),"highlightOutputs":[{"name":"Value"}]}),
     ] {
         refused(
@@ -366,6 +368,91 @@ fn target_order_preserves_the_result_and_cursor() {
     reverse["startAt"] = json!({"values":["b"],"stateHash":first["stateHash"]});
     let page = success(dax, &reverse, None);
     assert!(page["dax"].as_str().unwrap().contains("START AT"), "{page}");
+}
+
+#[test]
+fn target_var_follows_local_root_and_iterator_row_inputs() {
+    for (dax, name, sites) in [
+        (
+            r#"EVALUATE CROSSJOIN(VAR Cards = ROW("Sales", [Net sales EUR]) RETURN Cards, ROW("Orders", [Invoiced EUR]))"#,
+            "Cards",
+            1,
+        ),
+        (
+            r#"DEFINE VAR Packet = CROSSJOIN(ROW("A", [Net sales EUR]), ROW("B", [Invoiced EUR])) EVALUATE Packet"#,
+            "Packet",
+            2,
+        ),
+        (
+            r#"DEFINE VAR Packet = CROSSJOIN(ROW("A", [Net sales EUR]), ROW("B", [Invoiced EUR])) VAR Alias = Packet EVALUATE Alias"#,
+            "Packet",
+            2,
+        ),
+        (
+            r#"EVALUATE VAR keysG = VALUES('Account'[Key]) RETURN GENERATE(keysG, ROW("S", [Net sales EUR]))"#,
+            "keysG",
+            2,
+        ),
+    ] {
+        let request = json!({"config":{"targets":{"chosen":[{"tableVar":name}]}},"targets":{"chosen":account_request()}});
+        let result = success(dax, &request, None);
+        if name != "Cards" {
+            assert_eq!(result["dax"], success(dax, &account_request(), None)["dax"]);
+        }
+        assert_eq!(
+            result["appliedStrategy"]["injectedSites"], sites,
+            "{result}"
+        );
+    }
+    let ambiguous = r#"EVALUATE CROSSJOIN(VAR Cards = ROW("Sales", [Net sales EUR]) RETURN Cards, VAR Cards = ROW("Other", [Invoiced EUR]) RETURN Cards)"#;
+    let request = json!({"config":{"targets":{"chosen":[{"tableVar":"Cards"}]}},"targets":{"chosen":account_request()}});
+    refused(&run_rewrite(ambiguous, &request, None), "unique table VAR");
+}
+
+#[test]
+fn query_measure_consumers_cannot_be_changed_through_their_captured_table() {
+    let request = json!({"config":{"targets":{"one":[{"tableVar":"Shared"}]}},"targets":{"one":account_request()}});
+    for definitions in [
+        r#"VAR Shared = ROW("S", [Net sales EUR]) MEASURE 'Sales'[Copy] = SUMX(Shared, [S])"#,
+        r#"MEASURE 'Sales'[Copy] = [Indirect] MEASURE 'Sales'[Indirect] = SUMX(Shared, [S]) VAR Shared = ROW("S", [Net sales EUR])"#,
+    ] {
+        let dax = format!(r#"DEFINE {definitions} EVALUATE CROSSJOIN(Shared, ROW("C", [Copy]))"#);
+        refused(&run_rewrite(&dax, &request, None), "VAR Shared");
+        let both = json!({"config":{"targets":{"one":[{"tableVar":"Shared"},{"discriminators":{"Tag":"other"}}]}},"targets":{"one":account_request()}});
+        let tagged = dax.replace(r#"ROW("C","#, r#"ROW("Tag","other","C","#);
+        assert_eq!(
+            success(&tagged, &both, None)["dax"],
+            success(&tagged, &account_request(), None)["dax"]
+        );
+        success(&dax.replace("[Copy]))", "[Invoiced EUR]))"), &request, None);
+    }
+}
+
+#[test]
+fn numeric_discriminators_compare_exact_decimal_values() {
+    let check = |value: &str, expected: Value| {
+        let dax = format!(r#"EVALUATE ROW("Part", {value}, "Sales", [Net sales EUR])"#);
+        let request = json!({"config":{"targets":{"a":[{"discriminators":{"Part":expected}}]}},"targets":{"a":account_request()}});
+        run_rewrite(&dax, &request, None)
+    };
+    for (input, expected) in [
+        ("1.0", json!(1)),
+        ("10E-1", json!(1)),
+        ("-0", json!(0)),
+        ("+1", json!(1)),
+        ("-1.25E2", json!(-125)),
+    ] {
+        let result = check(input, expected);
+        assert_eq!(
+            result["appliedStrategy"]["injectedSites"], 1,
+            "{input}: {result}"
+        );
+    }
+    refused(
+        &check("9007199254740993", json!(9007199254740992_i64)),
+        "no matching",
+    );
+    refused(&check("1 + 0", json!(1)), "no matching");
 }
 
 #[test]

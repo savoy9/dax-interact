@@ -18,12 +18,25 @@ impl Plan {
     }
 
     pub(super) fn consumer_sites(&self, branch: Id) -> Vec<Id> {
-        let live: HashSet<_> = self.live_nodes(vec![branch]).collect();
+        let live = self.consumer_nodes(branch, None);
         self.sites
             .iter()
             .map(|s| s.node)
             .filter(|n| live.contains(n))
             .collect()
+    }
+
+    pub(super) fn consumer_nodes(&self, branch: Id, excluded: Option<Id>) -> HashSet<Id> {
+        let mut live: HashSet<_> = self.live_nodes_except(vec![branch], excluded).collect();
+        if !self.local_measures.is_empty() {
+            let mut captures = vec![];
+            self.measure_input(&live, |expr| {
+                captures.push(expr);
+                false
+            });
+            live.extend(self.live_nodes_except(captures, excluded));
+        }
+        live
     }
 
     pub(super) fn visit_packet(&mut self, union: Id, branches: &[Id]) {
@@ -210,7 +223,9 @@ impl Plan {
             }
         }
         let live: HashSet<_> = self.live_nodes(vec![union]).collect();
-        if let Some(use_id) = self.unplaced_measure_input(&live) {
+        if let Some(use_id) = self.measure_input(&live, |expr| {
+            self.is_table(expr) && !self.literal_row(self.resolve_input(expr))
+        }) {
             return Err((use_id, "A query measure reads a materialized UNION input."));
         }
         for var in self.active_dependencies(union) {
@@ -255,7 +270,7 @@ impl Plan {
 
     // A filter around a measure cannot reevaluate a query VAR captured by
     // its definition. Follow only referenced measures, in either DEFINE order.
-    fn unplaced_measure_input(&self, live: &HashSet<Id>) -> Option<Id> {
+    fn measure_input(&self, live: &HashSet<Id>, mut matches: impl FnMut(Id) -> bool) -> Option<Id> {
         let ast = &self.ast;
         let define = ast.child(ast.root(), DefineSection)?;
         let mut measures = HashMap::new();
@@ -289,7 +304,7 @@ impl Plan {
                     VariableExpression => pending.extend(ast.expr(id)),
                     IdentifierName => {
                         if let Some(&expr) = references.get(&id) {
-                            if self.is_table(expr) && !self.literal_row(self.resolve_input(expr)) {
+                            if matches(expr) {
                                 return Some(id);
                             }
                             pending.push(expr);

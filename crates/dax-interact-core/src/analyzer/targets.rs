@@ -6,6 +6,27 @@ pub(crate) struct TargetFilter {
     consumers: indexmap::IndexSet<Id>,
 }
 
+// Compare exact decimal coefficients and powers of ten, without expanding
+// exponents or rounding distinct integer selectors through f64.
+fn decimal_key(text: &str) -> Option<(bool, String, i64)> {
+    let negative = text.starts_with('-');
+    let text = text.strip_prefix(['+', '-']).unwrap_or(text).trim_start();
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let power = exponent.parse::<i64>().ok()?;
+    let digits = digits.trim_start_matches('0');
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let significant = digits.trim_end_matches('0');
+    let shift = (digits.len() - significant.len()) as i64 - fraction.len() as i64;
+    Some((negative, significant.to_owned(), power.checked_add(shift)?))
+}
+
 impl Plan {
     pub(super) fn resolve_targets(&mut self, targets: &serde_json::Map<String, Value>) {
         let Some(root) = self.evaluate.and_then(|e| self.ast.expr(e)) else {
@@ -22,7 +43,7 @@ impl Plan {
         }
         for (id, selectors) in targets {
             for selector in list(selectors) {
-                match self.match_selector(selector) {
+                match self.match_selector(root, selector) {
                     Ok(consumers) if !consumers.is_empty() => {
                         for consumer in consumers {
                             if let Some(previous) = self.target_owners.get(&consumer) {
@@ -115,7 +136,7 @@ impl Plan {
             }
             // Follow the other paths independently: a TOPN count or a projected
             // MAXX can reference the same scalar as a selected card.
-            let outside: HashSet<_> = self.live_nodes_except(vec![branch], Some(join)).collect();
+            let outside = self.consumer_nodes(branch, Some(join));
             sites[&branch].retain(|node| outside.contains(node));
         }
         self.nested_filter_sites = Some(sites);
@@ -127,13 +148,15 @@ impl Plan {
             .unwrap_or(&self.packet_sites)
     }
 
-    fn match_selector(&self, selector: &Value) -> Result<Vec<Id>, (Id, String)> {
+    fn match_selector(&self, root: Id, selector: &Value) -> Result<Vec<Id>, (Id, String)> {
         let mut matches = vec![];
         if let Some(name) = selector["tableVar"].as_str() {
+            let mut seen = HashSet::new();
             let mut vars = self
-                .variables
-                .values()
-                .filter(|v| eq(self.ast.name(v.declaration), name));
+                .live_nodes(vec![root])
+                .filter(|&id| self.ast.kind(id) == IdentifierName && eq(self.ast.name(id), name))
+                .filter_map(|id| self.resolve_variable(id, true))
+                .filter(|v| seen.insert(v.declaration));
             let Some(var) = vars.next() else {
                 return Ok(matches);
             };
@@ -142,6 +165,9 @@ impl Plan {
                     var.declaration,
                     format!("Expected a unique table VAR '{name}'."),
                 ));
+            }
+            if self.uses_table_input(root, var.declaration) {
+                return Ok(self.packet_sites.keys().copied().collect());
             }
             for &consumer in self.packet_sites.keys() {
                 if self.uses_table_input(consumer, var.declaration) {
@@ -240,6 +266,15 @@ impl Plan {
                 && let Some(ret) = self.ast.expr(input)
             {
                 input = ret;
+            } else if matches!(
+                self.ast.function(input),
+                "GENERATE" | "GENERATEALL" | "NATURALINNERJOIN" | "NATURALLEFTOUTERJOIN"
+            ) {
+                return self
+                    .ast
+                    .args(input)
+                    .into_iter()
+                    .any(|side| self.uses_table_input(side, declaration));
             } else {
                 let Some(next) = self.projection_input(input) else {
                     return false;
@@ -264,8 +299,10 @@ impl Plan {
             return ast.function(expr) == token && ast.argument_slot_count(expr) == 0
                 || expected.is_boolean() && ast.text(expr).eq_ignore_ascii_case(token);
         }
-        // Do not round large numeric discriminators through f64.
-        literal(expected, None).is_ok_and(|number| ast.text(expr) == number)
+        self.packet_constant(expr)
+            && literal(expected, None).is_ok_and(|number| {
+                decimal_key(&number).is_some_and(|key| decimal_key(ast.text(expr)) == Some(key))
+            })
     }
 
     pub(crate) fn target_filters(&self, request: &Value) -> Result<Vec<TargetFilter>, Refusal> {
@@ -279,6 +316,15 @@ impl Plan {
                     .hint("Declare the target in query configuration before preparation."));
             }
             let compile = |kind: &str| {
+                if list(&effect[kind]).iter().any(|p| {
+                    p.get("mode").is_some_and(|mode| mode != "keepFilters")
+                        || !p["parameter"].is_null()
+                }) {
+                    return Err(Refusal::new(format!(
+                        "Target '{id}' requires additive, unbound {kind}."
+                    ))
+                    .hint("Use global filters for replacement modes and parameter bindings."));
+                }
                 compile_all(&self.model, &effect[kind]).map_err(|mut e| {
                     e.message = format!("Target '{id}' {kind}: {}", e.message);
                     e
@@ -298,11 +344,6 @@ impl Plan {
                 .hint("Remove the highlight or use a separate query for this target."));
             }
             for filter in compile("filters")? {
-                if filter.mode() != "keepFilters" || !filter.predicate["parameter"].is_null() {
-                    return Err(Refusal::new(format!(
-                        "Target '{id}' requires additive, unbound filters."
-                    )));
-                }
                 let entry = match scoped.entry(filter.context_key(&self.model)?) {
                     indexmap::map::Entry::Vacant(slot) => {
                         let context = slot.key().clone();
