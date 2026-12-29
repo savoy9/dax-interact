@@ -191,7 +191,7 @@ function inventory(page: CoveragePage, inputs: CoverageInputs) {
   return { lookup, resolve, templateFor, named };
 }
 
-const scope = "Offline rewrite and relationship checks only. No queries run; numerical results are not verified.";
+const scope = "Offline structural checks only: bindings, rewrite and relationship evidence. No queries run; numerical results are not verified.";
 const unchecked = (code: string, reason: string): Outcome => ({ status: "unchecked", code, reason });
 
 /** Only replay active v1.5 routes. Never subscribe, hydrate a schema or invoke a connector. */
@@ -323,9 +323,14 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
     const placementRefused = error?.code === "DAXR2004_AMBIGUOUS_FILTER_TARGET" &&
       !analysis.diagnostics.some(d => d.severity === "error");
     if (!bound && (result.status !== "refused" || placementRefused)) {
-      const reaches = engine.reachesQuery(handle, required.map(f => fields[f].table), JSON.stringify(highlightOutputs ?? []));
+      // Fabric can replace a display column with its identity keys before rewriting.
+      const predicates = [...(request.filters ?? []), ...(request.highlights ?? [])];
+      const columns = predicates.flatMap(p => p.kind === "topN" ? p.rankingFields :
+        "columns" in p && p.columns ? p.columns : [p.column]);
+      const tables = new Set(columns.map(c => c.table));
+      const reaches = engine.reachesQuery(handle, [...tables], JSON.stringify(highlightOutputs ?? []));
       if (reaches === false) return { ...details, status: "unreachable", code: "filter.unreachable",
-        reason: `No active relationship path to the query inputs. ${reason}` };
+        reason: `At least one selection table has no active path to a required query or highlight input. ${reason}` };
       if (reaches === undefined && result.status !== "refused")
         return { ...details, ...unchecked("filter.unknown", `Cannot establish the query input tables. ${reason}`) };
     }

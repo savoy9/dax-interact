@@ -194,6 +194,41 @@ test("COUNTROWS highlights use only the selected table dependency when column li
   assert.equal(result.rows[2].failed, true);
 });
 
+test("every selected highlight output needs its own relationship evidence", async () => {
+  const configuration = config({ bars, chart: visual });
+  const dax = `EVALUATE ROW("Sales", [Net sales EUR], "Rate", SUM('Budget Rate'[Rate]), "Other", CALCULATE(1))`;
+  const check = async name => {
+    const query = { dax, bindings: { pair: { groupingKeys: [], highlightOutputs: [{ name: "Sales" }, { name }] } } };
+    return (await checkPageCoverage({ configuration }, { queries: { "chart.dax": { schema, query } } })).rows[0];
+  };
+  assert.equal((await check("Rate")).status, "unreachable");
+  assert.equal((await check("Other")).status, "unchecked");
+});
+
+test("a reachable tuple field cannot mask a disconnected source table", async () => {
+  const configuration = config({ pick: { kind: "slicer", selectableFields: ["type", "rate"] }, card: visual });
+  configuration.fields = { ...fields, rate: { table: "Budget Rate", column: "Rate", dataType: "number" } };
+  const queries = { "card.dax": { schema, query: `EVALUATE ROW("Rate", SUM('Budget Rate'[Rate]))` } };
+  const probes = { pick: { replaceDefaults: true, add: [{ kind: "tuple", fields: ["type", "rate"] }] } };
+  const report = await checkPageCoverage({ configuration, probes }, { queries });
+  assert.equal(report.rows[0].status, "unreachable");
+  assert.equal(report.failed, true);
+});
+
+test("filter and highlight checks use prepared evaluation evidence without assuming local measure lineage", async () => {
+  const configuration = config({ bars, chart: visual, grid: visual },
+    [{ sourceId: "bars", targetId: "grid", targetEffect: "filter" }]);
+  const check = async dax => {
+    const query = { dax, bindings: { amount: { ...binding, componentIds: ["chart", "grid"] } } };
+    return (await checkPageCoverage({ configuration }, { queries: { shared: { schema, query } } })).rows.map(r => r.status);
+  };
+  assert.deepEqual(await check(`EVALUATE ROW("Amount", COUNTROWS('Budget Rate') + [Net sales EUR])`), ["ok", "ok"]);
+  assert.deepEqual(await check(`EVALUATE ROW("Amount", VAR unused = COUNTROWS('Account') RETURN COUNTROWS('Budget Rate'))`),
+    ["unreachable", "unreachable"]);
+  assert.deepEqual(await check(`DEFINE MEASURE 'Account'[M] = COUNTROWS('Account')
+    EVALUATE ROW("Amount", COUNTROWS('Budget Rate') + [M])`), ["unchecked", "unchecked"]);
+});
+
 test("highlight dependencies follow referenced variables and resolve unqualified measures", async () => {
   const configuration = config({ bars, chart: visual });
   const check = async expression => {

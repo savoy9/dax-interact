@@ -269,7 +269,10 @@ Run `npx dax-interact coverage page.json [--json]` with the optional
 `@microsoft/fabric-interaction-manager` v1.5 peer installed. Export the host's
 `{ configuration: manager.configuration }` as JSON. The checker replays synthetic
 selections and checks active filter/highlight routes against prepared DAX and
-model snapshots. It never executes queries or proves numerical results.
+model snapshots. Each selection table needs a path to the query (for highlights,
+to each selected output), unless an explicit filter binding consumes the probe.
+Insufficient structural evidence is `unchecked`. A pass confirms placement, not
+that values change: use live verification to test numerical responsiveness.
 See the [page format, discovery and CI exceptions](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#offline-page-coverage).
 
 In the SDK, pass the same options you would give `registerFabricTarget` (no
@@ -278,6 +281,10 @@ cached schema are read. Include `bindingId` to choose a named use. The object
 keys below are query IDs, not component or binding IDs. To reuse a named
 template across registrations, pass the same `InteractiveQuery` object and
 model snapshot for each target.
+
+Registrations are for offline binding discovery only. The checker can report
+a highlight rewrite for a named use even though the `registerFabricTarget`
+runtime loader accepts filters only. It does not call or validate that loader.
 
 ```ts
 import { checkPageCoverage } from "dax-interact/coverage";

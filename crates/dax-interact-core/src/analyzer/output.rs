@@ -275,37 +275,55 @@ impl Plan {
                 .chain(lineage.get("source"))
                 .filter_map(|source| source["table"].as_str())
         }
-        if self.model.schema.is_null() {
+        if self.model.schema.is_null() || sources.is_empty() {
             return Ok(None);
         }
         let outputs = list(&self.analysis["outputColumns"]);
-        let mut tables = HashSet::new();
-        if highlights.is_empty() {
-            tables.extend(outputs.iter().flat_map(dependencies));
-            for site in &self.sites {
-                tables.extend(site.tables.iter().map(String::as_str));
-            }
-        } else {
-            // Grouping keys and unselected measures are not highlight destinations.
-            for reference in highlights {
-                let index = self.output_index(reference, false)?;
+        let reaches = |indices: std::ops::Range<usize>| {
+            let mut tables = HashSet::new();
+            let mut roots = Vec::new();
+            for index in indices {
                 tables.extend(dependencies(&outputs[index]));
-                let roots = self.highlight_outputs[index]
-                    .evaluations
+                roots.extend(&self.highlight_outputs[index].evaluations);
+            }
+            if highlights.is_empty() {
+                // Filters also apply to row enumeration, not just projected values.
+                roots.extend(self.sites.iter().map(|site| site.node));
+            }
+            for id in self.live_nodes(roots) {
+                if !self.local_measures.is_empty() {
+                    let member = self.qualified(id).map(|(_, name)| name).or_else(|| {
+                        self.ast
+                            .is_unqualified_member(id)
+                            .then(|| self.ast.name(id))
+                    });
+                    if member.is_some_and(|name| self.local_measures.contains(&key(name))) {
+                        // A query-defined measure has no model lineage.
+                        return None;
+                    }
+                }
+                tables.extend(self.evaluation_table(id));
+            }
+            (!tables.is_empty()).then(|| {
+                sources
                     .iter()
-                    .copied()
-                    .collect();
-                tables.extend(
-                    self.live_nodes(roots)
-                        .filter_map(|id| self.evaluation_table(id)),
-                );
+                    .all(|s| tables.iter().any(|t| self.model.reaches(s, t)))
+            })
+        };
+        if highlights.is_empty() {
+            return Ok(reaches(0..outputs.len()));
+        }
+        // A reachable projection cannot supply evidence for a different selection.
+        let mut result = Some(true);
+        for reference in highlights {
+            let index = self.output_index(reference, false)?;
+            match reaches(index..index + 1) {
+                Some(false) => return Ok(Some(false)),
+                None => result = None,
+                Some(true) => {}
             }
         }
-        Ok((!tables.is_empty()).then(|| {
-            sources
-                .iter()
-                .any(|s| tables.iter().any(|t| self.model.reaches(s, t)))
-        }))
+        Ok(result)
     }
 
     fn output_index(&self, reference: &Value, grouping: bool) -> Result<usize, &'static str> {

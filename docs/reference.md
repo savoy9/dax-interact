@@ -63,6 +63,9 @@ never guessed. List every use in `registry` for nonstandard layouts: one
 component can use several queries and one query can serve multiple components.
 Omit `bindingId` for filter-only use. Highlights require explicitly selected
 outputs from a named binding. No selection is inferred from column names.
+Registrations identify query uses offline. They do not test a runtime loader:
+`registerFabricTarget` supports filters only, even when the checker can
+rewrite a highlight for the same query.
 
 By default each selectable column gets a synthetic typed `set`, including
 required `groupOnKeys`. `probes[sourceId].add` extends these; set
@@ -81,12 +84,23 @@ Source fields not checked by a probe row
 available target schemas; gaps appear in `sources`.
 
 `rows` gives the effect, probe, association, binding, outcome, diagnostic code,
-placement reason and actual strategy when rewritten. `unreachable` means no
-active model path to known query inputs (for highlights, the selected outputs).
-Measure lineage identifies its model table, not the contents of its formula.
-Explicit filter parameters can consume a selection without an injected site.
-An unresolved active target, missing snapshot or indeterminate input table
-after a successful rewrite is `unchecked`, never `ok`.
+placement reason and actual strategy when rewritten. Each table in the
+converted selection needs an active path to a known query input. For a
+highlight, this check applies separately to **each selected output**. A
+missing path is `unreachable`. An unresolved target, missing snapshot or
+insufficient input evidence after a successful rewrite (for example, an
+input that depends on a query-defined measure) is `unchecked`, never `ok`.
+
+An explicit filter parameter such as `filterSlot` establishes placement when
+it consumes the probe without injection. A default applied to a different
+parameter does not. This checks the author's chosen placement, not whether
+the calculation responds to the filter.
+
+**A structural pass does not prove that values change.** A model measure
+identifies its home table, not the contents of its formula. References in
+filter resets, unused cells of a table expression or shadowed iterator aliases
+can provide structural evidence without contributing to the result. Use live
+verification against the model to check numerical responsiveness.
 
 Exit 1 for missing source outputs, new `refused`, `unreachable` or `unchecked`
 rows, or a `fallback` to dual queries on a binding in `requireSingleQuery`.
