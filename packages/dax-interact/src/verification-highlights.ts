@@ -1,5 +1,6 @@
 import type { QueryBinding } from "./contracts.js";
-import { alignHighlights, DuplicateHighlightKey, MissingHighlightColumn, type SelectedHighlightOptions } from "./highlights.js";
+import { alignHighlights, DuplicateHighlightKey, MissingHighlightColumn, MissingHighlightPair,
+  type SelectedHighlightOptions } from "./highlights.js";
 import { compareLogicalOutputs, type ComparisonResult, type NumericTolerance, type OutputPolicy } from "./verification-comparison.js";
 import type { LogicalCell, LogicalTable } from "./verification-mapping.js";
 
@@ -67,9 +68,6 @@ export function highlightEvidence(contract: HighlightContract, observation: High
   const baseline = mode === "highlightOnly" ? cachedBaseline?.table : table;
   const subset = mode === "dualQuery" ? highlightTable : mode === "highlightOnly" ? table : undefined;
   if (!baseline || !table || (mode === "dualQuery" && !subset)) return { issue: "missingTable" };
-  if (mode === "singleQuery" && (!addedOutputColumns ||
-      addedOutputColumns.filter(c => c.role === "highlight").length !== highlightOutputs.length))
-    return { issue: "missingPairs" };
 
   let aligned;
   try {
@@ -81,6 +79,7 @@ export function highlightEvidence(contract: HighlightContract, observation: High
   } catch (error) {
     if (error instanceof DuplicateHighlightKey) return { issue: "duplicateIdentity" };
     if (error instanceof MissingHighlightColumn) return { issue: "missingColumns" };
+    if (error instanceof MissingHighlightPair) return { issue: "missingPairs" };
     throw error;
   }
   const { result, keep, keys, sourceKeys, output, sources, extraSubsetRows } = aligned;

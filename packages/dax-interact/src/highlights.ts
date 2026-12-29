@@ -66,6 +66,7 @@ export interface SelectedHighlightResult<T extends HighlightTable = HighlightTab
 }
 
 export class MissingHighlightColumn extends Error {}
+export class MissingHighlightPair extends Error {}
 
 function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
   if (!Array.isArray(table?.columns) || !Array.isArray(table.rows))
@@ -170,7 +171,7 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   if (mode && (!Array.isArray(measures) || !measures.length))
     throw new Error("Supply the explicit highlightOutputs from the active request.");
   if (pairs.length !== (paired ? measures.length : 0))
-    throw new Error("Expected exactly the selected highlight pairs in result.addedOutputColumns for singleQuery only.");
+    throw new MissingHighlightPair("Expected exactly the selected highlight pairs in result.addedOutputColumns for singleQuery only.");
   const header = connectorHeader(options, baseline, subset);
   function resolve(ref: OutputReference, role: "grouping key" | "highlight output") {
     const name = ref.name === undefined ? undefined : identifierKey(ref.name);
@@ -259,7 +260,7 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
     if (paired) {
       const aliases = pairs.filter(({ baseline: b }) =>
         b.ordinal === output.ordinal && b.name === output.name && b.table === output.table);
-      if (aliases.length !== 1) throw new Error(`Missing or ambiguous highlight pair for ${output.name}.`);
+      if (aliases.length !== 1) throw new MissingHighlightPair(`Missing or ambiguous highlight pair for ${output.name}.`);
       sources.push(outputPosition(source, aliases[0], ref.highlight));
     } else {
       sources.push(outputPosition(source, output, ref.highlight));

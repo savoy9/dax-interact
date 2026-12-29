@@ -50,7 +50,9 @@ test("one host call per request, not per result set; a changed physical plan is 
 });
 
 test("a host may reuse its result buffer between requests without rewriting history", async () => {
-  const table = { ...sales, rows: [[0]] };
+  const table = Object.assign(Object.create({ get columns() { return sales.columns; } }), {
+    rows: [[0]], close() {},
+  });
   const capture = first => run({
     plan: { ...plan, requests: [request("a", set("sales", table)), request("b", set("sales", table))] },
     runner: async ({ id }) => {
@@ -173,6 +175,7 @@ test("failed or incomplete execution never passes or becomes an approved empty b
   await assert.rejects(saveBaseline(dir, failed, { approval: "approved" }), /failed/);
   for (const response of [
     { resultSets: [sales] }, { resultSets: [sales, margin, margin] }, { resultSets: [sales, margin], complete: false },
+    { resultSets: [{ ...sales, rows: [null] }, margin] },
     { resultSets: [{ columns: [{ name: "value" }], rows: [] }, margin] },
     { resultSets: [{ columns: [...sales.columns, { name: "extra", type: "text" }], rows: [[1, "private"]] }, margin] },
   ]) {

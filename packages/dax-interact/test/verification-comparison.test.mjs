@@ -71,6 +71,8 @@ test("Whole Number and scaled Fixed Decimal reject out-of-range evidence before 
     const valid = series(type, min, max), invalid = series(type, below, above);
     assert.equal(result(valid, valid).status, "match");
     assert.equal(result(invalid, invalid).status, "inconclusive");
+    assert.equal(result(invalid, table([], [id])).reason, "invalidRow");
+    assert.equal(compareLogicalOutputs({ sales: invalid }, {}).status, "inconclusive");
     assert.equal(result(valid, series(type, min, above)).status, "inconclusive");
   }
 });
@@ -96,6 +98,7 @@ test("declared keys are exact, even under tolerance; duplicate reference invalid
   const policy = { keys: ["value"] };
   const a = series("decimalNumber", 1, 2), duplicates = series("decimalNumber", 1, "1.00");
   assert.deepEqual(result(duplicates, duplicates, policy), { status: "inconclusive", reason: "duplicateReferenceKey" });
+  assert.equal(result(duplicates, table([], [id]), policy).reason, "duplicateReferenceKey");
   assert.deepEqual(result(a, duplicates, policy), { status: "different", reason: "duplicateCandidateKey" });
   assert.equal(result(a, series("decimalNumber", 1.01, 2), policy, { absTol: 1 }).reason, "missingKey");
   assert.throws(() => compare(a, a, { keys: ["missing"] }), /keys/);

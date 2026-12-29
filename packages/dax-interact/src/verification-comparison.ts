@@ -176,7 +176,7 @@ function groups(rows: Cell[][], positions: number[]) {
   return index;
 }
 
-function compareRows(a: Cell[][], b: Cell[][], keys: number[] | undefined, ordered: boolean,
+function compareRows(a: Cell[][], b: Cell[][], keys: { positions: number[]; index: ReturnType<typeof groups> } | undefined, ordered: boolean,
   tolerances: Tolerance[]): Finding {
   const same = (i: number, j: number) => a[i].every((v, k) => equal(v, b[j][k], tolerances[k]));
   function compareOrdered() {
@@ -187,9 +187,8 @@ function compareRows(a: Cell[][], b: Cell[][], keys: number[] | undefined, order
   }
   if (ordered && !keys) return compareOrdered();
   const exact = tolerances.flatMap((tol, i) => tol ? [] : [i]);
-  const left = groups(a, keys ?? exact), right = groups(b, keys ?? exact);
+  const left = keys?.index ?? groups(a, exact), right = groups(b, keys?.positions ?? exact);
   if (keys) {
-    for (const group of left.values()) if (group.length > 1) return insufficient("duplicateReferenceKey", group[1]);
     for (const group of right.values()) if (group.length > 1) return different("duplicateCandidateKey", undefined, group[1]);
   }
   if (ordered) return compareOrdered();
@@ -240,17 +239,14 @@ function normalize(table: LogicalTable, positions: number[]) {
   return rows;
 }
 
-function compareTable(reference: LogicalTable, candidate: LogicalTable,
+function compareTable(reference: LogicalTable, candidate: LogicalTable | undefined,
   policy: OutputPolicy, suite: Tolerance): Finding {
   const expected = policy.columns ?? reference.columns;
-  if (!validSchema(expected) || !validSchema(reference.columns) || !validSchema(candidate.columns))
-    return insufficient("invalidSchema");
+  if (!validSchema(expected) || !validSchema(reference.columns)) return insufficient("invalidSchema");
   const positions = (table: LogicalTable) => expected.map(c => table.columns.findIndex(other => c.name === other.name));
-  const left = positions(reference), right = positions(candidate);
+  const left = positions(reference);
   if (reference.columns.length !== expected.length || left.includes(-1)) return insufficient("referenceSchema");
-  if (reference.columns.some(c => !known(c.type)) || candidate.columns.some(c => !known(c.type)))
-    return insufficient("missingType");
-  if (candidate.columns.length !== expected.length || right.includes(-1)) return different("columnMismatch");
+  if (reference.columns.some(c => !known(c.type))) return insufficient("missingType");
   const names = expected.map(c => c.name);
   const keys = policy.keys?.map(key => names.indexOf(key));
   const overrides = new Map(Object.entries(policy.tolerances ?? {}));
@@ -261,26 +257,37 @@ function compareTable(reference: LogicalTable, candidate: LogicalTable,
     if (!names.includes(name)) throw new Error("Unknown comparison policy column.");
   }
   const tolerances: Tolerance[] = [];
-  let typeMismatch = false;
+  function allows(i: number, actual: SemanticType) {
+    const type = expected[i].type ?? reference.columns[left[i]].type!;
+    return actual === type || (compatible.has(expected[i].name) && numeric(type) && numeric(actual));
+  }
   for (const [i, column] of expected.entries()) {
-    const a = reference.columns[left[i]].type!, b = candidate.columns[right[i]].type!;
+    const a = reference.columns[left[i]].type!;
     const type = column.type ?? a;
     if (!known(type)) return insufficient("missingType");
-    const allows = (actual: SemanticType) => actual === type ||
-      (compatible.has(column.name) && numeric(type) && numeric(actual));
-    if (!allows(a)) return insufficient("referenceSchema");
-    if (!allows(b)) typeMismatch = true;
+    if (!allows(i, a)) return insufficient("referenceSchema");
     const override = overrides.get(column.name);
     if ((override || compatible.has(column.name)) && !numeric(type))
       throw new Error("Numeric policy requires a numeric column.");
     if (keys?.includes(i) && override) throw new Error("Comparison keys must be exact.");
     tolerances.push(override ? tolerance(override) : type === "decimalNumber" && !keys?.includes(i) ? suite : undefined);
   }
-  const a = normalize(reference, left), b = normalize(candidate, right);
+  const a = normalize(reference, left);
   if (typeof a === "number") return insufficient("invalidRow", a);
-  if (typeMismatch) return different("typeMismatch");
+  const identity = keys && { positions: keys, index: groups(a, keys) };
+  if (identity) {
+    for (const group of identity.index.values()) if (group.length > 1) return insufficient("duplicateReferenceKey", group[1]);
+  }
+
+  if (!candidate) return different("missingOutput");
+  if (!validSchema(candidate.columns)) return insufficient("invalidSchema");
+  if (candidate.columns.some(c => !known(c.type))) return insufficient("missingType");
+  const right = positions(candidate);
+  if (candidate.columns.length !== expected.length || right.includes(-1)) return different("columnMismatch");
+  if (right.some((position, i) => !allows(i, candidate.columns[position].type!))) return different("typeMismatch");
+  const b = normalize(candidate, right);
   if (typeof b === "number") return insufficient("invalidRow", undefined, b);
-  return compareRows(a, b, keys, policy.ordered ?? false, tolerances);
+  return compareRows(a, b, identity, policy.ordered ?? false, tolerances);
 }
 
 /** Compare a single scenario's complete, normalized evidence. No physical-plan metadata is consulted. */
@@ -294,7 +301,7 @@ export function compareLogicalOutputs(reference: Readonly<Record<string, Logical
   for (const name of names) {
     const left = a.get(name), right = b.get(name);
     const result = !left ? policies.has(name) ? insufficient("missingReference") : different("unexpectedOutput") :
-      !right ? different("missingOutput") : compareTable(left, right, policies.get(name) ?? {}, suite);
+      compareTable(left, right, policies.get(name) ?? {}, suite);
     findings.set(name, result);
   }
   const outputs = Object.fromEntries(Array.from(findings, ([name, { status, reason }]) =>

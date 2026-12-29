@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { copy } from "./json.js";
 import { mapQueryResults, validateQueryPlan, type LogicalTable, type MappedOutputs, type QueryPlan, type QueryRequest,
   type QueryResult } from "./verification.js";
 import { compareLogicalOutputs, type ComparisonPolicy as Policy } from "./verification-comparison.js";
@@ -82,6 +83,14 @@ function elapsed(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
+// Hosts can reuse buffers and expose non-data properties on their tables.
+function snapshot({ columns, rows }: LogicalTable): LogicalTable {
+  return {
+    columns: copy(columns, ({ name, type }) => ({ name, type })),
+    rows: copy(rows, row => copy(row, cell => cell)),
+  };
+}
+
 export async function runVerification(input: VerificationRun): Promise<VerificationEvidence> {
   const plan = validateQueryPlan(input.plan);
   const interaction = interactionState(input.interaction);
@@ -105,9 +114,13 @@ export async function runVerification(input: VerificationRun): Promise<Verificat
     if (!response || (response.complete !== undefined && response.complete !== true) ||
         !Array.isArray(response.resultSets) || response.resultSets.length !== request.resultSets.length)
       return evidence(metrics, { status: "inconclusive", error: new Error("Incomplete physical result sets.") });
-    request.resultSets.forEach(({ id }, index) => {
-      results.push({ requestId: request.id, resultSet: id, table: structuredClone(response.resultSets[index]) });
-    });
+    try {
+      for (const [index, { id }] of request.resultSets.entries()) {
+        results.push({ requestId: request.id, resultSet: id, table: snapshot(response.resultSets[index]) });
+      }
+    } catch (error) {
+      return evidence(metrics, { status: "inconclusive", error });
+    }
   }
   try {
     const mapped = mapQueryResults(plan, results);

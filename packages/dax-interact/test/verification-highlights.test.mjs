@@ -145,6 +145,9 @@ test("empty paired results need explicit membership and incomplete subset column
   assert.equal(unknown.status, "inconclusive");
   assert.equal(unknown.outputs.membership, undefined);
   assert.equal(compareHighlightOutputs(contract, { ...left, pairedPresence: [] }, right).status, "match");
+  const wrongPair = { ...paired, addedOutputColumns: paired.addedOutputColumns.map(c =>
+    c.name === "PairA" ? { ...c, baseline: { name: "Units", ordinal: 3 } } : c) };
+  assert.deepEqual(compareHighlightOutputs(contract, dual, wrongPair).issues.candidate, ["missingPairs"]);
   for (const columns of [subset.columns.filter(c => c.name !== "Sales"),
     subset.columns.map(c => c.name === "Sales" ? { ...c, name: "Wrong" } : c)]) {
     const missing = { ...dual, highlightTable: { columns, rows: [] } };
