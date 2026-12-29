@@ -538,6 +538,19 @@ impl Plan {
                 }
                 return input(*arg);
             }
+            ("CROSSJOIN", operands)
+                if operands.len() >= 2
+                    && operands
+                        .iter()
+                        .all(|&arg| self.card_projection(arg).is_some()) =>
+            {
+                for &operand in operands {
+                    let side = input(operand);
+                    shape.complete &= side.complete;
+                    shape.columns.extend(side.columns);
+                }
+                projections = &[];
+            }
             ("UNION", [first, others @ ..]) if !others.is_empty() => {
                 // UNION takes names by position from its first operand, not
                 // necessarily that operand's lineage or data types.

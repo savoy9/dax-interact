@@ -524,7 +524,7 @@ fn scalar_compatible(plan: &Plan, node: Id) -> bool {
     true
 }
 
-fn requires_table_or_column(ast: &Ast, node: Id) -> bool {
+pub(crate) fn requires_table_or_column(ast: &Ast, node: Id) -> bool {
     if let Some(parent) = ast.parent(node) {
         match ast.kind(parent) {
             EvaluateStatement => return true,

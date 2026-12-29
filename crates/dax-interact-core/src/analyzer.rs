@@ -4,6 +4,7 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+mod cards;
 mod output;
 mod packet;
 pub(crate) use output::{HighlightOutput, HighlightPair};
@@ -119,6 +120,8 @@ struct AnalysisState {
     top_count_variables: HashMap<usize, bool>,
     required_scalars: HashSet<usize>,
     required_locals: IndexMap<usize, Variable>,
+    card_scalars: HashSet<Id>,
+    card_placements: HashMap<Id, &'static str>,
     local_count_variables: IndexMap<usize, Variable>,
     reset_scalars: Vec<(Id, Option<Id>)>,
     grain_visited: HashSet<(usize, Option<usize>)>,
@@ -1382,16 +1385,25 @@ impl Plan {
         })
     }
 
-    fn resolve_input(&self, mut e: Id) -> Id {
+    fn resolve_input(&self, e: Id) -> Id {
+        self.follow_input(e, |_| {})
+    }
+
+    fn follow_input(&self, mut e: Id, mut visit: impl FnMut(Id)) -> Id {
         let mut seen = HashSet::new();
         loop {
-            e = self.ast.unwrap(e);
+            visit(e);
             match self.ast.kind(e) {
-                VariableExpression if let Some(ret) = self.ast.expr(e) => e = ret,
+                ParenthesizedExpression | VariableExpression
+                    if let Some(inner) = self.ast.expr(e) =>
+                {
+                    e = inner
+                }
                 IdentifierName
                     if seen.insert(e)
                         && let Some(v) = self.resolve_variable(e, true) =>
                 {
+                    visit(v.declaration);
                     e = v.expression
                 }
                 _ => return e,
@@ -1545,6 +1557,18 @@ impl Plan {
     }
 
     fn evaluates_in(&self, expr: Id, source: Option<Id>) -> bool {
+        // Qualified card values can be measures, including in a VAR evaluated
+        // before the card or inside an authored reset.
+        if self.model.schema.is_null()
+            && self.state.card_scalars.contains(&expr)
+            && self.nodes(expr).any(|n| {
+                context_function(self.ast.function(n))
+                    || self.ast.kind(n) == QualifiedName
+                        && !self.card_column_argument(self.consumer_expression(n))
+            })
+        {
+            return true;
+        }
         self.evaluates_except(expr, false, |member| {
             let name = self.ast.name(member);
             (self.is_measure(name) || self.model.schema.is_null())
@@ -2331,10 +2355,29 @@ impl Plan {
             TableConstructorExpression | VariableExpression
         ) || self.ast.kind(value) == CallExpression && !scalar_function(self.ast.function(value))
         {
-            if evaluates || forced.is_some() || required {
-                self.ambiguous(expr);
+            if !self.state.card_scalars.contains(&expr) {
+                if evaluates || forced.is_some() || required {
+                    self.ambiguous(expr);
+                }
+                return;
             }
-            return;
+            if self.ambiguous_card_value(expr) {
+                self.state.ambiguous = true;
+                self.diagnostic(
+                    "DAXR2004_AMBIGUOUS_FILTER_TARGET",
+                    &format!(
+                        "Cannot establish a scalar evaluation for card VAR {}.",
+                        self.ast.name(v.declaration)
+                    ),
+                    "Expose the table evaluation separately or bind a filterSlot at its source.",
+                    expr,
+                    "warning",
+                );
+                return;
+            }
+            if !evaluates && forced.is_none() && !required {
+                return;
+            }
         }
         self.sites.push(Site::new(
             expr,
@@ -2796,6 +2839,9 @@ impl Plan {
             self.visit(v.expression, output, hint, track_top);
             return;
         }
+        if let Some(&placement) = self.state.card_placements.get(&e) {
+            hint = placement;
+        }
         if hint == "ignore" {
             return;
         }
@@ -2830,6 +2876,10 @@ impl Plan {
             return;
         }
         match kind.as_str() {
+            "CROSSJOIN" if !forced && args.len() >= 2 => {
+                self.visit_cards(&args);
+                return;
+            }
             "UNION" if !forced => {
                 if output
                     && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
@@ -3014,6 +3064,9 @@ impl Plan {
             }
             "CALCULATETABLE" => {
                 let mut resets = vec![];
+                if !forced {
+                    self.check_card_filters(e, &args[1..]);
+                }
                 for &filter in &args[1..] {
                     self.visit_table_dependencies(filter, true, false);
                     let modifier = self.ast.unwrap(filter);
@@ -3166,6 +3219,10 @@ impl Plan {
                 self.mark_grain(args[0], Some(e));
             }
             "SUMMARIZECOLUMNS" => {
+                if !forced && let Some(first) = args.iter().position(|&arg| self.ast.is_label(arg))
+                {
+                    self.check_card_filters(e, &args[..first]);
+                }
                 for &arg in &args {
                     if self.ast.is_label(arg) {
                         break;
@@ -3426,10 +3483,16 @@ impl Plan {
             }
         }
         let iterator = matches!(self.ast.function(c), "ADDCOLUMNS" | "SELECTCOLUMNS");
+        let card_input = self.filtered_row_input(c);
+        let card = matches!(self.ast.function(c), "ROW" | "SUMMARIZECOLUMNS")
+            && self.card_projection(c).is_some();
         for p in self.ast.projections(c) {
             let expr = self.ast.without_ignore(p.expression);
             match self.ast.function(c) {
-                "ROW" => self.state.reset_scalars.push((expr, None)),
+                "ROW" => {
+                    self.state.card_scalars.insert(expr);
+                    self.state.reset_scalars.push((expr, None));
+                }
                 "ADDCOLUMNS" | "SELECTCOLUMNS" | "SUMMARIZE" => {
                     self.state
                         .reset_scalars
@@ -3463,6 +3526,22 @@ impl Plan {
                     continue;
                 }
                 let value = self.ast.unwrap(dep.expression);
+                if card && !self.is_table(value) && !self.only_filter_uses(dep) {
+                    self.state.card_scalars.insert(dep.expression);
+                }
+                if card_input.is_some_and(|input| input.contains(self.ast.span(dep.declaration)))
+                    && self.variable_hint(dep).is_empty()
+                {
+                    // The whole initializer already runs in the card's context.
+                    self.state.reset_scalars.push((dep.expression, None));
+                    if self.is_table(value)
+                        || self.evaluates(value)
+                        || self.reads_filter_context(value)
+                    {
+                        pairable = false;
+                    }
+                    continue;
+                }
                 if self.is_table(value) {
                     let hint = self.variable_hint(dep);
                     if hint == "ignore"
@@ -3474,6 +3553,9 @@ impl Plan {
                         continue;
                     }
                     self.visit(dep.expression, false, hint, false);
+                    if card && let Some(projection) = self.card_projection(dep.expression) {
+                        self.mark_card_evaluation(dep.expression, projection);
+                    }
                     pairable = false;
                 } else {
                     let reads = self.reads_filter_context(value);
