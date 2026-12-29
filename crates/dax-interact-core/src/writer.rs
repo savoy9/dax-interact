@@ -210,7 +210,20 @@ impl<'a, 'b> Writer<'a, 'b> {
                 .filter(|s| !inside_reset(s.node) || fields.len() > 1 && s.kind == "CALCULATETABLE")
                 .collect();
             if let Some(scope) = scope {
-                plan.restrict_sites(scope, &mut targets)?;
+                // Only unbound global filters reach all sites. A parameter may
+                // have consumed the same predicate for a different evaluation.
+                if filters
+                    .iter()
+                    .any(|g| g.mode() == "keepFilters" && g.expression == filter.expression)
+                {
+                    continue;
+                }
+                if let Err(error) = plan.restrict_sites(scope, &mut targets) {
+                    if let Some(trace) = self.trace.as_deref_mut() {
+                        trace.ambiguous(error.node, "Check target ownership and the filter context of each shared evaluation.");
+                    }
+                    return Err(error);
+                }
             }
             if highlight {
                 let grain = |s: &Site| {

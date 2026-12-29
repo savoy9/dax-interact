@@ -2,7 +2,7 @@ use super::*;
 
 pub(crate) struct TargetFilter {
     pub filter: Filter,
-    consumers: HashSet<Id>,
+    consumers: indexmap::IndexSet<Id>,
 }
 
 impl Plan {
@@ -157,11 +157,7 @@ impl Plan {
         literal(expected, None).is_ok_and(|number| ast.text(expr) == number)
     }
 
-    pub(crate) fn target_filters(
-        &self,
-        request: &Value,
-        global: &[Filter],
-    ) -> Result<Vec<TargetFilter>, Refusal> {
+    pub(crate) fn target_filters(&self, request: &Value) -> Result<Vec<TargetFilter>, Refusal> {
         let Some(targets) = request["targets"].as_object() else {
             return Ok(vec![]);
         };
@@ -184,18 +180,12 @@ impl Plan {
                         "Target '{id}' requires additive, unbound filters."
                     )));
                 }
-                if global
-                    .iter()
-                    .any(|g| g.mode() == "keepFilters" && g.expression == filter.expression)
-                {
-                    continue;
-                }
                 let entry =
                     scoped
                         .entry(filter.expression.clone())
                         .or_insert_with(|| TargetFilter {
                             filter,
-                            consumers: HashSet::new(),
+                            consumers: indexmap::IndexSet::new(),
                         });
                 for (&consumer, owner) in &self.target_owners {
                     if owner == id {
@@ -225,20 +215,24 @@ impl Plan {
                     return Err(self.shared_target_conflict(site.node));
                 }
                 covered.insert(&self.target_owners[consumer]);
+            } else if !nodes.is_empty() && scope.consumers.contains(consumer) {
+                return Err(self.missing_target_site(*consumer));
             }
         }
         for consumer in &scope.consumers {
-            let id = &self.target_owners[consumer];
-            if !covered.contains(id) {
-                return Err(
-                    Refusal::new(format!("No safe evaluation site for target '{id}'."))
-                        .code(AMBIGUOUS)
-                        .at(*consumer)
-                        .hint("Select an expression that evaluates the requested filter."),
-                );
+            if !covered.contains(&self.target_owners[consumer]) {
+                return Err(self.missing_target_site(*consumer));
             }
         }
         Ok(())
+    }
+
+    fn missing_target_site(&self, consumer: Id) -> Refusal {
+        let id = &self.target_owners[&consumer];
+        Refusal::new(format!("No safe evaluation site for target '{id}'."))
+            .code(AMBIGUOUS)
+            .at(consumer)
+            .hint("Select an expression that evaluates the requested filter.")
     }
 
     fn shared_target_conflict(&self, site: Id) -> Refusal {

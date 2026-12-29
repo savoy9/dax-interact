@@ -352,7 +352,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
         }
         let eval = plan.evaluate.unwrap();
         let filters = compile_all(&plan.model, &request["filters"])?;
-        let targeted = plan.target_filters(request, &filters)?;
+        let targeted = plan.target_filters(request)?;
         let highlights = compile_all(&plan.model, &request["highlights"])?;
         if highlights
             .iter()

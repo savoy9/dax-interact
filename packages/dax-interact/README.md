@@ -114,7 +114,24 @@ if (explanation) {
 
 Share **only `explanation`**, not the result, diagnostics or applied strategy. Decisions use stable `code` values and structural `role`s, with one-based `span.line` and `span.col` and a UTF-16 `length` in the original template. `binding.filter` marks a consumed parameter; `filter.evaluation`, `filter.reachable`, `filter.syntax`, `filter.intersect`, `filter.rank` and `filter.hint` identify actual placements. `output` distinguishes `dax` from `highlightDax`. Highlight choices carry `highlightMode`, including `DAXR3012_HIGHLIGHT_FALLBACK`. Read `reason` for guidance, not as a machine identifier. A reset is a possible context change, not a prediction of results. On refusal, earlier decisions describe attempted work only; `DAXR2004_AMBIGUOUS_FILTER_TARGET` explains how to disambiguate. A cold bypass has no planner decisions. Input errors before planning may have no explanation.
 
-Required (`onEmpty: "error"`) bindings, unresolved placeholders in `defaultDax`, named query bindings and expected output contracts always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
+Required (`onEmpty: "error"`) bindings, unresolved placeholders in `defaultDax`, named query bindings, targets and expected output contracts always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
+
+For [interaction targets](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#interaction-targets), prepare the mapping once and send host-resolved effects by ID. A named table VAR addresses the entire table, not individual measures. A literal selector such as `{ discriminators: { Panel: "categories" } }` can select several projections in a supported packet. Omitted targets keep global filters. Active target highlights refuse until a safe packet strategy is available.
+
+```ts
+const cards = await client.prepare({
+  dax: `DEFINE VAR SalesCards = ROW("Sales", [Sales], "Orders", [Orders]) EVALUATE SalesCards`,
+  targets: { totals: [{ tableVar: "SalesCards" }] },
+});
+try {
+  const result = await cards.rewrite({
+    filters: [{ kind: "set", column: { table: "Dates", column: "Year" }, values: [2025] }],
+    targets: { totals: { filters: [{ kind: "set", column: { table: "Geo", column: "Country" }, values: ["Canada"] }] } },
+  });
+  if (result.status === "refused") throw new Error(JSON.stringify(result.diagnostics));
+  await connector.executeQuery({ query: result.dax });
+} finally { cards.release(); }
+```
 
 `fromFabric(fields, selection)` also accepts a single `SemanticSelection`. Multiple selections in a contribution are ORed, predicates within a selection are ANDed, and separate sources intersect. Positive exact selections use identity keys and preserve tuple correlations. Other same-table alternatives use `anyOf`; an active empty Fabric set matches no rows, unlike a cleared source. Top N retains the incoming ranking scope and an ascending entity tie-breaker. Pass normalized model dates or timezone-free timestamps with up to millisecond precision. For active highlights, [supply the target's output selection](#cross-highlight-results) alongside the predicates returned by `fromFabric`.
 
@@ -203,7 +220,7 @@ if (rows.length === options.pageSize) {
 }
 ```
 
-**Cascading is authored per slicer.** Omit `request` for an independent list, pass the current request for all its filters, or pass `{ filters: chosenFilters }` for a subset. Other request properties are ignored. Only intersecting, unbound predicates are supported. Predicates targeting just the display or key are omitted unless `includeSelf: true`; mixed tuples stay intact. The IR has no source IDs, so choose filters upstream to distinguish two slicers on the same field.
+**Cascading is authored per slicer.** Omit `request` for an independent list, pass the current request for all its global filters, or pass `{ filters: chosenFilters }` for a subset. Resolve any packet `targets` into the intended filter list first: a slicer has no target mapping and rejects request `targets`. Other request properties are ignored. Only intersecting, unbound predicates are supported. Predicates targeting just the display or key are omitted unless `includeSelf: true`; mixed tuples stay intact. The IR has no source IDs, so choose filters upstream to distinguish two slicers on the same field.
 
 For a cascading `topN` predicate, column and measure references in the trusted `orderBy` expression must resolve unambiguously, including in nested `incomingFilters`.
 

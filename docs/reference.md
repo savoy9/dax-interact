@@ -156,9 +156,37 @@ Use `/` in project-relative patterns. `*` and `?` match within a path segment, `
 
 Settings apply in order: project defaults (`schema`, `strict`, `parameters`), matching `queries` globs, exact file entries, then explicit options. Each named model selects **one** schema instead of the default; no model is inferred from DAX and no execution routing is performed. Omit the schema for syntax-only analysis. Ordinary queries need no entry. Parameter maps combine by case-insensitive name, replacing the entire typed binding for an overridden name. Same-priority declarations may agree or set different fields, but cannot disagree on a model, strictness or binding.
 
-`--schema` overrides all selected schemas, `--strict` forces strictness on, and `--config` replaces the entire query configuration (`parameters`, `bindings`, `expectedOutputs`) for one explicit file. CLI paths are relative to the working directory. In Node build tools, `await resolveProject(root, { strict, schema })` from `dax-interact/build` discovers upward from the supplied root (for example, a Vite root). Both overrides are optional; an explicit schema path is relative to `root`. Each result has an absolute `path`, optional absolute `schema`, `strict` and optional `config` (query configuration JSON text, preserving large numeric defaults). Resolution does not run analysis or load the schemas.
+`--schema` overrides all selected schemas, `--strict` forces strictness on, and `--config` replaces the entire query configuration (`parameters`, `bindings`, `targets`, `expectedOutputs`) for one explicit file. CLI paths are relative to the working directory. In Node build tools, `await resolveProject(root, { strict, schema })` from `dax-interact/build` discovers upward from the supplied root (for example, a Vite root). Both overrides are optional; an explicit schema path is relative to `root`. Each result has an absolute `path`, optional absolute `schema`, `strict` and optional `config` (query configuration JSON text, preserving large numeric defaults). Resolution does not run analysis or load the schemas.
 
 With [configured Vite imports](../packages/dax-interact/README.md#configured-vite-imports), `daxPlugin()` starts the same project search at the Vite root. `?interact` loads a selected file as an `InteractiveQuery`; `?raw` still loads text. `daxPlugin(files, options)` remains an explicit check-only list.
+
+### Interaction targets
+
+Use `targets` in query configuration (or on an exact project query path) to identify authored table expressions. This is separate from output `bindings`. The host decides which interactions apply, including self-exclusion, and unpacks the single result table. Without targets, keep sending query-wide filters as before.
+
+For example, a packet projects `"Panel", "countries"` on its title/count and body, and `"Panel", "categories"` on two other branches. The host wants Year on every evaluation and Canada only on categories. Only the latter needs a mapping:
+
+```json
+{
+  "config": {
+    "targets": {
+      "categoryChart": [{ "discriminators": { "Panel": "categories" } }]
+    }
+  },
+  "filters": [{ "kind": "set", "column": { "table": "Dates", "column": "Year" }, "values": [2025] }],
+  "targets": {
+    "categoryChart": {
+      "filters": [{ "kind": "set", "column": { "table": "Geo", "column": "Country" }, "values": ["Canada"] }]
+    }
+  }
+}
+```
+
+At preparation, each target ID maps to a nonempty list of selectors. Each selector must match. A branch belongs to the target if **any** selector matches; **all** fields within `discriminators` must match authored literals (e.g. `{"Panel":"categories","Part":1}`). Column and VAR names follow DAX name matching; target IDs and string values are exact. Use JSON `null` for `BLANK()` and the authored numeric spelling for numbers. No branch indexes, special column names, calculated selector expressions or inspection of returned values. Alternatively, `{"tableVar":"SalesCards"}` selects the table VAR supplying rows, not an individual measure or a reference inside a scalar. A selector cannot make an unsupported evaluation safe.
+
+Pass configuration once to `prepare`, then send only request `targets`. Omit a target or clear its predicates to keep just global and authored context. Target filters intersect; replacement and parameter bindings remain query-wide. Different targets cannot own the same expression. Distinct consumers can share a materialized evaluation until a request needs incompatible filters there: supply the same filters or author independent table VARs. Unknown targets and unsafe placements refuse the entire rewrite without DAX.
+
+`highlights` and `highlightOutputs` belong together within a target; `highlightMode` and `baselineCached` are packet-wide. Active target highlights currently refuse rather than falling back to ordinary filtering. For paired outputs, `addedOutputColumns` can carry `targetIds` on a highlight column to identify participating targets; absence denotes a global pair.
 
 ### Named query bindings
 
