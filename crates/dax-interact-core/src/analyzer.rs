@@ -121,6 +121,7 @@ struct AnalysisState {
     required_scalars: HashSet<usize>,
     required_locals: IndexMap<usize, Variable>,
     card_scalars: HashSet<Id>,
+    card_placements: HashMap<Id, &'static str>,
     local_count_variables: IndexMap<usize, Variable>,
     reset_scalars: Vec<(Id, Option<Id>)>,
     grain_visited: HashSet<(usize, Option<usize>)>,
@@ -2838,6 +2839,9 @@ impl Plan {
             }
             self.visit(v.expression, output, hint, track_top);
             return;
+        }
+        if let Some(&placement) = self.state.card_placements.get(&e) {
+            hint = placement;
         }
         if hint == "ignore" {
             return;

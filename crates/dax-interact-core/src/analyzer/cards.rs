@@ -128,15 +128,16 @@ impl Plan {
                 {
                     target = self.resolve_input(input);
                 }
-                if let Some((_, previous, _)) = placements.insert(source, (operand, hint, target))
-                    && previous != hint
-                {
-                    self.invalid_card_placement(operand);
-                    return;
+                for node in [source, target] {
+                    if let Some(previous) = self.state.card_placements.insert(node, hint)
+                        && previous != hint
+                    {
+                        self.invalid_card_placement(operand);
+                        return;
+                    }
                 }
+                placements.insert(source, (operand, hint, target));
             }
-            // A VAR's definition precedes all consumers in its lexical scope.
-            placements.sort_by_key(|_, &(_, _, target)| self.ast.span(target).start);
             for &(operand, hint, target) in placements.values() {
                 self.visit(operand, false, hint, false);
                 if hint == "target" && !self.sites.iter().any(|s| s.node == target && s.forced) {

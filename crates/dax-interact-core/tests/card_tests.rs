@@ -412,6 +412,37 @@ fn shared_operand_hints_take_effect_in_either_order() {
 }
 
 #[test]
+fn explicit_card_targets_survive_topn_count_and_rank_dependencies() {
+    let keys = "VAR keysSeen = VALUES('Account'[Key])";
+    let card = r#"VAR cardData = ROW("N", COUNTROWS('Account'))"#;
+    let hint = "-- @dax-interact: filter-target\n";
+    for vars in [format!("{keys}\n{card}"), format!("{card}\n{keys}")] {
+        for top in [
+            "TOPN(MAXX(cardData, [N]), keysSeen, 'Account'[Key], ASC)",
+            "TOPN(1, keysSeen, MAXX(cardData, [N]), ASC)",
+        ] {
+            for inputs in [
+                format!("{hint}cardData, {hint}{top}"),
+                format!("{hint}{top}, {hint}cardData"),
+            ] {
+                let query = format!("DEFINE\n{vars}\nEVALUATE CROSSJOIN({inputs})");
+                for model in [None, Some(&schema_value())] {
+                    let result = run_rewrite(&query, &account_request(), model);
+                    let dax = result["dax"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{query}: {result}"));
+                    assert!(dax.contains("VAR cardData = CALCULATETABLE(ROW("), "{dax}");
+                    assert!(
+                        dax.contains("VAR keysSeen = CALCULATETABLE(VALUES("),
+                        "{dax}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ambiguous_operand_is_identified_instead_of_filtering_only_one_side() {
     let operand = "EXCEPT(VALUES('Account'[Key]), VALUES('Customers'[Key]))";
     let query = format!(r#"EVALUATE CROSSJOIN(ROW("Sales", [Net sales EUR]), {operand})"#);
