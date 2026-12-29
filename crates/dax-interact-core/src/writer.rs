@@ -327,14 +327,7 @@ impl<'a, 'b> Writer<'a, 'b> {
                     if fields.len() > 1 {
                         let remaining = fields
                             .iter()
-                            .filter(|f| {
-                                !plan
-                                    .placement_resets_for(std::slice::from_ref(*f), &ranks)
-                                    .iter()
-                                    .any(|(&call, input)| {
-                                        call == t.node || input.contains(ast.span(t.node))
-                                    })
-                            })
+                            .filter(|f| !plan.clears_tuple_field(t.node, f))
                             .map(field_dax)
                             .collect::<Vec<_>>();
                         if !remaining.is_empty() {

@@ -169,6 +169,14 @@ fn partial_tuple_reaches_nested_calculation_without_restoring_the_reset_key() {
         !reset.contains("REMOVEFILTERS('Account'[Account Type]), KEEPFILTERS("),
         "{reset}"
     );
+    let mixed = filtered(
+        r#"EVALUATE CALCULATETABLE(ADDCOLUMNS(CALCULATETABLE(VALUES('Account'[Key]), REMOVEFILTERS('Account'[Account Type])), "Sales", [Net sales EUR]), REMOVEFILTERS('Account'[Key]))"#,
+        &request,
+    );
+    assert!(
+        mixed.contains("REMOVEFILTERS('Account'[Account Type])),"),
+        "{mixed}"
+    );
 }
 
 #[test]

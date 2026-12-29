@@ -2308,38 +2308,56 @@ impl Plan {
         fields: &[Value],
         ranks: &[Span],
     ) -> HashMap<Id, Span> {
+        self.matching_resets(fields, |reset| {
+            reset.scoped || ranks.iter().any(|&rank| contains(reset.input, rank))
+        })
+        .map(|reset| (reset.call, reset.input))
+        .collect()
+    }
+
+    // Once inside a scoped reset, even a nested grouping-only calculation
+    // can explicitly clear another field of the same tuple.
+    pub(crate) fn clears_tuple_field(&self, node: Id, field: &Value) -> bool {
+        self.matching_resets(std::slice::from_ref(field), |reset| {
+            reset.call == node || reset.input.contains(self.ast.span(node))
+        })
+        .next()
+        .is_some()
+    }
+
+    fn matching_resets(
+        &self,
+        fields: &[Value],
+        applies: impl Fn(&PlacementReset) -> bool,
+    ) -> impl Iterator<Item = &PlacementReset> {
         let ast = &self.ast;
-        self.placement_resets
-            .iter()
-            .filter(|reset| {
-                let modifier = reset.modifier;
-                if !reset.scoped && !ranks.iter().any(|&rank| contains(reset.input, rank)) {
-                    return false;
-                }
-                let args = ast.args(modifier);
-                fields.iter().any(|f| {
-                    let matches = |&id: &Id| {
-                        let n = ast.unwrap(id);
-                        if let Some((table, column)) = self.qualified(n) {
-                            return model::same(&f["table"], table)
-                                && model::same(&f["column"], column);
-                        }
-                        model::same(&f["table"], ast.name(n))
-                            || f["table"]
-                                .as_str()
-                                .is_some_and(|table| self.model.can_relate(ast.name(n), table))
-                    };
-                    match args.split_first() {
-                        None => true,
-                        Some((table, except)) if ast.function(modifier) == "ALLEXCEPT" => {
-                            matches(table) && !except.iter().any(matches)
-                        }
-                        Some(_) => args.iter().any(matches),
+        self.placement_resets.iter().filter(move |reset| {
+            let modifier = reset.modifier;
+            if !applies(reset) {
+                return false;
+            }
+            let args = ast.args(modifier);
+            fields.iter().any(|f| {
+                let matches = |&id: &Id| {
+                    let n = ast.unwrap(id);
+                    if let Some((table, column)) = self.qualified(n) {
+                        return model::same(&f["table"], table)
+                            && model::same(&f["column"], column);
                     }
-                })
+                    model::same(&f["table"], ast.name(n))
+                        || f["table"]
+                            .as_str()
+                            .is_some_and(|table| self.model.can_relate(ast.name(n), table))
+                };
+                match args.split_first() {
+                    None => true,
+                    Some((table, except)) if ast.function(modifier) == "ALLEXCEPT" => {
+                        matches(table) && !except.iter().any(matches)
+                    }
+                    Some(_) => args.iter().any(matches),
+                }
             })
-            .map(|reset| (reset.call, reset.input))
-            .collect()
+        })
     }
 
     fn register_scalar(&mut self, v: Variable, required: bool) {
