@@ -102,6 +102,7 @@ function capture(task, arm, step, spec, outputs, index, previous) {
 function reportStep({ index, requests }) {
   return {
     index, requestCount: requests.length, executedCount: 0, freshness: "unknown",
+    ...(requests.some(r => r.role === "paired") && { membership: "inconclusive" }),
     requests: requests.map(({ target, role, clientTtqMs }) =>
       ({ target, role, clientTtqMs, clientElapsedMs: null, serverDurationMs: null })),
   };
@@ -173,7 +174,7 @@ async function alignSeries(input, baseline, local) {
   return incomplete ? "incomplete" : "aligned";
 }
 
-async function gradeStep(mode, input, plan, replay, report, cache) {
+async function gradeStep(mode, input, plan, replay, report, cache, recordEvidence) {
   if (!input.outputs.length) return "noRequest";
   if (replay?.mode !== mode || typeof replay.runVerification !== "function" ||
       typeof replay.compareEvidence !== "function" || typeof replay.runner !== "function") return "inconclusive";
@@ -196,7 +197,13 @@ async function gradeStep(mode, input, plan, replay, report, cache) {
     if (!input.requests[i] || input.requests[i].id !== request.id || input.requests[i].dax !== request.dax)
       throw new Error("Unexpected SpaceParts replay dispatch.");
     report.executedCount++;
-    const response = await replay.runner(request, scope);
+    let response;
+    try {
+      response = await replay.runner(request, scope);
+    } catch (error) {
+      recordEvidence?.({ source: "replay", requestId: request.id, evidence: String(error) });
+      return { complete: false, resultSets: [] };
+    }
     const { clientElapsedMs, serverDurationMs } = response ?? {};
     if (!duration(clientElapsedMs) || !duration(serverDurationMs)) validTimings = false;
     else Object.assign(report.requests[i], {
@@ -211,7 +218,11 @@ async function gradeStep(mode, input, plan, replay, report, cache) {
     interaction: input.interaction, outputs: {}, mappings: [], accounting: [],
   }) };
   const captured = candidate.getLocal();
-  if (captured.status === "executionFailed") return "executionFailure";
+  if (captured.status === "executionFailed") {
+    recordEvidence?.({ source: "engine", requestId: input.requests[report.executedCount - 1]?.id,
+      evidence: String(captured.error) });
+    return "executionFailure";
+  }
   const dispatched = input.outputs.filter(output => !input.reused.includes(output.name));
   if (!validTimings || report.executedCount !== input.requests.length || !complete(captured, dispatched))
     return "inconclusive";
@@ -226,11 +237,22 @@ async function gradeStep(mode, input, plan, replay, report, cache) {
   if (input.reused.length) report.reusedCount = input.reused.length;
   const alignment = await alignSeries(input, baseline, local);
   if (alignment === "invalidTest" || alignment === "inconclusive") return alignment;
-  const { summary } = replay.compareEvidence({ ...reference, getLocal: () => baseline },
+  const comparison = replay.compareEvidence({ ...reference, getLocal: () => baseline },
     { ...candidate, getLocal: () => local });
+  const { summary } = comparison;
   if (["same", "different"].includes(summary.freshness)) report.freshness = summary.freshness;
   if (summary.status === "executionFailed") return "executionFailure";
   if (summary.candidate?.physicalQueryCount !== input.requests.length) return "inconclusive";
+  if (summary.status === "different" && recordEvidence) {
+    const details = comparison.getLocal?.().comparison;
+    for (const [output, finding] of Object.entries(details?.outputs ?? {})) {
+      if (finding.status !== "different") continue;
+      const requestIds = local.mappings.filter(r => r.resultSets.some(s => s.mappings.some(m => m.output === output)))
+        .map(r => r.id);
+      recordEvidence({ source: "comparison", index: input.index, requestIds, output, reason: finding.reason,
+        counterexample: details.getCounterexample(output) });
+    }
+  }
   if (alignment === "incomplete" && summary.status === "match") return "inconclusive";
   if (summary.status === "match" && (input.task === "T1" || input.interaction.mode === "filter")) {
     for (const { name } of dispatched) {
@@ -242,7 +264,7 @@ async function gradeStep(mode, input, plan, replay, report, cache) {
   return ["match", "different"].includes(summary.status) ? summary.status : "inconclusive";
 }
 
-export async function gradeTrial({ task, trial, plan, mode, replay }) {
+export async function gradeTrial({ task, trial, plan, mode, replay, recordEvidence }) {
   if (!["synthetic", "live"].includes(mode)) throw new TypeError("Expected an explicit Tier 2 mode.");
   const steps = [];
   const result = (verdict, reason) => ({
@@ -275,7 +297,7 @@ export async function gradeTrial({ task, trial, plan, mode, replay }) {
   for (const input of inputs) {
     for (const key of cache.keys()) if (!input.reused.includes(key)) cache.delete(key);
     const report = reportStep(input);
-    report.verdict = await gradeStep(mode, input, plan, replay, report, cache);
+    report.verdict = await gradeStep(mode, input, plan, replay, report, cache, recordEvidence);
     if (report.verdict !== "match") cache.clear();
     steps.push(report);
   }

@@ -12,10 +12,14 @@ const taxonomy = {
 export function classify(tier1, tier2) {
   const evidence = [...tier1.errors];
   if (tier2?.pass === false) evidence.push(tier2.verdict, ...(tier2.errors ?? []));
+  const diagnostic = text => {
+    const message = text.replace(/^(?:filter|highlight|switch): /, "");
+    const step = tier1.steps?.find(s => message.startsWith(`${s.name}: `));
+    return step ? message.slice(step.name.length + 2) : message;
+  };
   const findings = [];
   for (const [category, pattern] of Object.entries(taxonomy)) {
-    const matches = evidence.filter(text => !/unexpected query \d+/i.test(text) &&
-      pattern.test(text.replace(/^(?:filter|highlight|switch): /, "")));
+    const matches = evidence.filter(text => !/unexpected query \d+/i.test(text) && pattern.test(diagnostic(text)));
     if (matches.length) findings.push({ category, evidence: matches });
   }
   if (findings.length) return findings;

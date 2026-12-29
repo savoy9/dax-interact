@@ -45,6 +45,9 @@ test("dual and paired traces use one independent Arrow reference and its keyed d
   const plan = { task: "T2", steps: [{ ...step, reference, targets: {
     trend: { baseline: "positive", highlight: "positive" },
   } }], mappings: { trend: { baseline: [baseline], highlight: [highlight], paired } } };
+  const empty = await golden(t, "T2:0", reference.getLocal().interaction, {
+    "trend:baseline": table([["one", "0.3"], ["two", "5"]]), "trend:highlight": table([]),
+  }, reference.getLocal().policy);
   for (const arm of ["A", "B"]) {
     const roles = arm === "A" ? ["baseline", "highlight"] : ["paired"];
     const trial = { arm, steps: [{ ...step, count: roles.length, queryRoles: roles, queryTargets: roles.map(() => "trend"),
@@ -62,8 +65,17 @@ test("dual and paired traces use one independent Arrow reference and its keyed d
       const report = await gradeTrial({ task: "T2", mode: "synthetic", trial, plan, replay: { ...replay, runner } });
       assert.equal(report.verdict, expected);
       assert.equal(report.steps[0].executedCount, roles.length);
+      if (arm === "B") assert.equal(report.steps[0].membership, "inconclusive");
       assert.equal(report.steps[0].freshness, "different");
       assert.doesNotMatch(JSON.stringify(report), /private|EVALUATE|__hl_|0\.4/);
+      if (selected.every(value => value === null)) {
+        physical.highlight.rows = [];
+        const emptyPlan = { ...plan, steps: [{ ...plan.steps[0], reference: empty,
+          targets: { trend: { baseline: "positive", highlight: "intentionalEmpty" } } }] };
+        const cleared = await gradeTrial({ task: "T2", mode: "synthetic", trial, plan: emptyPlan, replay: { ...replay, runner } });
+        assert.equal(cleared.verdict, "match");
+        if (arm === "B") assert.equal(cleared.steps[0].membership, "inconclusive");
+      }
     }
     if (arm === "A") {
       for (const [extra, sales, identity, verdict] of [

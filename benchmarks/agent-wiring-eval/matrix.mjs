@@ -26,7 +26,8 @@ function validate({ models, tasks, trials, mode, k = trials, budgetMs = baseline
   return { models, tasks, trials, mode, k, budgetMs, retries };
 }
 
-async function grade(conditions, { arm, steps }, { verify = gradeTrial, planFor, replay, confirmInfrastructure }, retries) {
+async function grade(conditions, { arm, steps }, { verify = gradeTrial, planFor, replay, confirmInfrastructure },
+  retries, recordEvidence) {
   const { task, mode } = conditions;
   if (!steps.length) return { mode, verdict: "inconclusive", pass: null, steps: [] };
   const incidents = [];
@@ -39,15 +40,23 @@ async function grade(conditions, { arm, steps }, { verify = gradeTrial, planFor,
           return await replay.runner(structuredClone(request), scope);
         } catch (error) {
           const incident = { source: "replay", requestId: request.id, retry, evidence: String(error) };
-          if (await confirmInfrastructure?.(structuredClone(incident), structuredClone(conditions)) !== true)
-            throw error;
+          let confirmed;
+          try {
+            confirmed = await confirmInfrastructure?.(structuredClone(incident), structuredClone(conditions));
+          } catch (confirmationError) {
+            incident.confirmationError = String(confirmationError);
+          }
+          if (confirmed !== true) {
+            recordEvidence({ ...incident, confirmed: false });
+            return { complete: false, resultSets: [] };
+          }
           incidents.push(incident);
           if (retry >= retries) return { complete: false, resultSets: [] };
           incident.replacedBy = retry + 1;
         }
       }
     };
-    const result = await verify({ task, trial: structuredClone({ arm, steps }), mode, plan,
+    const result = await verify({ task, trial: structuredClone({ arm, steps }), mode, plan, recordEvidence,
       replay: replay?.runner ? { ...replay, runner } : replay });
     if (result.mode !== mode || !Object.hasOwn(verdictPass, result.verdict) || result.pass !== verdictPass[result.verdict])
       throw new Error("Mismatched Tier 2 mode or verdict.");
@@ -80,7 +89,7 @@ async function attempt(conditions, services, retries) {
     return record;
   }
   if (tier1.invalid) return record;
-  const tier2 = await grade(conditions, tier1, services, retries);
+  const tier2 = await grade(conditions, tier1, services, retries, entry => (record.evidence ??= []).push(entry));
   record.tier2 = tier2;
   record.applicationRequests = tier1.steps.reduce((sum, step) => sum + step.count, 0);
   record.gradingRequests = tier2.steps.reduce((sum, step) => sum + step.executedCount, 0)
@@ -123,7 +132,8 @@ export async function runMatrix(input, services, output) {
           record.reviewId = randomUUID();
           writeFileSync(join(review, `${record.reviewId}.diff`), result.tier1.patch);
         }
-        appendFileSync(join(output, "attempts.jsonl"), JSON.stringify(record) + "\n");
+        appendFileSync(join(output, "attempts.jsonl"), JSON.stringify(record, (_, value) =>
+          typeof value === "bigint" ? String(value) : value) + "\n");
         attempts.push(record);
         if (!record.replacedBy) break;
         replaces = id;

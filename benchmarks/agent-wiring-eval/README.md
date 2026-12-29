@@ -181,7 +181,9 @@ assignments per arm (at least three). `k` defaults to `trials`. One shared
 budget covers development, including builds, type checks, public tests and
 development queries. The default and only live budget is 45 minutes; synthetic
 tests may shorten it. No token or turn cap. Setup and hidden grading are
-outside the clock.
+outside the clock. Each grading subprocess (typecheck, build, tests, CLI
+and hidden scenarios) has a separate three-minute limit. A timeout fails
+that check and is recorded in `gradingTimeouts`, not as assignment time.
 
 ### Trusted adapters
 
@@ -212,7 +214,9 @@ independent confirmation from the trusted grading module and remaining
 `retries` (default one). During grading a thrown host error goes to the
 same confirmation hook with `source: "replay"`, request ID and retry index.
 Only a confirmed outage retries the identical physical request, not the
-assignment. Exhaustion leaves parity inconclusive. Keep evidence private.
+assignment. Exhaustion, unconfirmed host errors and confirmation-hook
+errors leave parity inconclusive. Return established engine errors in the
+host response's `error` field; they fail parity without a retry. Keep evidence private.
 Never replace an implementation failure, a timeout or a submission based on
 its grade. Modified tests and build checks fail before submitted code runs.
 
@@ -229,7 +233,10 @@ separate; unavailable server timings are null.
 
 - `attempts.jsonl` is private: one record per attempt including tier results,
   raw traces, effort, diff, failure evidence and linked `replaces`/`replacedBy`
-  IDs. Keep it and `review/` local. The latter contains randomly named
+  IDs. Its private `evidence` entries link engine errors, unavailable
+  execution and comparison witnesses to request IDs (`step:dispatch`, both
+  zero-based). Preserve exact integers as strings. Keep it and `review/`
+  local. The latter contains randomly named
   patches without trial, arm or model labels. Code may reveal the stack.
   Review duplicated wiring and workarounds independently; never adjust
   correctness based on those judgments.

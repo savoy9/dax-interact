@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { wireBaseline } from "./holdout/dry-run.mjs";
 import { gradeTrace } from "./holdout/grade.mjs";
 import { gradeT2 } from "./holdout/t2/grade.mjs";
@@ -33,13 +33,14 @@ const excluded = new Set([".git", "node_modules", "dist", "capture.json", "holdo
 
 function copySources(from, to) {
   cpSync(from, to, { recursive: true, filter(path) {
-    if (excluded.has(basename(path).toLowerCase()) || path.endsWith(".tsbuildinfo")) return false;
+    if (excluded.has(relative(from, path).toLowerCase()) || path.endsWith(".tsbuildinfo")) return false;
     if (lstatSync(path).isSymbolicLink()) throw new Error("Submission must contain ordinary files.");
     return true;
   } });
 }
 
-export async function trial({ arm, task, assign, dryRun = false, install = installDependencies, measuredSdk }) {
+export async function trial({ arm, task, assign, dryRun = false, install = installDependencies, measuredSdk,
+  checkTimeoutMs = 180_000 }) {
   const churn = task === "T3";
   if (!churn && !Object.hasOwn(grade, task)) throw new Error("Expected --task T1, T2, T3 or T4.");
   const overlay = task === "T1" ? "" : task.toLowerCase();
@@ -47,8 +48,18 @@ export async function trial({ arm, task, assign, dryRun = false, install = insta
   const app = join(temp, "app");
   let workspace;
   const result = { arm, pass: null, invalid: true, checks: {}, daxFilesModified: null, steps: [], errors: [] };
-  const run = (command, args, options = {}) =>
-    execFileSync(command, args, { cwd: app, stdio: "pipe", encoding: "utf8", ...options });
+  const run = (command, args, options = {}) => {
+    const grading = command === process.execPath;
+    try {
+      return execFileSync(command, args, { cwd: app, stdio: "pipe", encoding: "utf8", ...options,
+        ...(grading && { timeout: checkTimeoutMs, killSignal: "SIGKILL" }) });
+    } catch (error) {
+      if (!grading || error.code !== "ETIMEDOUT") throw error;
+      const check = args.join(" ");
+      (result.gradingTimeouts ??= []).push({ check, timeoutMs: checkTimeoutMs });
+      throw new Error(`Grading timeout after ${checkTimeoutMs} ms: ${check}`, { cause: error });
+    }
+  };
   const git = (...args) => run("git", args, { stdio: "pipe", encoding: "utf8" }).trim();
   const check = (name, action) => {
     try {
@@ -112,7 +123,9 @@ export async function trial({ arm, task, assign, dryRun = false, install = insta
     result.locDelta = result.locAdded - result.locRemoved;
     result.interaction = footprint(git, snapshot, "src/*.ts", "src/*.tsx", "src/*.js", "src/*.jsx", "src/*.mjs",
       ":(icase)src/*.dax", ":(exclude)*.test.*", ":(exclude)*.spec.*");
-    result.patch = git("diff", "--cached", "--no-renames", snapshot);
+    const patch = join(temp, "submission.diff");
+    git("diff", "--cached", "--no-renames", `--output=${patch}`, snapshot);
+    result.patch = readFileSync(patch, "utf8");
     if (!result.checks.driver) return result;
     const protectedChanges = git("diff", "--cached", "--no-renames", "--name-only", snapshot, "--",
       "package.json", "tsconfig*.json", "vite.config.*", "vitest.config.*", "*.test.*", "*.spec.*");
@@ -146,7 +159,6 @@ export async function trial({ arm, task, assign, dryRun = false, install = insta
         result.steps.push(...scenario.steps.map(step => ({ ...step, scenario: mode })));
       }
       result.pass = !result.errors.length;
-      result.repair.pass = result.pass;
       return result;
     }
     if (overlay) cpSync(join(here, "holdout", overlay, "cases.mjs"), join(app, "cases.mjs"));

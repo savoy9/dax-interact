@@ -88,7 +88,8 @@ the scope of the grade; use the full reviewed task sequence for the study.
   column names and order as the baseline. The shared highlight normalizer
   aligns each mapped series to its own baseline before value comparison.
   This is not a membership claim: an absent group and a selected BLANK can
-  display the same value. BLANK is never zero.
+  display the same value. Paired steps report `membership: "inconclusive"`
+  independently of numerical parity. BLANK is never zero.
 - T1 and T4 default omitted roles to `baseline`. T2 requires dual requests
   in A and paired requests in B for highlighted recipients. T3 accepts either
   strategy per recipient. Missing, skipped, duplicated, extra or out-of-order
@@ -100,8 +101,12 @@ the scope of the grade; use the full reviewed task sequence for the study.
 The host supplies `scope` (model, effective identity, security context and
 optional data version) and `runner(request, scope)`. Return the declared typed
 `resultSets` in order, `clientElapsedMs` when available and `serverDurationMs`
-only if observed directly. Throw on engine errors, even in successful HTTP
-responses; signal truncation with `complete: false`. The shared verifier checks
+only if observed directly. For a confirmed engine error, even in a successful
+HTTP response, return `{ error, resultSets: [] }`. Throw for unavailable
+execution (e.g. transport errors); signal truncation with `complete: false`.
+The optional `recordEvidence` callback on `gradeTrial` receives private
+request-linked errors and local comparison witnesses, never part of the
+shareable report. The shared verifier checks
 compatibility and applies the baseline's comparison policy. Freshness is
 advisory. For an authorized live run only, use `live` for both modes, the
 published SpaceParts model and `approved` baselines. Synthetic mode requires

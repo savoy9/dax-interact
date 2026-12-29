@@ -218,6 +218,9 @@ test("reject invalid matrix inputs before launch and retain overlapping evidence
       { category: "filter-scope", provisional: true, evidence: [message] },
     ]);
   }
+  const named = classify({ errors: ["highlight: narrowed highlight: missing accounts"],
+    steps: [{ name: "narrowed highlight" }], checks: {} });
+  assert.equal(named[0].provisional, true);
   const invalid = await assign("unused", "unused", { budgetMs: baselineMs }, launcher(child => {
     child.emit("message", { usage: { ...usage, turns: -1 } });
     child.emit("close", 0);
@@ -273,7 +276,8 @@ test("gradeTrial uses the frozen T3 repair and real Arrow replay, not developmen
     runner: async () => ({ resultSets: [table("42")] }),
   });
   const baseline = directory(t);
-  await saveBaseline(baseline, golden, { approval: "synthetic" });
+  await saveBaseline(baseline, golden, { approval: "synthetic",
+    policy: { outputs: { "accounts:baseline": { ordered: true } } } });
   const reference = await loadBaseline(baseline);
   stub.planFor = () => ({
     task: "T3", mappings: { accounts: { baseline: [mapping] } },
@@ -292,28 +296,63 @@ test("gradeTrial uses the frozen T3 repair and real Arrow replay, not developmen
   assert.deepEqual(card.rows.map(row => row.successes), [2, 3]);
   assert.ok(card.rows.every(row => row.gradingRequests === 3));
   assert.equal(attempts(out)[0].tier2.verdict, "different");
+  const [difference] = attempts(out)[0].evidence;
+  assert.deepEqual(difference.requestIds, ["0:0"]);
+  assert.equal(difference.output, "accounts:baseline");
+  assert.equal(difference.reason, "rowMismatch");
+  assert.deepEqual(difference.counterexample.candidate.row, ["41"]);
+  assert.doesNotMatch(JSON.stringify(card) + JSON.stringify(attempts(out)[0].tier2), /counterexample|rowMismatch/);
   assert.deepEqual(attempts(out)[0].tier2.steps[0].requests[0], {
     target: "accounts", role: "baseline", clientTtqMs: 5, clientElapsedMs: 12, serverDurationMs: null,
   });
 
   const outages = directory(t);
   let calls = 0;
-  stub.confirmInfrastructure = incident => incident.source === "replay" && incident.evidence.includes("503");
+  stub.confirmInfrastructure = incident => {
+    if (incident.evidence.includes("unavailable")) throw new Error("private confirmation failure");
+    return incident.source === "replay" && incident.evidence.includes("503");
+  };
   stub.replay.runner = async () => {
     if ([1, 3, 4].includes(++calls)) throw new Error("503 private transport failure");
-    if (calls === 5) throw new Error("DAX engine error");
+    if (calls === 5) return { error: "private DAX engine error", resultSets: [] };
+    if (calls === 6) throw new Error("unconfirmed transport error");
+    if (calls === 7) throw new Error("unavailable");
     return { resultSets: [table("42")] };
   };
   const recovered = await runMatrix({ ...config, models: ["fixture"], tasks: ["T3"] }, stub, outages);
   const results = attempts(outages);
   assert.equal(results.length, 6);
-  assert.deepEqual(results.map(r => r.pass), [true, null, false, true, true, true]);
+  assert.deepEqual(results.map(r => r.pass), [true, null, false, null, null, true]);
   assert.equal(results[0].tier2.incidents[0].replacedBy, 1);
   assert.equal(results[1].tier2.verdict, "inconclusive");
   assert.equal(results[2].tier2.verdict, "executionFailure");
+  assert.deepEqual(results[2].evidence, [{ source: "engine", requestId: "0:0", evidence: "private DAX engine error" }]);
+  assert.match(results[3].evidence[0].evidence, /unconfirmed transport/);
+  assert.match(results[4].evidence[0].confirmationError, /private confirmation/);
+  assert.equal(calls, 8);
   assert.deepEqual(recovered.rows.map(r => r.incidents), [1, 2]);
   assert.deepEqual(recovered.rows.map(r => r.gradingRequests), [4, 4]);
-  assert.doesNotMatch(JSON.stringify(recovered), /503|private/);
+  assert.doesNotMatch(JSON.stringify(recovered) + read(outages, "scorecard.md"), /503|private|unconfirmed transport/);
+});
+
+test("grading subprocesses time out without reopening the assignment", async () => {
+  let assignments = 0;
+  const result = await trial({
+    arm: "A", task: "T1", checkTimeoutMs: 300,
+    install(app) {
+      for (const bin of ["typescript/bin/tsc", "vite/bin/vite.js", "vitest/vitest.mjs"]) {
+        const file = join(app, "node_modules", bin);
+        mkdirSync(join(file, ".."), { recursive: true });
+        writeFileSync(file, "setInterval(() => {}, 1000);");
+      }
+    },
+    assign() { assignments++; },
+  });
+  assert.equal(assignments, 1);
+  assert.equal(result.pass, false);
+  assert.equal(result.gradingTimeouts.length, 4);
+  assert.ok(result.gradingTimeouts.every(t => t.timeoutMs === 300));
+  assert.match(result.errors.join("\n"), /scenario: Grading timeout/);
 });
 
 test("reject weakened public checks before running submitted code", async () => {
@@ -350,16 +389,21 @@ test("real task copies omit history and grader caches, include dependencies and 
       writeFileSync(join(workspace, "src/fresh.ts"), "first\nsecond\n");
       writeFileSync(join(workspace, "src/fresh.test.ts"), "test\n");
       writeFileSync(join(workspace, "capture.json"), "not a submission");
+      writeFileSync(join(workspace, "src/cases.mjs"), `// ${"x".repeat(1024 * 1024)}\n`);
+      writeFileSync(join(workspace, "src/capture.json"), "{}\n");
       rmSync(join(workspace, "src/queries/accounts.dax"));
       return { error: "Agent exhausted assignment clock", timeout: true };
     } });
     assert.equal(result.invalid, false, result.errors.join("\n"));
-    assert.equal(result.filesModified, 3);
+    assert.equal(result.filesModified, 5);
     assert.equal(result.daxFilesModified, 1);
-    assert.equal(result.locAdded, 3);
-    assert.equal(result.interaction.locAdded, 2);
+    assert.equal(result.locAdded, 5);
+    assert.equal(result.interaction.locAdded, 3);
+    assert.ok(result.patch.length > 1024 * 1024);
+    assert.match(result.patch, /src\/cases\.mjs/);
+    assert.match(result.patch, /src\/capture\.json/);
     assert.match(result.patch, /fresh\.ts/);
-    assert.doesNotMatch(result.patch, /capture\.json|node_modules/);
+    assert.doesNotMatch(result.patch, /not a submission|node_modules/);
   }
   assert.equal(new Set(paths).size, 2);
   assert.ok(paths.every(path => !existsSync(path)));
