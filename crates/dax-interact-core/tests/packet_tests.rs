@@ -339,6 +339,70 @@ fn ranked_packet_intersects_selected_keys_before_enumeration() {
 }
 
 #[test]
+fn ranked_tuple_intersects_only_the_surviving_field_before_counting() {
+    let dax = r#"DEFINE
+VAR g = FILTER(CALCULATETABLE(CALCULATETABLE(VALUES('Account'[Key]), 'Account'[Account Type] = "A"), REMOVEFILTERS('Account'[Key])), TRUE())
+VAR Projected = SELECTCOLUMNS(g, "K", 'Account'[Key])
+VAR Ranked = TOPN(1, Projected, [K], ASC)
+EVALUATE UNION(SELECTCOLUMNS(Ranked, "K", [K]), ROW("K", COALESCE(COUNTROWS(Ranked), 0)))"#;
+    for (key, kind, expected) in [(3, "B", (None, 0)), (2, "A", (Some(1), 1))] {
+        let request = json!({"filters":[{"kind":"set","operator":"tupleSet","columns":[{"table":"Account","column":"Key"},account_type_field()],"values":[[key,kind]]}]});
+        let result = run_rewrite(dax, &request, Some(&schema_value()));
+        let out = result["dax"].as_str().unwrap_or_else(|| panic!("{result}"));
+        let tree = parse_query_ok(out);
+        let vars = query_var_initializers(&tree, out);
+        let text = |n| tree.trimmed_span(n).text(out);
+        assert_eq!(
+            text(vars["__ix_f1"]),
+            format!("TREATAS({{ ({key}, \"{kind}\") }}, 'Account'[Key], 'Account'[Account Type])")
+        );
+        assert_eq!(
+            text(vars["Projected"]),
+            r#"SELECTCOLUMNS(g, "K", 'Account'[Key])"#
+        );
+        assert_eq!(text(vars["Ranked"]), "TOPN(1, Projected, [K], ASC)");
+        assert!(
+            out.contains(r#"SELECTCOLUMNS(Ranked, "K", [K])"#)
+                && out.contains("COALESCE(COUNTROWS(Ranked), 0)")
+        );
+
+        // Interpret just the nested filters over three rows. The inner A
+        // replaces an outer Type unless the selection reaches this call.
+        let calls = || {
+            tree.descendant_nodes(vars["g"], false)
+                .filter(|&n| tree.nodes[n.index()].kind == NodeKind::CallExpression)
+        };
+        let inner = calls()
+            .find(|&n| text(n).starts_with("CALCULATETABLE(VALUES("))
+            .unwrap();
+        let args: Vec<_> = tree.arguments(inner).map(text).collect();
+        assert_eq!(
+            &args[..2],
+            ["VALUES('Account'[Key])", r#"'Account'[Account Type] = "A""#]
+        );
+        let type_only = "KEEPFILTERS(SUMMARIZE(__ix_f1, 'Account'[Account Type]))";
+        let reset = calls()
+            .find(|&n| {
+                tree.arguments(n)
+                    .any(|a| text(a) == "REMOVEFILTERS('Account'[Key])")
+            })
+            .unwrap();
+        let reset_args: Vec<_> = tree.arguments(reset).map(text).collect();
+        assert_eq!(
+            reset_args,
+            [text(inner), "REMOVEFILTERS('Account'[Key])", type_only]
+        );
+        let winner = [(1, "A"), (2, "A"), (3, "B")]
+            .into_iter()
+            .filter(|&(_, t)| t == "A" && (args[2..] != [type_only] || t == kind))
+            .map(|(k, _)| k)
+            .min();
+        assert_eq!((winner, usize::from(winner.is_some())), expected, "{out}");
+        assert_eq!(&args[2..], [type_only]);
+    }
+}
+
+#[test]
 fn a_header_cannot_be_its_own_counted_body() {
     let title = r#"SUMMARIZECOLUMNS(PeriodRows, "Title", IGNORE('FactInternetSales'[Caption]))"#;
     let dax = FUSED

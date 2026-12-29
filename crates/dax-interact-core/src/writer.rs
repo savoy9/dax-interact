@@ -196,15 +196,12 @@ impl<'a, 'b> Writer<'a, 'b> {
             } else {
                 plan.placement_resets_for(&fields, &ranks)
             };
+            let inside_reset = |node| resets.values().any(|input| input.contains(ast.span(node)));
             let mut targets: Vec<_> = sites
                 .iter()
                 .filter(|s| plan.filter_target(s, forced, reaches))
                 .filter(|s| mode != "nonVisual" || s.kind == "SUMMARIZECOLUMNS")
-                .filter(|s| {
-                    !resets
-                        .values()
-                        .any(|input| input.contains(ast.span(s.node)))
-                })
+                .filter(|s| !inside_reset(s.node) || fields.len() > 1 && s.kind == "CALCULATETABLE")
                 .collect();
             if highlight {
                 let grain = |s: &Site| {
@@ -319,10 +316,12 @@ impl<'a, 'b> Writer<'a, 'b> {
                         self.add(&mut applications, site, p, text)
                     }
                 };
-                if resets.contains_key(&t.node) {
-                    let mut outer = t.clone();
-                    outer.kind = "table".into();
-                    place(&outer, applied.clone())?;
+                if resets.contains_key(&t.node) || inside_reset(t.node) {
+                    if !inside_reset(t.node) {
+                        let mut outer = t.clone();
+                        outer.kind = "table".into();
+                        place(&outer, applied.clone())?;
+                    }
                     // Keep the remaining tuple correlated when an authored
                     // filter inside the calculation could replace its fields.
                     if fields.len() > 1 {
@@ -331,7 +330,10 @@ impl<'a, 'b> Writer<'a, 'b> {
                             .filter(|f| {
                                 !plan
                                     .placement_resets_for(std::slice::from_ref(*f), &ranks)
-                                    .contains_key(&t.node)
+                                    .iter()
+                                    .any(|(&call, input)| {
+                                        call == t.node || input.contains(ast.span(t.node))
+                                    })
                             })
                             .map(field_dax)
                             .collect::<Vec<_>>();
