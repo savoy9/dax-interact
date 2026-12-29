@@ -2,10 +2,22 @@
 
 ## Frozen application traces
 
-Run the credential-free capture and reporting tests from the repository root:
+Run the credential-free capture and reporting tests from the repository root
+with Node 22+, without installing dependencies:
 
 ```sh
-node --test benchmarks/agent-wiring-eval/verifier/*.test.mjs
+node --test benchmarks/agent-wiring-eval/verifier/grade.test.mjs
+```
+
+For the **end-to-end offline** check, build the harness SDK (see the
+[build prerequisites](../README.md)) and run all verifier tests:
+
+```powershell
+Push-Location packages\dax-interact
+npm ci
+npm run build
+Pop-Location
+node --test benchmarks\agent-wiring-eval\verifier\*.test.mjs
 ```
 
 `grade.mjs` is a trusted-harness module, **not** part of the trial app. Call it
@@ -31,11 +43,13 @@ const tier2 = await gradeTrial({
 ```
 
 Use the **harness** build of the shared replay module, not the SDK revision
-being measured. The tests here use an in-memory test double for that boundary:
-they exercise capture ingestion, physical plans, evidence checks and redacted
-reports, not the shared Arrow round trip or live execution. Full integration
-requires the shared mapping, comparison and replay implementations (#93, #94,
-#96). Neither these tests nor the older smoke below establish live parity.
+being measured. `grade.test.mjs` isolates the trace and reporting contracts
+with a replay double. `replay.test.mjs` uses the real mapper, Arrow baseline
+save/load, replay and typed comparator with synthetic host responses. It
+checks T1 invoice dispatch and T2 dual/paired traces, including swapped
+values, BLANK versus zero, an intentional empty table, truncation and engine
+errors. Temporary baselines are removed after each test. No DAX is executed
+on Fabric; neither these tests nor the older smoke below establish live parity.
 
 ### Private plan and evidence
 
