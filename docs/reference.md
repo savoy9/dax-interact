@@ -6,6 +6,114 @@ Interaction requests and rewrite behavior. See the [README](../README.md) for an
 
 `check` accepts a file, a recursive directory or, in a configured project, no path. `--strict` fails on warnings as well as incompatibility. `check`, `rewrite` and `bench` accept `--schema file.json`; `--config file.json` requires a single query file. Exit codes: 0 success, 1 incompatible/strict warning/refusal, 2 usage or input error. `bench` reports cold preparation and wall-clock warm p50/p95/mean in milliseconds after 50 warm-ups, including generated-query syntax validation but excluding file I/O, JSON and server execution. The Node CLI's `bench` includes JSON bridge and decoding costs, unlike the native CLI.
 
+### Offline page coverage
+
+**Node CLI only**, with `@microsoft/fabric-interaction-manager` v1.5 installed:
+
+```sh
+npx dax-interact coverage page.json
+npx dax-interact coverage page.json --json
+```
+
+This checks rewriting and model relationships, **not execution or numerical
+results**. Export the app's existing `InteractionConfiguration` or
+`manager.configuration` as `configuration`. The verification adapter uses
+isolated managers to resolve active filter/highlight effects, including defaults
+and overrides. There is no second route list, frontend parser or routing snapshot.
+For example, with `queries/regions.dax` returning `Customers[Region]` and a
+project binding `amounts` on `queries/totals.dax`:
+
+```json
+{
+  "configuration": {
+    "semanticModelId": "sales",
+    "fields": {
+      "region": { "table": "Customers", "column": "Region", "dataType": "string" }
+    },
+    "components": {
+      "regions": { "selectableFields": ["region"] },
+      "chart": { "selectableFields": [] },
+      "grid": { "kind": "grid", "selectableFields": [] }
+    },
+    "rules": [{ "sourceId": "regions", "targetId": "grid", "targetEffect": "filter" }]
+  },
+  "registry": {
+    "chart": [{ "queryId": "queries/totals.dax", "bindingId": "amounts" }]
+  },
+  "probes": { "regions": { "add": [{ "kind": "blank", "fields": ["region"] }] } },
+  "requireSingleQuery": ["amounts"],
+  "expected": [
+    { "id": "regions:grid:filter:::set:region", "status": "unchecked", "code": "target.unresolved" }
+  ]
+}
+```
+
+Only `configuration` is required. From the working directory, use the nearest
+[project](#project-configuration), including its query selection, parameters,
+model assignments and [named bindings](#named-query-bindings). Without a project
+the CLI searches `queries/` and `src/queries/` recursively, or just `--queries DIR`.
+`--schema FILE` supplies or overrides the model snapshot. Query IDs use `/`
+relative to the project root (working directory without a project).
+
+The [SDK checker](../packages/dax-interact/README.md#offline-page-coverage) uses
+target registrations, named `componentIds` and `registry` entries before trying
+an exact, case-sensitive `<componentId>.dax` filename. A unique file with zero
+or one binding can be **inferred** for this check only. Multiple matches are
+never guessed. List every use in `registry` for nonstandard layouts: one
+component can use several queries and one query can serve multiple components.
+Omit `bindingId` for filter-only use. Highlights require explicitly selected
+outputs from a named binding. No selection is inferred from column names.
+Registrations identify query uses offline. They do not test a runtime loader:
+`registerFabricTarget` supports filters only, even when the checker can
+rewrite a highlight for the same query.
+
+By default each selectable column gets a synthetic typed `set`, including
+required `groupOnKeys`. `probes[sourceId].add` extends these; set
+`replaceDefaults: true` alongside a nonempty `add` to replace them. Use one
+field ID for `set`, `blank` or `range` (number/date/datetime), or two or more
+distinct IDs for `tuple`. No data is sampled. The `sources` report checks known
+source queries for direct model-column lineage, including aliased columns and
+identity keys. Derived labels do not count. A known source query fails if
+its named binding or model snapshot is missing. Unmatched fields are
+`source.unverified` if projection positions or lineage are unknown, not
+`source.missingField`. Both fail the check. A standalone control without a
+query has no output to check. Multiple matching source files or bindings
+fail with `source.ambiguous` until you specify the use in `registry`.
+Source fields not checked by a probe row
+(because of overrides or an unresolved binding) are still checked against
+available target schemas; gaps appear in `sources`.
+
+`rows` gives the effect, probe, association, binding, outcome, diagnostic code,
+placement reason and actual strategy when rewritten. Each table in the
+converted selection needs an active path to a known query input. For a
+highlight, this check applies separately to **each selected output**. A
+missing path is `unreachable`. An unresolved target, missing snapshot or
+insufficient input evidence after a successful rewrite (for example, an
+input that depends on a query-defined measure) is `unchecked`, never `ok`.
+
+An explicit filter parameter such as `filterSlot` establishes placement when
+it consumes the probe without injection. A default applied to a different
+parameter does not. This checks the author's chosen placement, not whether
+the calculation responds to the filter.
+
+**A structural pass does not prove that values change.** A model measure
+identifies its home table, not the contents of its formula. References in
+filter resets, unused cells of a table expression or shadowed iterator aliases
+can provide structural evidence without contributing to the result. Use live
+verification against the model to check numerical responsiveness.
+
+Exit 1 for missing source outputs, new `refused`, `unreachable` or `unchecked`
+rows, or a `fallback` to dual queries on a binding in `requireSingleQuery`.
+Other successful fallbacks are warnings. `requireSingleQuery` must list known
+binding IDs. A strict fallback cannot be waived by `expected`. A row can be
+both `accepted: true` for its structural exception and `failed: true` for a
+dual-query strategy on a strict binding. To accept a
+known `refused`, `unreachable` or `unchecked` row, copy **only** its `id`,
+`status` and `code` from `--json` into `expected`. Matches stay visible
+with `accepted: true`; a different probe, binding, outcome or code is not covered.
+Unused expectations are ignored, including when a route changes to `none`.
+Exit 0 when no failures remain, 2 for usage or invalid input.
+
 ### Initialize a project
 
 Run `dax-interact init` (or `npx dax-interact init` with the installed npm package) **from the intended project root**. Both CLIs create `dax-interact.config.json` in the current directory, not an ancestor. An existing file is an error unless you use `init --force`, which replaces it entirely, without merging. Neither command edits DAX or application code, installs skills, contacts a model or runs queries.
@@ -90,7 +198,7 @@ For `bindings` and `expectedOutputs`, escape literal metacharacters as `[[]`, `[
 }
 ```
 
-Binding IDs are case-sensitive and unique within a project. Optional `componentIds` record associations only: `summary` uses two queries, and `amounts` serves two components. Matching names never imply an association. Interaction Manager owns routing. Filter-only queries need no binding.
+Binding IDs are case-sensitive and unique within a project. Optional `componentIds` record associations only: `summary` uses two queries, and `amounts` serves two components. Matching IDs never imply an association. Only [offline page coverage](#offline-page-coverage) can infer a use from a unique query filename. Interaction Manager owns routing. Filter-only queries need no binding.
 
 Use explicit prepared references, not connector headers, strings or `all` shorthand. Names match case-insensitively; use a zero-based ordinal to disambiguate, and supply both to check both. Include all known grouping keys (even sort helpers marked `isGroupingKey`) and rollup flags. Direct columns can supply additional identity; `[]` asserts a single row. The host must still check uniqueness in actual results. Select at least one distinct recalculable measure or expression. `missing` is `null` (default) or `0` for absent groups only. A binding never implicitly activates or selects highlights.
 

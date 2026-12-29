@@ -5,6 +5,7 @@ pub(crate) struct HighlightOutput {
     pub ordinal: Option<usize>,
     supported: bool,
     pub pair: Option<Id>,
+    evaluations: HashSet<Id>,
 }
 
 pub(crate) struct HighlightPair<'a> {
@@ -193,8 +194,8 @@ impl Plan {
             let supported = role == "measure"
                 || matches!(role, "unknown" | "expression")
                     && evaluations
-                        .into_iter()
-                        .any(|e| self.depends_on_evaluation(e) || self.reads_filter_context(e));
+                        .iter()
+                        .any(|&e| self.depends_on_evaluation(e) || self.reads_filter_context(e));
             let pair =
                 expression.filter(|e| supported && can_pair && self.state.pairable.contains(e));
             self.highlight_outputs.push(HighlightOutput {
@@ -202,8 +203,129 @@ impl Plan {
                 ordinal,
                 supported,
                 pair,
+                evaluations,
             });
         }
+    }
+
+    // Follow VAR initializers only from their uses. Both alias binding and
+    // relationship checks must ignore names in dead declarations.
+    fn live_nodes(&self, mut pending: Vec<Id>) -> impl Iterator<Item = Id> + '_ {
+        let ast = &self.ast;
+        let mut seen = HashSet::new();
+        std::iter::from_fn(move || {
+            loop {
+                let id = pending.pop()?;
+                if !seen.insert(id) {
+                    continue;
+                }
+                match ast.kind(id) {
+                    VariableExpression => pending.extend(ast.expr(id)),
+                    IdentifierName if ast.is_variable(id) => {
+                        if let Some(v) = self.resolve_variable(id, true)
+                            && !self.ignored(v)
+                        {
+                            pending.push(v.expression);
+                        }
+                    }
+                    QualifiedName => {}
+                    _ => pending.extend(ast.children(id)),
+                }
+                return Some(id);
+            }
+        })
+    }
+
+    // A table argument (e.g. COUNTROWS) can make column lineage unknown.
+    fn evaluation_table(&self, id: Id) -> Option<&str> {
+        let ast = &self.ast;
+        let name = ast.name(id);
+        match ast.kind(id) {
+            QualifiedName | QuotedName => Some(name),
+            IdentifierName
+                if self.is_reference(id) && !ast.is_variable(id) && self.table_exists(name) =>
+            {
+                Some(name)
+            }
+            BracketedName if ast.is_unqualified_member(id) => {
+                let Lineage::Direct(member) = self.reference(id, None).lineage else {
+                    return None;
+                };
+                if ast.ancestors(id).into_iter().any(|call| {
+                    self.iterator_input(call, id)
+                        .is_some_and(|(input, _)| self.has_alias(input, name, &mut HashSet::new()))
+                }) {
+                    return None;
+                }
+                member.meta["table"].as_str()
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn reaches_query(
+        &self,
+        sources: &[String],
+        highlights: &[Value],
+    ) -> Result<Option<bool>, &'static str> {
+        fn dependencies(output: &Value) -> impl Iterator<Item = &str> {
+            let lineage = &output["lineage"];
+            list(&lineage["dependencies"])
+                .iter()
+                .chain(lineage.get("source"))
+                .filter_map(|source| source["table"].as_str())
+        }
+        if self.model.schema.is_null() || sources.is_empty() {
+            return Ok(None);
+        }
+        let outputs = list(&self.analysis["outputColumns"]);
+        let reaches = |indices: std::ops::Range<usize>| {
+            let mut tables = HashSet::new();
+            let mut roots = Vec::new();
+            for index in indices {
+                tables.extend(dependencies(&outputs[index]));
+                roots.extend(&self.highlight_outputs[index].evaluations);
+            }
+            if highlights.is_empty() {
+                // Filters also apply to row enumeration, not just projected values.
+                roots.extend(self.sites.iter().map(|site| site.node));
+            }
+            for id in self.live_nodes(roots) {
+                if !self.local_measures.is_empty() {
+                    let member = match self.qualified(id) {
+                        Some((table, name)) if self.model.column(table, name).is_none() => {
+                            Some(name)
+                        }
+                        _ if self.ast.is_unqualified_member(id) => Some(self.ast.name(id)),
+                        _ => None,
+                    };
+                    if member.is_some_and(|name| self.local_measures.contains(&key(name))) {
+                        // A query-defined measure has no model lineage.
+                        return None;
+                    }
+                }
+                tables.extend(self.evaluation_table(id));
+            }
+            (!tables.is_empty()).then(|| {
+                sources
+                    .iter()
+                    .all(|s| tables.iter().any(|t| self.model.reaches(s, t)))
+            })
+        };
+        if highlights.is_empty() {
+            return Ok(reaches(0..outputs.len()));
+        }
+        // A reachable projection cannot supply evidence for a different selection.
+        let mut result = Some(true);
+        for reference in highlights {
+            let index = self.output_index(reference, false)?;
+            match reaches(index..index + 1) {
+                Some(false) => return Ok(Some(false)),
+                None => result = None,
+                Some(true) => {}
+            }
+        }
+        Ok(result)
     }
 
     fn output_index(&self, reference: &Value, grouping: bool) -> Result<usize, &'static str> {
@@ -562,19 +684,15 @@ impl Plan {
             let scope = matches!(kind, "SELECTCOLUMNS" | "ADDCOLUMNS").then_some(&shape);
             let mut c = self.projection(ast.unwrap(ast.without_ignore(ast.unwrap(expr))), scope);
             c.evaluations.insert(expr);
-            for id in self.nodes(expr).filter(|&id| ast.is_unqualified_member(id)) {
-                self.bind_member(&mut c, id, scope.or(grouped_input.as_ref()));
-            }
-            // Earlier scalar VARs see the row at their declaration, not the
-            // projection's input. Keep their spans for enclosing GENERATEs.
-            for dep in self.active_dependencies(expr) {
-                if !ast.span(expr).contains(ast.span(dep.declaration))
-                    && !self.is_table(dep.expression)
-                {
-                    c.unresolved.extend(
-                        self.nodes(dep.expression)
-                            .filter(|&id| ast.is_unqualified_member(id)),
-                    );
+            for id in self
+                .live_nodes(vec![expr])
+                .filter(|&id| ast.is_unqualified_member(id))
+            {
+                if ast.span(expr).contains(ast.span(id)) {
+                    self.bind_member(&mut c, id, scope.or(grouped_input.as_ref()));
+                } else {
+                    // Earlier VARs see the row at their declaration.
+                    c.unresolved.insert(id);
                 }
             }
             if kind == "GROUPBY" {

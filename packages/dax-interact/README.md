@@ -263,6 +263,43 @@ Eligible initial loads and clears skip planning. Complex predicate defaults and 
 
 Treat options as immutable. Unregister and register again for a new template or model (supply the new model's manager and client); the hook handles replacements automatically. Keep manager and client identities stable between renders. Cleanup releases only this registration, never the shared client. Neither the base import nor `/target` imports React or the manager at runtime.
 
+## Offline page coverage
+
+Run `npx dax-interact coverage page.json [--json]` with the optional
+`@microsoft/fabric-interaction-manager` v1.5 peer installed. Export the host's
+`{ configuration: manager.configuration }` as JSON. The checker replays synthetic
+selections and checks active filter/highlight routes against prepared DAX and
+model snapshots. Each selection table needs a path to the query (for highlights,
+to each selected output), unless an explicit filter binding consumes the probe.
+Insufficient structural evidence is `unchecked`. A pass confirms placement, not
+that values change: use live verification to test numerical responsiveness.
+See the [page format, discovery and CI exceptions](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#offline-page-coverage).
+
+In the SDK, pass the same options you would give `registerFabricTarget` (no
+registration or rendering needed). Only `targetId`, `query` and the client's
+cached schema are read. Include `bindingId` to choose a named use. The object
+keys below are query IDs, not component or binding IDs. To reuse a named
+template across registrations, pass the same `InteractiveQuery` object and
+model snapshot for each target.
+
+Registrations are for offline binding discovery only. The checker can report
+a highlight rewrite for a named use even though the `registerFabricTarget`
+runtime loader accepts filters only. It does not call or validate that loader.
+
+```ts
+import { checkPageCoverage } from "dax-interact/coverage";
+
+const report = await checkPageCoverage({ configuration: manager.configuration }, {
+  registrations: { detail: gridOptions },
+  queries: { "queries/chart.dax": { query: chartQuery, schema } },
+});
+if (report.failed) console.error(report.sources, report.rows);
+```
+
+`queries` accepts DAX strings or `InteractiveQuery` templates with a model
+snapshot per query. The optional `registry` on the page associates arbitrary
+query IDs with components. Neither path invokes a connector or hydrates a model.
+
 ## Offline verification plans
 
 `dax-interact/verification` generates candidate interactions, not queries or equivalence verdicts. It needs no project loader, manager, browser, WASM or model. Declare the available fields and resolved effects, or use `createFabricVerification(configuration)` from `dax-interact/verification/fabric` with an Interaction Manager v1.5 configuration instead.
@@ -328,7 +365,7 @@ const result = await prepared.rewrite({ ...fromFabric(fields, state), highlightO
 // Pass groupingKeys and highlightOutputs to normalizeHighlightResult after execution.
 ```
 
-Preparation checks every binding. Choose one explicitly per use; the SDK maps prepared key references through added columns when using `connectorMapping: "ordinal"`. For grouping keys, `name` or `ordinal` takes precedence over any `baseline` and `highlight` metadata. Use `{ baseline, highlight }` alone for an explicit connector mapping.
+Preparation checks every binding. Use a zero-based integer ordinal from the prepared `analysis.outputColumns`. If the ordinal is unknown, omit it and supply a unique `name` instead of passing `ordinal: null`. Choose one binding explicitly per use; the SDK maps prepared key references through added columns when using `connectorMapping: "ordinal"`. For grouping keys, `name` or `ordinal` takes precedence over any `baseline` and `highlight` metadata. Use `{ baseline, highlight }` alone for an explicit connector mapping.
 
 To pin the full ordered projection, review and save `analysis.outputColumns` as `expectedOutputs` only when `analysis.outputColumnsComplete` is `true`. A null ordinal is valid in incomplete analysis but not in a pinned snapshot. Compare the snapshot on subsequent preparations, not by regenerating it on each load. Inspect `analysis.diagnostics` for `DAXR2025_QUERY_BINDING`; incompatible plans refuse rewrites.
 
@@ -383,7 +420,7 @@ return { all, highlighted }; // Interaction Manager target data; already aligned
 - The SDK infers keys only when `analysis.groupingKeysComplete` is `true`. `outputColumnsComplete` alone proves column positions, not row identity. For example, `SELECTCOLUMNS` can drop a hidden ID even when each ranked result has just one row. Supply `groupingKeys` explicitly when identity is unproven. If the connector cannot return a stable identity, expose it in the query. Use `groupingKeys: []` only to assert a single-row KPI. Duplicate identities in either table throw.
 - Inferred keys include authored grouping columns even when their role is `sortHelper`. Overrides must pair every proven `groupingKey` (including hidden IDs) and `rollupFlag` with its counterpart in the subset. Include original `sortHelper` outputs unless `isGroupingKey` is `false`.
 - Pass `result.addedOutputColumns` even for separate queries. When `outputColumnsComplete` is `true`, both name and ordinal mapping require each table to contain exactly the prepared columns plus the reported additions. A width mismatch throws before matching rows, even with explicit keys.
-- A `sortHelper` with a `table` in `addedOutputColumns` is a grouping column added by `SUMMARIZECOLUMNS`. The SDK includes it automatically for inferred keys and nonempty lists of prepared `{ name }` or `{ ordinal }` references. If any key uses a connector header, position or `{ baseline, highlight }` mapping, include the helper explicitly. Its optional `dataType` comes from the backing model column when known. For example, `Month Start` can distinguish subtotals when `Year Month` is BLANK. A `SELECTCOLUMNS` sort alias has no `table` or `dataType` and is not required as a key.
+- A `sortHelper` with a `table` in `addedOutputColumns` is a grouping column added by `SUMMARIZECOLUMNS`. The SDK includes it automatically for inferred keys and nonempty lists of prepared `{ name }` or `{ ordinal }` references. If any key uses a connector header, position or `{ baseline, highlight }` mapping, include the helper explicitly. For example, if the added helper's exact header is `Month Start`, use the string `"Month Start"` in a mixed list, not `{ name: "Month Start" }`. Its optional `dataType` comes from the backing model column when known. `Month Start` can distinguish subtotals when `Year Month` is BLANK. A `SELECTCOLUMNS` sort alias has no `table` or `dataType` and is not required as a key.
 - The default matches unique headers such as `Sales`, `[Sales]` or `Item[ID]` for a qualified key. For reordered tables, use exact names or zero-based positions, e.g. `["Month", { baseline: 2, highlight: "ID" }]`. Ambiguous or missing proven keys throw; use ordinal mapping if a connector renames them but preserves order. On selected outputs, e.g. `{ ordinal: 2, baseline: 3, highlight: "Amount" }`, `highlight` addresses the paired alias or the separate subset value.
 - For repeated headers on an order-preserving connector, set `connectorMapping: "ordinal"`. This requires complete analysis and the full rewritten width. The SDK translates prepared positions through **all** additions, including leading sort helpers, and uses final positions for pairs. Do not pre-shift `highlightOutputs`. Explicit connector mappings must agree with the final positions.
 
@@ -410,6 +447,8 @@ if (colors && authorApproved(colors)) {
 
 ### Configured Vite imports
 
+Configured `?interact` imports require **Vite 6 or newer** because the plugin uses Vite's `hotUpdate` hook. [Loading the SDK and WASM directly](#browser-worker-and-node-setup) requires neither Vite nor the plugin.
+
 Use `plugins: [daxPlugin()]` in your Vite config, importing `daxPlugin` from `dax-interact/build`. It finds the nearest `dax-interact.config.json` starting at the Vite root. Like `dax-interact check`, it checks **all** selected queries, even those not imported. Project paths are relative to the config. Explicit `daxPlugin({ schema, strict, configs })` options win; paths in these options are relative to the Vite root. Each `configs` entry replaces the whole configuration for that file.
 
 ```ts
@@ -422,7 +461,9 @@ const result = await client.rewrite(query, { parameters });
 
 The default export is an `InteractiveQuery` with the original `dax`, configured parameters, named bindings and expected outputs. The plugin runs a prepared rewrite with no interaction and includes `defaultDax` only for an `ok` result eligible for the SDK's fast path. Missing required values, degraded rewrites, named bindings and checked output contracts use normal preparation. Model snapshots are build inputs, not bundled schemas; supply the model to your runtime client as usual. Imports reject unsafe JavaScript integers and JSON numbers that overflow, underflow to zero or lose decimal precision on a JavaScript round trip.
 
-Start Vite or run a build before type-checking and include `dax-interact.generated.d.ts` from the Vite root in your TypeScript project. This disposable file describes the imports and `Parameters`. For a known parameterless query, `Parameters` accepts `{}` but rejects supplied keys. Known model types take precedence over field hints. Date and datetime inputs accept ISO strings or numeric serials, even without a default. Inferred types include configured defaults, but a default alone does not narrow an untyped scalar. Duplicate basenames use the general SDK types. If any basename contains a literal `*`, the generator adds a general `*.dax?interact` fallback after the specific declarations. There are no generated result-row types.
+Start Vite or run a build before type-checking and include `dax-interact.generated.d.ts` from the Vite root in your TypeScript project. This disposable file describes the imports and `Parameters`. For a known parameterless query, `Parameters` accepts `{}` but rejects supplied keys. Known model types take precedence over field hints. Date and datetime inputs accept ISO strings or numeric serials, even without a default. Inferred types include configured defaults, but a default alone does not narrow an untyped scalar. Duplicate basenames use the general SDK types. For basenames containing a literal `*`, the generator adds a general fallback for each extension spelling (such as `*.dax?interact` or `*.DAX?interact`) after the specific declarations. There are no generated result-row types.
+
+On POSIX the Vite plugin can import `Upper*.DAX?interact` with an explicit matching include such as `**/*.DAX`. Patterns remain case-sensitive: the default `**/*.dax` does not select it. CLI directory discovery and `resolveProject` still inventory only lowercase `.dax` files on POSIX.
 
 Optional parameters accept `null` to clear the input. A scalar with `onEmpty: "elide"` requires an explicit value even if it has a default. `filterValues` accepts included set predicates or value lists. A `filterSlot` or `filterTable` without bound fields needs a predicate for nonempty input. For all three filter bindings, single-column lists accept scalar cells and singleton rows. Multi-column rows must match the configured width, but predicates can reorder columns. `onEmpty: "error"` requires at least one row in a list or set, and `mode: "replace"` requires a nonempty configured default. Unused bindings remain in the query configuration but are not valid rewrite inputs.
 

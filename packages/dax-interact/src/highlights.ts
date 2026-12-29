@@ -154,6 +154,10 @@ function connectorHeader({ analysis, addedOutputColumns: added = [], connectorMa
   };
 }
 
+function isGroupingAddition(output: AddedOutputColumn): output is AddedOutputColumn & { role: "sortHelper"; table: string } {
+  return output.role === "sortHelper" && output.table !== undefined;
+}
+
 function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightTable, subset: HighlightTable | undefined,
   column: ColumnLookup, source: ColumnLookup, mode: Mode) {
   const { analysis, highlightOutputs, groupingKeys, addedOutputColumns: added = [] } = options;
@@ -166,11 +170,18 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   if (pairs.length !== (paired ? measures.length : 0))
     throw new Error("Expected exactly the selected highlight pairs in result.addedOutputColumns for singleQuery only.");
   const header = connectorHeader(options, baseline, subset);
-  function resolve(ref: OutputReference, role: string) {
+  function resolve(ref: OutputReference, role: "grouping key" | "highlight output") {
     const name = ref.name === undefined ? undefined : identifierKey(ref.name);
     const matches = outputs.filter(o =>
       (name === undefined || name === identifierKey(o.name)) &&
       (ref.ordinal === undefined || (complete && ref.ordinal === o.ordinal)));
+    if (role === "grouping key" && !matches.length && name !== undefined && ref.ordinal === undefined) {
+      const additions = added.filter(a => identifierKey(a.name) === name);
+      if (additions.length === 1 && isGroupingAddition(additions[0]))
+        throw new Error(`${JSON.stringify(additions[0].name)} is a rewrite-added sort helper, not a prepared grouping key. ` +
+          "Nonempty prepared-only groupingKeys include it automatically. For mixed or connector keys, " +
+          "use its exact header string, position or { baseline, highlight } mapping instead of { name }.");
+    }
     if ((ref.name === undefined && ref.ordinal === undefined) || matches.length !== 1)
       throw new Error(`Missing or ambiguous prepared ${role}. Supply a unique name or prepared ordinal.`);
     return matches[0];
@@ -203,7 +214,7 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   // A prepared binding cannot name a later grouping addition. Connector overrides
   // address the final tables, and unqualified SELECTCOLUMNS aliases are not keys.
   for (const output of added) {
-    if (output.role !== "sortHelper" || output.table === undefined) continue;
+    if (!isGroupingAddition(output)) continue;
     proven.push(output);
     if (output.dataType?.toLowerCase() === "currency") currency.add(output);
     if (preparedOnly) addKey(header(output));

@@ -1073,6 +1073,26 @@ test("inspection isolates malformed nested entries from host metadata", async t 
   assert.deepEqual(events[0].request.config, { bindings: { sales: binding }, expectedOutputs: [output] });
 });
 
+test("invalid binding ordinals point to prepared references and retain the refused config", async t => {
+  const events = [];
+  const client = new DaxClient({ schema, onInspect: event => events.push(event) });
+  t.after(() => client.dispose());
+  for (const binding of [
+    { groupingKeys: [{ name: "ID", ordinal: null }], highlightOutputs: [{ name: "Sales" }] },
+    { groupingKeys: [], highlightOutputs: [{ ordinal: 0.5 }] },
+  ]) {
+    const config = { bindings: { sales: binding } };
+    const message = /binding.*ordinal.*zero-based.*integer.*prepared.*name/i;
+    await assert.rejects(client.prepare({ dax: kpi, ...config }), message);
+    const refused = await client.rewrite(kpi, { config });
+    assert.equal(refused.status, "refused");
+    assert.equal(refused.diagnostics[0].code, "DAXR1004_INVALID_REQUEST");
+    assert.match(refused.diagnostics[0].message, message);
+    assert.doesNotMatch(refused.diagnostics[0].message, /expectedOutputs/);
+    assert.deepEqual(events.at(-1).request.config, config);
+  }
+});
+
 test("expectedOutputs requires complete analysis but inspection retains unknown ordinals", async t => {
   const events = [];
   const client = new DaxClient({ schema, onInspect: event => events.push(event) });

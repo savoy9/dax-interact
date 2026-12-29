@@ -1,8 +1,10 @@
 #!/usr/bin/env node
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
+import type { CoveragePage, CoverageReport } from "./coverage.js";
 import type { Diagnostic, QueryAnalysis, RewriteResult } from "./contracts.js";
 import { createEngine } from "./engine.js";
-import { initProject, queryPaths, read, resolveQueries } from "./project.js";
+import { discover, initProject, inventory, queryPaths, read, resolveQueries, type ProjectQuery } from "./project.js";
 import { importSchema } from "./schema-import.js";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
 
@@ -10,8 +12,9 @@ function parse([command, ...args]: string[]) {
   const diff = command === "schema" && args[0] === "diff" ? args.splice(0, 3).slice(1) : undefined;
   const path = command === "check" && args[0]?.startsWith("--") ? undefined : args.shift();
   if (command !== "check" && (!path || (diff ? [...diff, path].some(p => !p || p.startsWith("--")) :
-      !["rewrite", "bench"].includes(command))))
+      !["rewrite", "bench", "coverage"].includes(command))))
     throw new Error(`Usage: dax-interact check [PATH] [--config FILE] [--schema FILE] [--strict] [--json]
+       dax-interact coverage PAGE [--queries DIR] [--schema FILE] [--json]
        dax-interact init [--force]
        dax-interact rewrite|bench PATH [--request FILE] [--config FILE] [--schema FILE] [--json] [--iterations N]
        dax-interact explain CODE [--json]
@@ -23,12 +26,64 @@ function parse([command, ...args]: string[]) {
     const flag = args[i];
     if (options.has(flag)) throw new Error(`Duplicate option: ${flag}`);
     if (flag === "--json" || flag === "--strict" && checking) options.set(flag, "");
-    else if (i + 1 < args.length && (flag === "--schema" && !diff || flag === "--config" ||
+    else if (command === "coverage") {
+      if (!["--queries", "--schema"].includes(flag) || !args[i + 1] || args[i + 1].startsWith("--"))
+        throw new Error(`Invalid or incomplete option: ${flag}`);
+      options.set(flag, args[++i]);
+    } else if (i + 1 < args.length && (flag === "--schema" && !diff || flag === "--config" ||
         flag === "--request" && !checking || flag === "--iterations" && command === "bench"))
       options.set(flag, args[++i]);
     else throw new Error(`Invalid or incomplete option: ${flag}`);
   }
   return { command, path, options, diff };
+}
+
+function printCoverage(report: CoverageReport) {
+  console.log(report.scope);
+  for (const source of report.sources) {
+    const { sourceId, queryId, association, reason, missing } = source;
+    console.log(`source: ${sourceId} ${queryId ?? "-"} (${association}) ${source.failed ? "FAIL " : ""}` +
+      `${source.code ?? "ok"} ${reason ?? ""} ${missing.join(", ")}`);
+  }
+  for (const row of report.rows) {
+    const { sourceId, probe, effect, targetId, queryId, bindingId, association, strategy, status, code, reason } = row;
+    const verdict = row.accepted && row.failed ? "accepted; FAIL" :
+      row.accepted ? "accepted" : row.failed ? "FAIL" : status === "fallback" ? "warning" : "";
+    console.log(`${sourceId} ${probe.kind}(${probe.fields.join(", ")}) -> ${targetId} ${effect} ` +
+      `${queryId ?? "-"} ${bindingId ?? "-"} (${association}) ${status} ${verdict} ${code}`);
+    const mode = strategy?.highlightMode ?? (effect === "highlight" ? "no highlight applied" : "filter");
+    if (strategy) console.log(`  strategy: ${mode}; injected sites: ${strategy.injectedSites}; ` +
+      `bound parameters: ${strategy.boundParameters.join(", ") || "-"}`);
+    console.log(`  ${reason.replaceAll("\n", "\n  ")}`);
+    for (const d of row.diagnostics ?? []) console.log(`  ${d.severity} ${d.code}: ${d.message}`);
+  }
+}
+
+async function coverage(engine: WasmEngine, path: string, options: Map<string, string>) {
+  const { checkPageCoverage } = await import("./coverage.js");
+  const page: CoveragePage = JSON.parse(read(path));
+  const project = discover(process.cwd());
+  const root = project ? dirname(project) : process.cwd();
+  const dir = options.get("--queries");
+  let files: ProjectQuery[];
+  if (project) {
+    if (dir) throw new Error("Use the project's include patterns instead of --queries.");
+    files = resolveQueries(engine, root);
+  } else {
+    const dirs = dir ? [dir] : ["queries", join("src", "queries")].filter(d => statSync(d, { throwIfNoEntry: false })?.isDirectory());
+    files = dirs.flatMap(dir => inventory(dir)).map(path => ({ path, strict: false }));
+  }
+  const schemas = new Map<string, string>();
+  const queries = Object.fromEntries(files.map(file => {
+    const model = options.get("--schema") ?? file.schema;
+    const schema = model ? schemas.get(model) ?? read(model) : undefined;
+    if (model && schema) schemas.set(model, schema);
+    return [relative(root, file.path).replaceAll(sep, "/"), { query: read(file.path), config: file.config, schema }];
+  }));
+  const report = await checkPageCoverage(page, { queries });
+  if (options.has("--json")) console.log(JSON.stringify(report));
+  else printCoverage(report);
+  return report.failed ? 1 : 0;
 }
 
 function print(diagnostics: Diagnostic[]) {
@@ -62,7 +117,7 @@ function decode<T>(raw: string): T {
 }
 
 function check(engine: WasmEngine, path: string | undefined, options: Map<string, string>, config?: string, schema?: string) {
-  const queries = resolveQueries(engine, process.cwd(), path, config !== undefined);
+  const queries = resolveQueries(engine, process.cwd(), { path, hasConfig: config !== undefined });
   const schemas = new Map<string, string>();
   const results = queries.map(query => {
     let model = schema;
@@ -145,7 +200,8 @@ try {
     const query = args[0] === "init" || args[0] === "schema" && args[1] === "import" ? undefined : parse(args);
     const engine = await createEngine();
     try {
-      if (query) process.exitCode = run(engine, query);
+      if (query?.command === "coverage") process.exitCode = await coverage(engine, query.path!, query.options);
+      else if (query) process.exitCode = run(engine, query);
       else if (args[0] === "init") initProject(engine, args.slice(1));
       else await importSchema(engine, args.slice(2));
     }

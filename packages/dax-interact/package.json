@@ -21,6 +21,7 @@
     "./build": "./dist/build.js",
     "./dax-interact.config.schema.json": "./dax-interact.config.schema.json",
     "./target": "./dist/target.js",
+    "./coverage": "./dist/coverage.js",
     "./verification": "./dist/verification.js",
     "./verification/fabric": "./dist/verification-fabric.js",
     "./react": "./dist/react.js"

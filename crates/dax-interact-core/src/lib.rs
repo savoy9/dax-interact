@@ -170,6 +170,21 @@ impl PreparedQueryRegistry {
         contracts::export_json(|| self.bind_request(handle, request).map(|rewrite| rewrite()))
     }
 
+    /// Static page coverage, independent of whether the writer can inject a filter.
+    /// A calculation can accept context even without a relationship to its inputs.
+    pub fn reaches_query(
+        &self,
+        handle: i32,
+        sources: &[String],
+        highlights: &[Value],
+    ) -> Result<Option<bool>, &'static str> {
+        let plan = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.plans.get(&handle).cloned().ok_or("Unknown handle.")?
+        };
+        plan.reaches_query(sources, highlights)
+    }
+
     /// Parse once for repeated native rewrites. Each call still observes release and eviction.
     pub fn bind_request(
         &self,

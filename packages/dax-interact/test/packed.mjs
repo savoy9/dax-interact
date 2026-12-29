@@ -7,7 +7,7 @@ export function installPacked(root) {
   const npm = (cwd, ...args) => execFileSync(process.execPath, [process.env.npm_execpath, ...args],
     { cwd, encoding: "utf8" });
   const [pack] = JSON.parse(npm(process.cwd(), "pack", "--json", "--pack-destination", root));
-  const modules = ["build", "bypass", "cli", "contracts", "dax_interact_wasm", "engine", "fabric",
+  const modules = ["build", "bypass", "cli", "contracts", "coverage", "dax_interact_wasm", "engine", "fabric",
     "highlights", "identifiers", "index", "json", "project", "react", "runtime", "schema-import", "schema-provider", "target", "verification", "verification-fabric", "vite"];
   const expected = ["LICENSE", "README.md", "package.json", "dax-interact.config.schema.json", "dist/dax_interact_wasm_bg.wasm",
     "skills/dax-interact/SKILL.md", "skills/dax-interact/examples.md",

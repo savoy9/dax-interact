@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync, unwatchFile, watch, watchFile, writeFileSync, type FSWatcher, type Stats } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Plugin, ViteDevServer } from "vite";
 import type { WasmEngine } from "../dist/dax_interact_wasm.js";
@@ -8,7 +8,7 @@ import { canBypass } from "./bypass.js";
 import { createEngine } from "./engine.js";
 import { identifierKey } from "./identifiers.js";
 import { configJson } from "./json.js";
-import { configName, discover, read, resolveInventory, resolveQueries, type ProjectQuery } from "./project.js";
+import { configName, discover, read, resolveInventory, resolveQueries, type InventoryOptions, type ProjectQuery } from "./project.js";
 import { publish } from "./schema-import.js";
 
 export interface ProjectOptions {
@@ -17,8 +17,9 @@ export interface ProjectOptions {
   configs?: Record<string, QueryConfig | string>;
 }
 
-function settings(engine: WasmEngine, root: string, options: Pick<ProjectOptions, "schema" | "strict">) {
-  return resolveQueries(engine, root).map(query => ({
+function settings(engine: WasmEngine, root: string, options: Pick<ProjectOptions, "schema" | "strict">,
+  inventory?: InventoryOptions) {
+  return resolveQueries(engine, root, inventory).map(query => ({
     ...query, strict: options.strict ?? query.strict,
     schema: options.schema === undefined ? query.schema : resolve(root, options.schema),
   }));
@@ -39,6 +40,20 @@ function devSource(path: string) {
   const target = realpathSync.native(path);
   // Resolve links without replacing a mapped drive in Vite's allow list with its UNC spelling.
   return process.platform === "win32" && target.startsWith("\\\\") ? realpathSync(path) : target;
+}
+
+function selectedDirectories(project: string, queries: ProjectQuery[], links: Map<string, string | undefined>) {
+  const root = dirname(project);
+  const paths = new Map<string, string | undefined>();
+  for (const query of queries) {
+    for (let dir = dirname(query.path); !paths.has(dir); dir = dirname(dir)) {
+      paths.set(dir, realpathSync.native(dir));
+      if (dir === root) break;
+    }
+  }
+  // Keep the target seen by inventory, not a new target observed during compilation.
+  for (const [link, target] of links) paths.set(link, target);
+  return paths;
 }
 
 // Standalone SDK consumers need no Vite installation.
@@ -118,17 +133,22 @@ function compile(engine: WasmEngine, input: Input, warn: (message: string) => vo
       return value;
     }) };
     let requiredFilter: string | undefined;
-    if (!unsafeNumber && Object.keys(query.parameters ?? {}).length) {
+    const names = Object.keys(query.parameters ?? {});
+    const unused = new Set<string>();
+    if (!unsafeNumber && names.length) {
       const result: RewriteResult = JSON.parse(engine.rewritePrepared(plan.handle, "{}"));
       if (result.status === "ok" && canBypass({ ...query, defaultDax: result.dax })) query.defaultDax = result.dax;
-      // A non-elidable TREATAS reports the expression, not the parameter. Don't guess between bindings.
+      // Core reports the authored parameter sites even when the default rewrite is refused.
       const bound = result.appliedStrategy.boundParameters;
+      if (analysis.diagnostics.some(d => d.code === "DAXR2022_UNUSED_PARAMETER")) {
+        const used = new Set(bound.map(identifierKey));
+        for (const name of names) if (!used.has(identifierKey(name))) unused.add(name);
+      }
+      // A non-elidable TREATAS reports the expression, not the parameter. Don't guess between bindings.
       if (result.status === "refused" && bound.length === 1 &&
           result.diagnostics.some(d => d.code === "DAXR2020_UNBOUND_REQUIRED_PARAMETER"))
         requiredFilter = identifierKey(bound[0]);
     }
-    // Core identifies unused bindings by name only in the DAXR2022 message.
-    const unused = new Set(analysis.diagnostics.filter(d => d.code === "DAXR2022_UNUSED_PARAMETER").map(d => d.message));
     return { input, query, unsafeNumber, unused, requiredFilter };
   } finally {
     if ("handle" in plan) engine.releaseQuery(plan.handle);
@@ -202,11 +222,11 @@ const interactiveImport = /^(.+\.dax)\?interact$/i;
 
 export function queryDeclarations(artifacts: Iterable<Artifact>, allowed?: (input: Input) => boolean) {
   const patterns = new Map<string, Artifact | undefined>();
-  let needsFallback = false;
+  const fallbacks = new Set<string>();
   for (const artifact of artifacts) {
     const name = basename(artifact.input.path);
     if (name.includes("*")) {
-      needsFallback = true;
+      fallbacks.add(`*${extname(name)}?interact`);
       continue;
     }
     const pattern = `*/${name}?interact`;
@@ -215,14 +235,17 @@ export function queryDeclarations(artifacts: Iterable<Artifact>, allowed?: (inpu
     patterns.set(pattern, generic ? undefined : artifact);
   }
   // TypeScript allows only one wildcard and breaks equal-prefix ties by declaration order.
-  if (needsFallback) patterns.set("*.dax?interact", undefined);
+  for (const fallback of fallbacks) patterns.set(fallback, undefined);
+  const models = new Map<string, ModelSchema>();
   let text = banner;
   for (const [pattern, artifact] of patterns) {
     // An ambient wildcard cannot distinguish two relative imports with the same basename.
     const { dax, defaultDax, ...config } = artifact?.query ?? { dax: "" };
-    const model = artifact?.input.model && JSON.parse(artifact.input.model);
+    const raw = artifact?.input.model;
+    const model: ModelSchema | undefined = raw ? models.get(raw) ?? JSON.parse(raw) : undefined;
+    if (raw && model) models.set(raw, model);
     const fields = Object.entries(artifact?.query.parameters ?? {}).map(([name, binding]) => {
-      if (artifact?.unused.has(`Unused binding @${name}.`)) return `${JSON.stringify(name)}?: never`;
+      if (artifact?.unused.has(name)) return `${JSON.stringify(name)}?: never`;
       const required = binding.onEmpty === "error" ||
         binding.kind === "filterValues" && artifact?.requiredFilter === identifierKey(name) ||
         binding.kind === "scalar" && (binding.default == null || binding.onEmpty === "elide");
@@ -261,6 +284,7 @@ function invalidateImports(server: ViteDevServer) {
 export function projectPlugin(options: ProjectOptions): { name: string } {
   let root = process.cwd(), server: ViteDevServer | undefined;
   let artifacts = new Map<string, Artifact>();
+  let selection: { project: string; queries: ProjectQuery[]; directories: Map<string, string | undefined> } | undefined;
   const dependencies = new Set<string>();
   const dependencyWatches = new Map<string, () => void>();
   const directories = new Map<string, { watcher: FSWatcher; recursive: boolean }>();
@@ -287,7 +311,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
     }
   }
 
-  async function refresh(trackFile: (file: string) => void, warn: (message: string) => void) {
+  async function refresh(trackFile: (file: string) => void, warn: (message: string) => void, updatedFile?: string) {
     const engine = await createEngine();
     try {
       const allowed = server && await devSourcePolicy(server.environments.client.config);
@@ -316,7 +340,16 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       track(project ?? join(root, configName));
       if (server && project && server.config.server.watch !== null)
         watchQueryDirectories(server, queryDirectories(engine, root, project));
-      const queries = settings(engine, root, options);
+      // A directory link can be retargeted under an existing query name, changing its siblings too.
+      const cached = updatedFile && !failure && selection && selection.project === project && artifacts.has(key(updatedFile)) &&
+        [...selection.directories].every(([path, source]) => (existsSync(path) ? realpathSync.native(path) : undefined) === source) &&
+        [...artifacts.values()].every(({ input }) => existsSync(input.path) && devSource(input.path) === input.source)
+        ? selection : undefined;
+      // A previously empty linked subtree has no selected file to check.
+      const links = new Map<string, string | undefined>();
+      const queries = cached?.queries ?? settings(engine, root, options, {
+        foldExtension: true, onDirectoryLink: (path, target) => links.set(path, target),
+      });
       const overrides = new Map(Object.entries(options.configs ?? {}).map(([file, value]) => [key(resolve(root, file)), value]));
       const models = new Map<string, string>();
       const next = new Map<string, Artifact>();
@@ -331,15 +364,16 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
         const config = typeof override === "string" ? read(resolve(root, override)) : override ? configJson(override) : query.config;
         const model = query.schema && (models.get(query.schema) ?? read(query.schema));
         if (query.schema && model !== undefined) models.set(query.schema, model);
-        const source = server ? devSource(query.path) : query.path;
-        const input = { ...query, config, model, source, dax: read(source) };
         const previous = artifacts.get(id);
+        const source = cached && previous ? previous.input.source : server ? devSource(query.path) : query.path;
+        const input = { ...query, config, model, source, dax: read(source) };
         next.set(id, previous && previous.input.source === source && previous.input.dax === input.dax &&
           previous.input.config === config && previous.input.model === model && previous.input.strict === input.strict
           ? previous : compile(engine, input, warn, allowed));
       }
       writeTypes(root, queryDeclarations(next.values(), allowed));
       artifacts = next;
+      selection = server && project ? cached ?? { project, queries, directories: selectedDirectories(project, queries, links) } : undefined;
       failure = undefined;
       for (const [id, stop] of dependencyWatches) {
         if (dependencies.has(id)) continue;
@@ -365,7 +399,8 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
     const previous = artifacts, recovering = !!failure;
     let unchanged = false;
     try {
-      await refresh(path => dev.watcher.add(path), message => dev.config.logger.warn(message));
+      await refresh(path => dev.watcher.add(path), message => dev.config.logger.warn(message),
+        type === "update" ? file : undefined);
       // A directory watch also sees excluded files. Let Core decide whether anything changed.
       unchanged = type === "create" && outside(root, file) && !recovering &&
         previous.size === artifacts.size && [...previous].every(([id, value]) => artifacts.get(id) === value);
@@ -382,6 +417,7 @@ export function projectPlugin(options: ProjectOptions): { name: string } {
       root = config.root;
       server = undefined;
       artifacts.clear();
+      selection = undefined;
     },
     configureServer(dev) { server = dev; },
     closeBundle() {

@@ -89,6 +89,19 @@ impl WasmEngine {
         self.plans.rewrite_prepared(handle, request)
     }
 
+    #[wasm_bindgen(js_name = reachesQuery)]
+    pub fn reaches_query(
+        &self,
+        handle: i32,
+        sources: Vec<String>,
+        highlights: &str,
+    ) -> Result<Option<bool>, JsError> {
+        let outputs: Vec<_> = serde_json::from_str(highlights)?;
+        self.plans
+            .reaches_query(handle, &sources, &outputs)
+            .map_err(JsError::new)
+    }
+
     #[wasm_bindgen(js_name = releaseQuery)]
     pub fn release_query(&self, handle: i32) -> bool {
         self.plans.release_query(handle)

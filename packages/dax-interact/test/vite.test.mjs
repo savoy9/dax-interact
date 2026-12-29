@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,9 +12,10 @@ import { build, createLogger, createServer, normalizePath, preview } from "vite"
 import { installPacked } from "./packed.mjs";
 import { DaxClient } from "dax-interact";
 import { daxPlugin } from "dax-interact/build";
+import { WasmEngine } from "../dist/dax_interact_wasm.js";
 import { queryDeclarations } from "../dist/vite.js";
 
-test("literal stars share one SDK fallback without widening ordinary imports", t => {
+test("literal stars share an SDK fallback per extension spelling without widening ordinary imports", t => {
   const root = mkdtempSync(join(tmpdir(), "dax-types-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "node_modules"));
@@ -22,16 +24,26 @@ test("literal stars share one SDK fallback without widening ordinary imports", t
   const artifact = name => ({ input: { path: `/queries/${name}` }, query: { dax: 'EVALUATE ROW("N", 1)' } });
   const ordinary = artifact("plain.dax");
   assert.doesNotMatch(queryDeclarations([ordinary]), /"\*\.dax\?interact"/);
-  writeFileSync(join(root, "queries.d.ts"), queryDeclarations([artifact("star*.dax"), ordinary, artifact("a*b.dax")]));
+  writeFileSync(join(root, "queries.d.ts"), queryDeclarations([
+    artifact("star*.dax"), artifact("Upper*.DAX"), artifact("mixed*.DaX"),
+    ordinary, artifact("a*b.dax"), artifact("Plain.DAX"),
+  ]));
   writeFileSync(join(root, "consumer.ts"), `
     import query, { type Parameters } from "./star*.dax?interact";
     import type { Parameters as Other } from "./a*b.dax?interact";
+    import type { Parameters as Upper } from "./Upper*.DAX?interact";
+    import type { Parameters as Mixed } from "./mixed*.DaX?interact";
     import type { Parameters as Plain } from "./plain.dax?interact";
+    import type { Parameters as PlainUpper } from "./Plain.DAX?interact";
     const ready: import("dax-interact").InteractiveQuery = query;
     const input: Parameters = { Count: 7 };
     const other: Other = input;
+    const upper: Upper = input;
+    const mixed: Mixed = input;
     // @ts-expect-error the ordinary parameterless import stays specific
     const wrong: Plain = { Count: 7 };
+    // @ts-expect-error the uppercase fallback also follows specific declarations
+    const wrongUpper: PlainUpper = { Count: 7 };
   `);
   execFileSync(process.execPath, [fileURLToPath(import.meta.resolve("typescript/bin/tsc")),
     "--strict", "--noEmit", "--module", "nodenext", "consumer.ts", "queries.d.ts"], { cwd: root, stdio: "inherit" });
@@ -236,6 +248,154 @@ async function checkDependencyRecovery(t, hmr) {
   }
 }
 
+test("an explicitly included uppercase literal-star query loads and gets a declaration on POSIX",
+  { skip: process.platform === "win32" }, async t => {
+    const { root, load } = buildProject(t, JSON.stringify({ include: ["*.DAX"] }),
+      'export { default as upper } from "./Upper*.DAX?interact";');
+    const dax = 'EVALUATE ROW("Upper", 1)';
+    writeFileSync(join(root, "Upper*.DAX"), dax);
+    writeFileSync(join(root, "other.dax"), "invalid");
+    assert.equal((await load()).upper.dax, dax);
+    assert.match(readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8"), /"\*\.DAX\?interact"/);
+  });
+
+// Change a directory immediately after reading one input, before the selection is cached.
+async function retargetDuringRead(t, file, link, destination, compile) {
+  const read = fs.readFileSync, target = realpathSync.native(file);
+  let retargeted = false;
+  const hook = t.mock.method(fs, "readFileSync", (path, ...args) => {
+    const contents = read(path, ...args);
+    if (!retargeted && (path === file || path === target)) {
+      fs.unlinkSync(link);
+      symlinkSync(destination, link, "junction");
+      retargeted = true;
+    }
+    return contents;
+  });
+  syncBuiltinESMExports();
+  try {
+    await compile();
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(retargeted, true);
+}
+
+test("retargeted selected ancestors refresh membership even when all existing files resolve identically", async t => {
+  const { root } = buildProject(t, JSON.stringify({ include: ["selected/**/*.dax"] }), "");
+  const selected = join(root, "selected"), shared = join(root, "shared");
+  const first = join(root, "first"), second = join(root, "second");
+  mkdirSync(shared);
+  for (const dir of [first, second]) {
+    mkdirSync(dir);
+    symlinkSync(shared, join(dir, "nested"), "junction");
+  }
+  symlinkSync(first, selected, "junction");
+  const file = join(selected, "nested", "count.dax");
+  writeFileSync(file, 'EVALUATE ROW("Count", 1)');
+  writeFileSync(join(second, "new.dax"), 'EVALUATE ROW("New", 1)');
+  const extra = join(second, "extra"), empty = join(root, "empty"), populated = join(root, "populated");
+  mkdirSync(empty);
+  mkdirSync(populated);
+  symlinkSync(empty, extra, "junction");
+  writeFileSync(join(populated, "added.dax"), 'EVALUATE ROW("Added", 1)');
+  const dev = await createServer({ root, logLevel: "silent", server: { watch: null } });
+  t.after(() => dev.close());
+  const plugin = daxPlugin();
+  plugin.configResolved({ root });
+  plugin.configureServer(dev);
+  await plugin.buildStart.call({ addWatchFile() {}, warn() {} });
+  fs.unlinkSync(selected);
+  symlinkSync(second, selected, "junction");
+  const update = () => plugin.hotUpdate.call({ environment: dev.environments.client },
+    { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
+  const types = () => readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
+  await retargetDuringRead(t, join(second, "new.dax"), extra, populated, update);
+  assert.match(types(), /new\.dax\?interact/);
+  assert.doesNotMatch(types(), /added\.dax\?interact/);
+  await update();
+  assert.match(types(), /added\.dax\?interact/);
+});
+
+test("retargeting the project root during compilation refreshes membership on the next edit", async t => {
+  await t.test("after reading config", t => retargetProjectRoot(t, "dax-interact.config.json"));
+  await t.test("after reading a shared query", t => retargetProjectRoot(t, join("nested", "count.dax")));
+});
+
+async function retargetProjectRoot(t, input) {
+  const parent = mkdtempSync(join(tmpdir(), "dax-root-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const root = join(parent, "project"), shared = join(parent, "shared");
+  const first = join(parent, "first"), second = join(parent, "second");
+  mkdirSync(shared);
+  for (const dir of [first, second]) {
+    mkdirSync(dir);
+    const include = dir === first ? ["nested/*.dax"] : ["**/*.dax"];
+    writeFileSync(join(dir, "dax-interact.config.json"), JSON.stringify({ include }));
+    symlinkSync(shared, join(dir, "nested"), "junction");
+  }
+  symlinkSync(first, root, "junction");
+  const file = join(root, "nested", "count.dax");
+  writeFileSync(file, 'EVALUATE ROW("Count", 1)');
+  writeFileSync(join(second, "new.dax"), 'EVALUATE ROW("New", 1)');
+  const dev = await createServer({ root, resolve: { preserveSymlinks: true }, logLevel: "silent",
+    server: { watch: null, fs: { allow: [parent] } } });
+  t.after(() => dev.close());
+  const plugin = daxPlugin();
+  plugin.configResolved(dev.config);
+  plugin.configureServer(dev);
+  await retargetDuringRead(t, join(root, input), root, second,
+    () => plugin.buildStart.call({ addWatchFile() {}, warn() {} }));
+  const types = () => readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
+  assert.doesNotMatch(types(), /new\.dax\?interact/);
+  await plugin.hotUpdate.call({ environment: dev.environments.client },
+    { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
+  assert.match(types(), /new\.dax\?interact/);
+}
+
+test("query edits reuse selection and parse a shared model once, but retargeting refreshes membership", async t => {
+  const { root } = buildProject(t, JSON.stringify({ include: ["selected/*.dax"], schema: "model.json" }), "");
+  const selected = join(root, "selected"), first = join(root, "first"), second = join(root, "second");
+  mkdirSync(first);
+  mkdirSync(second);
+  symlinkSync(first, selected, "junction");
+  const model = JSON.stringify({ tables: [{ name: "T" }], columns: [], measures: [], relationships: [] });
+  writeFileSync(join(root, "model.json"), model);
+  for (const dir of [first, second]) {
+    writeFileSync(join(dir, "count.dax"), 'EVALUATE ROW("Count", 1)');
+    writeFileSync(join(dir, dir === first ? "old.dax" : "new.dax"), 'EVALUATE ROW("N", 2)');
+  }
+  const dev = await createServer({ root, logLevel: "silent", server: { watch: null } });
+  t.after(() => dev.close());
+  const plugin = daxPlugin();
+  plugin.configResolved({ root });
+  plugin.configureServer(dev);
+  await plugin.buildStart.call({ addWatchFile() {}, warn() {} });
+  const file = join(selected, "count.dax");
+  const update = () => plugin.hotUpdate.call({ environment: dev.environments.client },
+    { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
+  writeFileSync(file, 'EVALUATE ROW("Count", 3)');
+  const list = t.mock.method(fs, "readdirSync"), parse = t.mock.method(JSON, "parse");
+  syncBuiltinESMExports();
+  try {
+    await update();
+    assert.equal(list.mock.calls.filter(call => call.arguments[0] === root).length, 0);
+    assert.equal(parse.mock.calls.filter(call => call.arguments[0] === model).length, 1);
+  } finally {
+    list.mock.restore();
+    parse.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.match(await plugin.load.call({ environment: dev.environments.client }, file + "?interact"), /Count.*3/);
+  fs.unlinkSync(selected);
+  symlinkSync(second, selected, "junction");
+  await update();
+  const types = readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
+  assert.match(types, /new\.dax\?interact/);
+  assert.doesNotMatch(types, /old\.dax\?interact/);
+});
+
 test("a single HMR-off change event covers a truncate-then-write save", async t => {
   const root = mkdtempSync(join(tmpdir(), "dax-coalesced-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -318,6 +478,34 @@ function buildProject(t, config, entry) {
     return import(pathToFileURL(join(root, "dist", "entry.mjs")));
   } };
 }
+
+test("unused parameter types follow Core binding identities, not DAXR2022 wording", async t => {
+  const { root } = buildProject(t, JSON.stringify({ queries: { "count.dax": { parameters: {
+    Count: { kind: "scalar" }, Extra: { kind: "scalar" }, Other: { kind: "scalar" },
+  } } } }), "");
+  writeFileSync(join(root, "count.dax"), 'EVALUATE ROW("N", @count)');
+  const generate = async () => {
+    const plugin = daxPlugin(), warnings = [];
+    plugin.configResolved({ root });
+    await plugin.buildStart.call({ addWatchFile() {}, warn(message) { warnings.push(message); } });
+    return { warnings: warnings.join("\n"), types: readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8") };
+  };
+  const original = await generate();
+  assert.match(original.warnings, /DAXR2022_UNUSED_PARAMETER: Unused binding @Extra\./);
+  assert.match(original.types, /"Count": NonNullable/);
+  assert.match(original.types, /"Extra"\?: never/);
+  assert.match(original.types, /"Other"\?: never/);
+  const prepare = WasmEngine.prototype.prepareQuery;
+  t.mock.method(WasmEngine.prototype, "prepareQuery", function (...args) {
+    const plan = JSON.parse(prepare.apply(this, args));
+    for (const d of plan.analysis.diagnostics)
+      if (d.code === "DAXR2022_UNUSED_PARAMETER") d.message = "Parameter not referenced.";
+    return JSON.stringify(plan);
+  });
+  const changed = await generate();
+  assert.match(changed.warnings, /DAXR2022_UNUSED_PARAMETER: Parameter not referenced\./);
+  assert.equal(changed.types, original.types);
+});
 
 test("interactive imports reject lossy defaults but accept equivalent decimal notation", async t => {
   for (const token of ["1e400", "1e-400", "0.12345678901234567891", "9007199254740993", "1.20e+1", "0e-400"]) {

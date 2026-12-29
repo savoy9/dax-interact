@@ -135,9 +135,12 @@ function binding(b: Binding, mode: "runtime" | "analysis") {
   return { ...common, default: bindingDefault(b, width) };
 }
 
-function outputReference({ name, ordinal }: OutputReference): OutputReference {
+function outputReference({ name, ordinal }: OutputReference, context: "binding" | "request"): OutputReference {
   if (name !== undefined && typeof name !== "string") throw new TypeError("Expected an output name string.");
-  if (ordinal !== undefined && !Number.isSafeInteger(ordinal)) throw new TypeError("Expected an integer output ordinal.");
+  if (ordinal !== undefined && !Number.isSafeInteger(ordinal))
+    throw new TypeError(context === "binding"
+      ? "Invalid binding ordinal. Use a zero-based safe integer from prepared outputColumns or omit ordinal and supply a unique name."
+      : "Expected an integer output ordinal.");
   if (name !== undefined) return { name, ordinal };
   if (ordinal !== undefined) return { ordinal };
   throw new TypeError("Expected an output name or ordinal.");
@@ -168,7 +171,7 @@ function projectConfig({ parameters, bindings, expectedOutputs }: QueryConfig, m
     if (validate && value !== undefined && typeof value !== "string") throw new TypeError("Expected a string.");
     return validate ? value : inspectedScalar(value);
   }
-  const reference = (ref: OutputReference) => validate ? outputReference(ref) : inspectedReference(ref);
+  const reference = (ref: OutputReference) => validate ? outputReference(ref, "binding") : inspectedReference(ref);
   function selection(ref: HighlightSelection) {
     const { missing } = ref;
     if (validate && missing !== undefined && missing !== null && missing !== 0)
@@ -262,7 +265,7 @@ function projectRequest(r: InteractionRequest, explain: boolean | undefined, val
   return {
     explain,
     filters: optional(r.filters, filter), highlights: optional(r.highlights, filter),
-    highlightOutputs: optional(r.highlightOutputs, ref => validate ? outputReference(ref) : inspectedReference(ref)),
+    highlightOutputs: optional(r.highlightOutputs, ref => validate ? outputReference(ref, "request") : inspectedReference(ref)),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
     orderBy: optional(r.orderBy, key => ({ direction: key.direction,
       ...(key.alias !== undefined ? { alias: key.alias } : { column: field(key.column) }) })),
