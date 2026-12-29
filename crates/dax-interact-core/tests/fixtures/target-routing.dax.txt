@@ -1,0 +1,16 @@
+DEFINE
+    MEASURE 'Sales'[CountryTitle] = IF(ISBLANK([Amount]), "Empty", "Countries")
+    MEASURE 'Sales'[CategoryTitle] = IF(ISBLANK([Amount]), "Empty", "Categories")
+    VAR CountryTotals = SUMMARIZECOLUMNS('Geo'[Country], "Revenue", 'Sales'[Amount])
+    VAR Countries = TOPN(2, CountryTotals, [Revenue], DESC, 'Geo'[Country], ASC)
+    VAR CategoryTotals = SUMMARIZECOLUMNS('Product'[Category], "Revenue", 'Sales'[Amount])
+    VAR Categories = TOPN(2, CategoryTotals, [Revenue], DESC, 'Product'[Category], ASC)
+EVALUATE
+UNION(
+    SELECTCOLUMNS(SUMMARIZECOLUMNS("Caption", IGNORE('Sales'[CountryTitle])), "Panel", "countries", "Part", 0, "Label", BLANK(), "Value", BLANK(), "Title", [Caption], "Count", COALESCE(COUNTROWS(Countries), 0)),
+    SELECTCOLUMNS(Countries, "Panel", "countries", "Part", 1, "Label", 'Geo'[Country], "Value", [Revenue], "Title", BLANK(), "Count", BLANK()),
+    SELECTCOLUMNS(SUMMARIZECOLUMNS("Caption", IGNORE('Sales'[CategoryTitle])), "Panel", "categories", "Part", 0, "Label", BLANK(), "Value", BLANK(), "Title", [Caption], "Count", COALESCE(COUNTROWS(Categories), 0)),
+    SELECTCOLUMNS(Categories, "Panel", "categories", "Part", 1, "Label", 'Product'[Category], "Value", [Revenue], "Title", BLANK(), "Count", BLANK()),
+    ROW("Panel", "metadata", "Part", 0, "Label", "USD", "Value", BLANK(), "Title", BLANK(), "Count", BLANK())
+)
+ORDER BY [Panel], [Part], [Value] DESC, [Label]

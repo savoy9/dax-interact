@@ -1,8 +1,10 @@
 mod common;
 
 use common::*;
+use dax_core::NodeKind;
 use dax_interact_core::resolve_project;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const RANKED: &str = include_str!("fixtures/countries.dax.txt");
 
@@ -149,4 +151,137 @@ fn project_targets_require_an_exact_path_and_survive_resolution() {
         config
     );
     assert!(resolve("*.dax").unwrap_err().contains("exact query path"));
+}
+
+#[test]
+fn global_year_and_local_country_recompute_only_the_selected_panel() {
+    let packet = fixture("target-routing.dax.txt");
+    let (prefix, branches) = packet.split_once("UNION(\n").unwrap();
+    let (branches, suffix) = branches.split_once("\n)\n").unwrap();
+    let reversed = branches.rsplit(",\n").collect::<Vec<_>>().join(",\n");
+    let reordered = format!("{prefix}UNION(\n{reversed}\n)\n{suffix}");
+    let global = json!({"kind":"set","column":{"table":"Dates","column":"Year"},"values":[2025]});
+    let config = json!({"targets":{"chart":[{"discriminators":{"Panel":"categories"}}]}});
+    for dax in [&packet, &reordered] {
+        for (country, title, expected) in [
+            (vec!["Canada"], "Categories", vec![("B", 20), ("C", 5)]),
+            (vec!["France"], "Empty", vec![]),
+            (vec![], "Categories", vec![("A", 40), ("B", 20)]),
+        ] {
+            let local =
+                json!({"kind":"set","column":{"table":"Geo","column":"Country"},"values":country});
+            let result = run_rewrite(
+                dax,
+                &json!({
+                    "config":config, "filters":[global], "targets":{"chart":{"filters":[local]}}
+                }),
+                None,
+            );
+            let out = result["dax"].as_str().unwrap_or_else(|| panic!("{result}"));
+            let tree = parse_query_ok(out);
+            let vars = query_var_initializers(&tree, out);
+            let text = |n| tree.trimmed_span(n).text(out);
+            assert!(out.ends_with(suffix.trim_end()) || out.ends_with(suffix));
+            assert!(out.contains(r#"ROW("Panel", "metadata", "Part", 0, "Label", "USD""#));
+            // Interpret just the emitted summary filters over independent facts.
+            // The global year excludes the largest sale; Canada changes the winners.
+            let selected = |node, skip| {
+                let mut facts = vec![
+                    (2025, "Canada", "B", 20),
+                    (2025, "Canada", "C", 5),
+                    (2025, "US", "A", 40),
+                    (2024, "France", "D", 100),
+                ];
+                for arg in tree
+                    .arguments(node)
+                    .skip(skip)
+                    .take_while(|&n| !text(n).starts_with('"'))
+                {
+                    let input = text(arg)
+                        .strip_prefix("KEEPFILTERS(")
+                        .unwrap()
+                        .strip_suffix(')')
+                        .unwrap();
+                    match vars.get(input).map(|&n| text(n)).unwrap_or(input) {
+                        "TREATAS({ 2025 }, 'Dates'[Year])" => facts.retain(|r| r.0 == 2025),
+                        r#"TREATAS({ "Canada" }, 'Geo'[Country])"# => {
+                            facts.retain(|r| r.1 == "Canada")
+                        }
+                        r#"TREATAS({ "France" }, 'Geo'[Country])"# => {
+                            facts.retain(|r| r.1 == "France")
+                        }
+                        other => panic!("Unexpected filter: {other}"),
+                    }
+                }
+                facts
+            };
+            for (panel, group, caption, wanted, values) in [
+                (
+                    "Countries",
+                    "CountryTotals",
+                    "CountryTitle",
+                    "Countries",
+                    vec![("US", 40), ("Canada", 25)],
+                ),
+                (
+                    "Categories",
+                    "CategoryTotals",
+                    "CategoryTitle",
+                    title,
+                    expected,
+                ),
+            ] {
+                let header = tree
+                    .descendant_nodes(tree.root().unwrap(), false)
+                    .find(|&n| {
+                        tree.nodes[n.index()].kind == NodeKind::CallExpression
+                            && text(n).starts_with("SUMMARIZECOLUMNS(")
+                            && text(n).contains(&format!("IGNORE('Sales'[{caption}])"))
+                    })
+                    .unwrap();
+                let actual_title = if selected(header, 0).is_empty() {
+                    "Empty"
+                } else {
+                    panel
+                };
+                assert_eq!(actual_title, wanted, "{out}");
+                let mut totals = BTreeMap::new();
+                for (_, geo, category, value) in selected(vars[group], 1) {
+                    *totals
+                        .entry(if panel == "Countries" { geo } else { category })
+                        .or_insert(0) += value;
+                }
+                let mut body: Vec<_> = totals.into_iter().collect();
+                assert!(
+                    text(vars[panel]).starts_with(&format!("TOPN(2, {group}, [Revenue], DESC"))
+                );
+                body.sort_by_key(|(_, value)| std::cmp::Reverse(*value));
+                body.truncate(2);
+                assert!(out.contains(&format!("COUNTROWS({panel})")));
+                assert_eq!(body, values, "{out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn crossjoin_targets_whole_table_vars_and_preserves_the_other_operand() {
+    let dax = r#"DEFINE VAR OrderCards = ROW("Orders", [Qty], "Average", [Avg])
+VAR SalesCards = ROW("Sales", [Amount]) EVALUATE CROSSJOIN(OrderCards, SalesCards)"#;
+    let config = json!({"targets":{"orders":[{"tableVar":"OrderCards"}]}});
+    let result = run_rewrite(
+        dax,
+        &json!({"config":config,"targets":{"orders":account_request()}}),
+        None,
+    );
+    let out = result["dax"].as_str().unwrap_or_else(|| panic!("{result}"));
+    assert!(
+        out.contains(r#"CALCULATETABLE(ROW("Orders", [Qty], "Average", [Avg]), KEEPFILTERS("#),
+        "{out}"
+    );
+    assert!(
+        out.contains(r#"VAR SalesCards = ROW("Sales", [Amount])"#),
+        "{out}"
+    );
+    assert!(out.ends_with("CROSSJOIN(OrderCards, SalesCards)"));
 }
