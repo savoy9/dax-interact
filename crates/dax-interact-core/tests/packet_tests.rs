@@ -182,6 +182,20 @@ fn grouped_keys_and_implicit_aliases_survive_intermediate_projections() {
     );
     assert!(out.contains(r#"VAR Projected = SELECTCOLUMNS(Ranked, "Revenue", [Sales])"#));
     assert!(out.contains("SELECTCOLUMNS(Projected, [Revenue])"));
+    let invalid = dax.replace(
+        "VAR Projected = SELECTCOLUMNS(Ranked,",
+        "VAR Derived = SELECTCOLUMNS(Ranked, \"Sales\", [Amount] + 1)\n    VAR Projected = SELECTCOLUMNS(Derived,",
+    );
+    let result = run_rewrite(&invalid, &account_request(), None);
+    assert!(result["dax"].is_null());
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| { d["code"] == "DAXR2004_AMBIGUOUS_FILTER_TARGET" && d["span"]["line"] == 4 }),
+        "{result}"
+    );
 }
 
 #[test]
@@ -199,6 +213,25 @@ fn count_follows_a_row_preserving_rename() {
     assert!(out.contains(r#"SUMMARIZECOLUMNS(KEEPFILTERS(__ix_f1), "H""#));
     assert!(out.contains("COUNTROWS(Ranked)"));
     assert!(out.contains(r#"SELECTCOLUMNS(Ranked, "Revenue", [V])"#));
+    let filtered = dax
+        .replace(
+            "TOPN(1, SUMMARIZECOLUMNS",
+            "TOPN(1, FILTER(SUMMARIZECOLUMNS",
+        )
+        .replace("[Amount]), [V], DESC", "[Amount]), [V] > 0), [V], DESC");
+    let result = run_rewrite(&filtered, &account_request(), None);
+    let out = result["dax"].as_str().unwrap_or_else(|| panic!("{result}"));
+    assert!(
+        out.contains("FILTER(SUMMARIZECOLUMNS('Geo'[Country], KEEPFILTERS(__ix_f1)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("[V] > 0)")
+            && out.contains(", [V], DESC)")
+            && out.contains("COUNTROWS(Ranked)"),
+        "{out}"
+    );
+    parse_query_ok(out);
 }
 
 #[test]
@@ -326,6 +359,17 @@ fn shared_literal_inputs_leave_calculations_at_their_consumers() {
         out.matches("CALCULATETABLE(SELECTCOLUMNS(Labels").count(),
         2
     );
+    for label in ["-1", "TRUE()", "FALSE()"] {
+        let query = dax.replace("\"All\"", label);
+        let result = run_rewrite(&query, &account_request(), Some(&schema_value()));
+        assert_eq!(result["appliedStrategy"]["injectedSites"], 2, "{result}");
+        assert!(
+            result["dax"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("VAR Labels = ROW(\"Label\", {label})"))
+        );
+    }
 }
 
 #[test]

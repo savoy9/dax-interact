@@ -110,10 +110,9 @@ impl Plan {
                 ));
             }
             let projected_input = self.resolve_input(args[0]);
-            let input = self.packet_rows(projected_input).ok_or((
-                projected_input,
-                "Cannot trace this intermediate UNION projection.",
-            ))?;
+            let input = self
+                .packet_rows(projected_input)
+                .map_err(|node| (node, "Cannot trace this intermediate UNION projection."))?;
             // A literal row supplies labels, not measures. Only its consuming
             // projections can see context; leave the shared VAR untouched.
             if self.literal_row(input) {
@@ -221,23 +220,23 @@ impl Plan {
 
     // Renaming fields doesn't change the row set a header counts. Use the
     // same proof for locating evaluations and matching body consumers.
-    fn packet_rows(&self, source: Id) -> Option<Id> {
+    fn packet_rows(&self, source: Id) -> Result<Id, Id> {
         let ast = &self.ast;
         let mut input = self.resolve_input(source);
         while ast.function(input) == "SELECTCOLUMNS" {
             let projections = ast.projections(input);
-            let parent = self.resolve_input(*ast.args(input).first()?);
+            let parent = self.resolve_input(*ast.args(input).first().ok_or(input)?);
             if projections.is_empty()
                 || projections.len() != self.packet_output_names(input).len()
                 || projections
                     .iter()
                     .any(|p| !self.packet_read(parent, p.expression))
             {
-                return None;
+                return Err(input);
             }
             input = parent;
         }
-        Some(input)
+        Ok(input)
     }
 
     // A filter around a measure cannot reevaluate a query VAR captured by
@@ -319,9 +318,21 @@ impl Plan {
             })
     }
 
-    fn packet_constant(&self, id: Id) -> bool {
-        self.ast.kind(id) == LiteralExpression
-            || self.ast.function(id) == "BLANK" && self.ast.args(id).is_empty() && !self.omitted(id)
+    pub(super) fn packet_constant(&self, id: Id) -> bool {
+        let ast = &self.ast;
+        let id = ast.unwrap(id);
+        match ast.kind(id) {
+            LiteralExpression => true,
+            PrefixUnaryExpression => {
+                matches!(self.operator(id), "-" | "+")
+                    && matches!(ast.children(id)[..], [value] if ast.kind(value) == LiteralExpression && !ast.is_label(value))
+            }
+            CallExpression => {
+                matches!(ast.function(id), "BLANK" | "TRUE" | "FALSE")
+                    && ast.argument_slot_count(id) == 0
+            }
+            _ => false,
+        }
     }
 
     fn packet_read(&self, input: Id, id: Id) -> bool {
@@ -355,7 +366,7 @@ impl Plan {
     fn packet_body(&self, branches: &[Id], call: Id, counted: Id) -> bool {
         let ast = &self.ast;
         let title = self.resolve_input(ast.args(call)[0]);
-        let Some(table) = self.packet_rows(counted) else {
+        let Ok(table) = self.packet_rows(counted) else {
             return false;
         };
         if ast.function(title) != "SUMMARIZECOLUMNS"
@@ -388,7 +399,7 @@ impl Plan {
                 && ast
                     .args(body)
                     .first()
-                    .is_some_and(|&input| self.packet_rows(input) == Some(table))
+                    .is_some_and(|&input| self.packet_rows(input) == Ok(table))
                 && ast
                     .projections(body)
                     .iter()
@@ -408,9 +419,20 @@ impl Plan {
                     .into_iter()
                     .find(|&a| self.is_missing_items_source(a))?,
                 "CALCULATETABLE" if args.len() == 1 => args[0],
+                "FILTER"
+                    if let [rows, predicate] = args[..]
+                        && self.ast.kind(predicate) == BinaryExpression
+                        && self
+                            .ast
+                            .children(predicate)
+                            .iter()
+                            .all(|&arg| self.packet_read(rows, arg)) =>
+                {
+                    rows
+                }
                 _ => return None,
             };
-            input = self.packet_rows(source)?;
+            input = self.packet_rows(source).ok()?;
         }
     }
 
