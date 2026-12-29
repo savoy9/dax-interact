@@ -26,11 +26,29 @@ function validate({ models, tasks, trials, mode, k = trials, budgetMs = baseline
   return { models, tasks, trials, mode, k, budgetMs, retries };
 }
 
-async function grade(task, { arm, steps }, mode, { verify = gradeTrial, planFor, replay }) {
+async function grade(conditions, { arm, steps }, { verify = gradeTrial, planFor, replay, confirmInfrastructure }, retries) {
+  const { task, mode } = conditions;
   if (!steps.length) return { mode, verdict: "inconclusive", pass: null, steps: [] };
+  const incidents = [];
   try {
     const plan = await planFor({ task, arm });
-    const result = await verify({ task, trial: structuredClone({ arm, steps }), mode, plan, replay });
+    // Retry only the failed physical request, never reopen an assignment after grading.
+    const runner = async (request, scope) => {
+      for (let retry = 0; ; retry++) {
+        try {
+          return await replay.runner(structuredClone(request), scope);
+        } catch (error) {
+          const incident = { source: "replay", requestId: request.id, retry, evidence: String(error) };
+          if (await confirmInfrastructure?.(structuredClone(incident), structuredClone(conditions)) !== true)
+            throw error;
+          incidents.push(incident);
+          if (retry >= retries) return { complete: false, resultSets: [] };
+          incident.replacedBy = retry + 1;
+        }
+      }
+    };
+    const result = await verify({ task, trial: structuredClone({ arm, steps }), mode, plan,
+      replay: replay?.runner ? { ...replay, runner } : replay });
     const expected = { match: true, different: false, executionFailure: false, invalidTest: null, inconclusive: null };
     if (result.mode !== mode || !Object.hasOwn(expected, result.verdict) || result.pass !== expected[result.verdict])
       throw new Error("Mismatched Tier 2 mode or verdict.");
@@ -38,14 +56,14 @@ async function grade(task, { arm, steps }, mode, { verify = gradeTrial, planFor,
       step.index !== index || step.requestCount !== steps[index].count || step.requests.length !== step.requestCount
       || step.executedCount !== step.requestCount)))
       throw new Error("Incomplete Tier 2 replay coverage.");
-    return { ...result, steps: result.steps.map(step => ({ ...step, requests: step.requests.map(request =>
+    return { ...result, incidents, steps: result.steps.map(step => ({ ...step, requests: step.requests.map(request =>
       ({ ...request, serverDurationMs: request.serverDurationMs ?? null })) })) };
   } catch (error) {
-    return { mode, verdict: "inconclusive", pass: null, errors: [error.message], steps: [] };
+    return { mode, verdict: "inconclusive", pass: null, incidents, errors: [error.message], steps: [] };
   }
 }
 
-async function attempt(conditions, services) {
+async function attempt(conditions, services, retries) {
   const { task, arm, mode } = conditions;
   const run = services.runTrial ?? trial;
   const tier1 = await run({ task, arm, measuredSdk: services.measuredSdk,
@@ -63,10 +81,11 @@ async function attempt(conditions, services) {
     return record;
   }
   if (tier1.invalid) return record;
-  const tier2 = await grade(task, tier1, mode, services);
+  const tier2 = await grade(conditions, tier1, services, retries);
   record.tier2 = tier2;
   record.applicationRequests = tier1.steps.reduce((sum, step) => sum + step.count, 0);
-  record.gradingRequests = tier2.steps.reduce((sum, step) => sum + step.executedCount, 0);
+  record.gradingRequests = tier2.steps.reduce((sum, step) => sum + step.executedCount, 0)
+    + (tier2.incidents?.filter(i => i.replacedBy).length ?? 0);
   record.pass = tier1.pass === false || tier2.pass === false ? false
     : tier1.pass === true && tier2.pass === true ? true : null;
   if (record.pass === false) record.findings = classify(tier1, tier2);
@@ -98,7 +117,7 @@ export async function runMatrix(input, services, output) {
       let replaces;
       let id = randomUUID();
       for (let retry = 0; ; retry++) {
-        const result = await attempt(conditions, services);
+        const result = await attempt(conditions, services, retries);
         const record = { ...result, model, task, arm, index, id, replaces };
         if (result.incident && retry < retries) record.replacedBy = randomUUID();
         if (result.tier1.patch != null) {

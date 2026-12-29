@@ -114,6 +114,13 @@ export async function trial({ arm, task, assign, dryRun = false, install = insta
       ":(icase)src/*.dax", ":(exclude)*.test.*", ":(exclude)*.spec.*");
     result.patch = git("diff", "--cached", "--no-renames", snapshot);
     if (!result.checks.driver) return result;
+    const protectedChanges = git("diff", "--cached", "--no-renames", "--name-only", snapshot, "--",
+      "package.json", "tsconfig*.json", "vite.config.*", "vitest.config.*", "*.test.*", "*.spec.*");
+    result.checks.fixture = !protectedChanges;
+    if (protectedChanges) {
+      result.errors.push(`Modified protected tests or build checks: ${protectedChanges}`);
+      return result;
+    }
 
     const node = (bin, ...args) => run(process.execPath, [join("node_modules", bin), ...args]);
     check("typecheck", () => node("typescript/bin/tsc", "-b"));

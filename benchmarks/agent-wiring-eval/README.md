@@ -209,8 +209,12 @@ null. The last valid snapshot survives a timeout. Only to report an
 infrastructure incident, send `{ status: "infrastructure", evidence: "..." }`
 and exit 75. A fresh replacement under unchanged conditions requires
 independent confirmation from the trusted grading module and remaining
-`retries` (default one). Never replace an implementation failure, a timeout
-or a submission based on its grade.
+`retries` (default one). During grading a thrown host error goes to the
+same confirmation hook with `source: "replay"`, request ID and retry index.
+Only a confirmed outage retries the identical physical request, not the
+assignment. Exhaustion leaves parity inconclusive. Keep evidence private.
+Never replace an implementation failure, a timeout or a submission based on
+its grade. Modified tests and build checks fail before submitted code runs.
 
 The private grading module exports `planFor({ task, arm })` and `replay`
 as defined by the [frozen trace contract](verifier/README.md) (for live

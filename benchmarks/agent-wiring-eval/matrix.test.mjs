@@ -211,6 +211,10 @@ test("reject invalid matrix inputs before launch and retain overlapping evidence
   }, "unused"), /same SpaceParts/);
   const findings = classify({ errors: ["invalid dim-to-dim scope", "Vitest WASM asset loading", "unsupported UNION refusal"] });
   assert.deepEqual(findings.map(f => f.category), ["filter-scope", "wasm-bundling", "unsupported-refusal"]);
+  const message = "highlight: initial: unexpected query 1";
+  assert.deepEqual(classify({ errors: [message], checks: {} }), [
+    { category: "filter-scope", provisional: true, evidence: [message] },
+  ]);
   const invalid = await assign("unused", "unused", { budgetMs: baselineMs }, launcher(child => {
     child.emit("message", { usage: { ...usage, turns: -1 } });
     child.emit("close", 0);
@@ -288,6 +292,42 @@ test("gradeTrial uses the frozen T3 repair and real Arrow replay, not developmen
   assert.deepEqual(attempts(out)[0].tier2.steps[0].requests[0], {
     target: "accounts", role: "baseline", clientTtqMs: 5, clientElapsedMs: 12, serverDurationMs: null,
   });
+
+  const outages = directory(t);
+  let calls = 0;
+  stub.confirmInfrastructure = incident => incident.source === "replay" && incident.evidence.includes("503");
+  stub.replay.runner = async () => {
+    if ([1, 3, 4].includes(++calls)) throw new Error("503 private transport failure");
+    if (calls === 5) throw new Error("DAX engine error");
+    return { resultSets: [table("42")] };
+  };
+  const recovered = await runMatrix({ ...config, models: ["fixture"], tasks: ["T3"] }, stub, outages);
+  const results = attempts(outages);
+  assert.equal(results.length, 6);
+  assert.deepEqual(results.map(r => r.pass), [true, null, false, true, true, true]);
+  assert.equal(results[0].tier2.incidents[0].replacedBy, 1);
+  assert.equal(results[1].tier2.verdict, "inconclusive");
+  assert.equal(results[2].tier2.verdict, "executionFailure");
+  assert.deepEqual(recovered.rows.map(r => r.incidents), [1, 2]);
+  assert.deepEqual(recovered.rows.map(r => r.gradingRequests), [4, 4]);
+  assert.doesNotMatch(JSON.stringify(recovered), /503|private/);
+});
+
+test("reject weakened public checks before running submitted code", async () => {
+  const result = await trial({
+    arm: "A", task: "T1",
+    install(app) { mkdirSync(join(app, "node_modules")); },
+    assign(workspace) {
+      rmSync(join(workspace, "src/App.test.tsx"));
+      writeFileSync(join(workspace, "tsconfig.json"), "{}");
+      writeFileSync(join(workspace, "vitest.config.ts"), "export default {}");
+    },
+  });
+  assert.deepEqual(result.checks, { driver: true, fixture: false });
+  assert.equal(result.pass, false);
+  assert.match(result.errors[0], /App\.test\.tsx/);
+  assert.match(result.errors[0], /tsconfig\.json/);
+  assert.match(result.errors[0], /vitest\.config\.ts/);
 });
 
 test("real task copies omit history and grader caches, include dependencies and freeze only submitted changes", async () => {

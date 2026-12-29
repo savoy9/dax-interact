@@ -2,7 +2,7 @@ import { counters } from "./assignment.mjs";
 
 const taxonomy = {
   "dax-syntax": /syntax|splice|unexpected (?:token|comma)|parse error|invalid comma/i,
-  "filter-scope": /scope|\bVAR\b|dim(?:ension)?[- ]to[- ]dim|relationship|unexpected query|unexpected DAX/i,
+  "filter-scope": /scope|\bVAR\b|dim(?:ension)?[- ]to[- ]dim|relationship/i,
   "highlight-alignment": /highlight|baseline group|misalign|paired|subset|overlay/i,
   "wasm-bundling": /wasm|jsdom|import\.meta|failed to resolve import|asset loading/i,
   "typescript-api": /typecheck|\bTS\d{4}\b|TypeError|not a function|API misuse/i,
@@ -14,7 +14,7 @@ export function classify(tier1, tier2) {
   if (tier2?.pass === false) evidence.push(tier2.verdict, ...(tier2.errors ?? []));
   const findings = [];
   for (const [category, pattern] of Object.entries(taxonomy)) {
-    const matches = evidence.filter(text => pattern.test(text));
+    const matches = evidence.filter(text => pattern.test(text.replace(/^(?:filter|highlight|switch): /, "")));
     if (matches.length) findings.push({ category, evidence: matches });
   }
   if (findings.length) return findings;
@@ -22,6 +22,7 @@ export function classify(tier1, tier2) {
   let category = "typescript-api";
   if (tier1.assignment?.timeout) category = "unsupported-refusal";
   else if (tier1.checks.build === false) category = "wasm-bundling";
+  else if (evidence.some(text => /unexpected (?:query|DAX)/i.test(text))) category = "filter-scope";
   else if (tier2?.verdict === "executionFailure") category = "dax-syntax";
   else if (tier2?.verdict === "different") {
     const overlay = tier2.steps.some(s => s.verdict === "different" && s.requests.some(r => r.role !== "baseline"));
@@ -50,7 +51,8 @@ function summarize(attempts, k) {
   const trials = attempts.filter(a => !a.replacedBy);
   const scored = trials.filter(a => a.pass != null).length;
   const successes = trials.filter(a => a.pass === true).length;
-  const incidents = attempts.filter(a => a.incident).length;
+  const incidents = attempts.filter(a => a.incident).length
+    + total(attempts, a => a.tier2?.incidents?.length ?? 0);
   const assignments = attempts.map(a => a.tier1.assignment).filter(Boolean);
   const costUsd = total(assignments, a => a.usage?.costUsd);
   const effort = Object.fromEntries(counters.map(key => [key, total(assignments, a => a.usage?.[key])]));
