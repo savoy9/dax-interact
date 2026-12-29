@@ -23,7 +23,10 @@
     "./target": "./dist/target.js",
     "./coverage": "./dist/coverage.js",
     "./verification": "./dist/verification.js",
+    "./verification/comparison": "./dist/verification-comparison.js",
     "./verification/fabric": "./dist/verification-fabric.js",
+    "./verification/highlights": "./dist/verification-highlights.js",
+    "./verification/replay": "./dist/verification-replay.js",
     "./react": "./dist/react.js"
   },
   "bin": { "dax-interact": "./dist/cli.js" },
@@ -38,16 +41,19 @@
   },
   "peerDependencies": {
     "@microsoft/fabric-interaction-manager": "^1.5.0",
+    "apache-arrow": "^21.2.0",
     "react": ">=18"
   },
   "peerDependenciesMeta": {
     "@microsoft/fabric-interaction-manager": { "optional": true },
+    "apache-arrow": { "optional": true },
     "react": { "optional": true }
   },
   "devDependencies": {
     "@microsoft/fabric-interaction-manager": "1.5.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
+    "apache-arrow": "21.2.0",
     "playwright-core": "^1.58.2",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

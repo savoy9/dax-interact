@@ -92,6 +92,7 @@ impl<'a> RewriteTrace<'a> {
             }
             "SUMMARIZECOLUMNS" | "SUMMARIZE" | "GROUPBY" => "aggregation",
             "ranking" => "ranking",
+            "enumeratedTable" => "enumeration",
             "ROW" | "ADDCOLUMNS" => "projection",
             _ => {
                 if site.enumerated_key.is_none() {
@@ -111,7 +112,7 @@ impl<'a> RewriteTrace<'a> {
     pub fn place(&mut self, site: &Site) {
         let (code, reason) = if site.forced {
             ("filter.hint", "Selected by a filter-target hint.")
-        } else if site.enumerated_key.is_some() {
+        } else if site.enumerated_key.is_some() || site.kind == "enumeratedTable" {
             (
                 "filter.intersect",
                 "Intersect the enumerated keys directly.",
