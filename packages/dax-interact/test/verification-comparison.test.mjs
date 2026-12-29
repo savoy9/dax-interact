@@ -1,0 +1,129 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { compareLogicalOutputs } from "dax-interact/verification/comparison";
+
+const id = { name: "id", type: "text" }, value = { name: "value", type: "decimalNumber" };
+const table = (rows, columns = [id, value]) => ({ columns, rows });
+const series = (type, ...values) => table(values.map(v => [v]), [{ name: "value", type }]);
+const compare = (a, b, output = {}, tolerance) =>
+  compareLogicalOutputs({ sales: a }, { sales: b }, { outputs: { sales: output }, tolerance });
+const result = (...args) => compare(...args).outputs.sales;
+
+test("named outputs ignore column order but not missing, extra, renamed or ambiguous columns", () => {
+  const a = table([["A", 1], ["B", null]]);
+  const b = table([[null, "B"], [1, "A"]], [value, id]);
+  assert.equal(compare(a, b).status, "match");
+  for (const other of [
+    table([], [id]), table([], [id, value, { name: "extra", type: "text" }]),
+    table([], [id, { ...value, name: "renamed" }]),
+  ]) assert.equal(result(a, other).reason, "columnMismatch");
+  assert.equal(result(a, table([], [id, id])).status, "inconclusive");
+  const report = compareLogicalOutputs({ sales: a, margin: a }, { sales: b, profit: b });
+  assert.equal(report.status, "different");
+  assert.equal(report.outputs.sales.status, "match");
+  assert.equal(report.outputs.margin.reason, "missingOutput");
+  assert.equal(report.outputs.profit.reason, "unexpectedOutput");
+  assert.equal(compareLogicalOutputs({}, {}).status, "inconclusive");
+  assert.equal(compareLogicalOutputs({}, {}, { outputs: { sales: {} } }).outputs.sales.reason, "missingReference");
+});
+
+test("author schema takes precedence, including when both implementations agree on the wrong shape", () => {
+  const a = series("wholeNumber", 2);
+  assert.equal(result(a, a, { columns: [value] }).reason, "referenceSchema");
+  assert.equal(result(a, a, { columns: [id] }).status, "inconclusive");
+  assert.equal(result(a, a, { columns: [value], numericCompatibility: ["value"] }).status, "match");
+  const b = series("decimalNumber", 2);
+  assert.equal(result(a, b).reason, "typeMismatch");
+  assert.equal(result(a, b, { numericCompatibility: ["value"] }).status, "match");
+  assert.equal(result(a, series("text", "2"), { numericCompatibility: ["value"] }).reason, "typeMismatch");
+});
+
+test("empty and all-BLANK outputs still need Power BI type evidence", () => {
+  for (const cells of [[], [null]]) {
+    const a = series("date", ...cells), b = series("dateTime", ...cells);
+    const unknown = series(undefined, ...cells);
+    assert.equal(result(a, a).status, "match");
+    assert.equal(result(a, b).reason, "typeMismatch");
+    assert.equal(result(a, unknown).reason, "missingType");
+    assert.equal(result(unknown, a, { columns: a.columns }).status, "inconclusive");
+    assert.equal(result(unknown, unknown).status, "inconclusive");
+  }
+  for (const [type, v] of [["wholeNumber", 0], ["boolean", false], ["text", ""]])
+    assert.equal(result(series(type, null), series(type, v)).status, "different");
+  for (const invalid of [table([["A"]]), table([["A", undefined]]), table([["A", Infinity]])])
+    assert.equal(result(invalid, invalid).reason, "invalidRow");
+});
+
+test("keyed comparison detects swaps with identical counts and totals; examples stay local", () => {
+  const a = table([["private A", 51], ["private B", 42]]);
+  const b = table([["private B", 51], ["private A", 42]]);
+  const policy = { keys: ["id"] };
+  const report = compare(a, b, policy);
+  assert.equal(report.status, "different");
+  assert.equal(report.outputs.sales.reason, "rowMismatch");
+  assert.doesNotMatch(JSON.stringify(report), /private|42|51/);
+  const example = report.getCounterexample("sales");
+  assert.deepEqual(example.reference.row, a.rows[0]);
+  assert.deepEqual(example.candidate.row, b.rows[1]);
+  assert.equal(compare(a, a, policy).getCounterexample("sales"), undefined);
+  assert.equal(result(a, table([...a.rows].reverse()), policy).status, "match");
+  assert.equal(result(a, table([...a.rows].reverse()), { ...policy, ordered: true }).status, "different");
+  assert.equal(result(a, table([["private C", 51], ["private B", 42]]), policy).reason, "missingKey");
+});
+
+test("declared keys are exact, even under tolerance; duplicate reference invalidates the assumption", () => {
+  const policy = { keys: ["value"] };
+  const a = series("decimalNumber", 1, 2), duplicates = series("decimalNumber", 1, "1.00");
+  assert.deepEqual(result(duplicates, duplicates, policy), { status: "inconclusive", reason: "duplicateReferenceKey" });
+  assert.deepEqual(result(a, duplicates, policy), { status: "different", reason: "duplicateCandidateKey" });
+  assert.equal(result(a, series("decimalNumber", 1.01, 2), policy, { absTol: 1 }).reason, "missingKey");
+  assert.throws(() => compare(a, a, { keys: ["missing"] }), /keys/);
+  assert.throws(() => compare(a, a, { ...policy, tolerances: { value: { absTol: 1 } } }), /exact/);
+  const composite = table([["a,b", null], ["a", 1]]);
+  assert.equal(result(composite, composite, { keys: ["id", "value"] }).status, "match");
+});
+
+test("default bag comparison counts duplicates; order matters only when requested", () => {
+  const a = series("text", "A", "A", "B"), b = series("text", "B", "A", "A");
+  assert.equal(result(a, b).status, "match");
+  assert.equal(result(a, b, { ordered: true }).status, "different");
+  assert.equal(result(a, series("text", "A", "B", "B")).status, "different");
+  const missing = compare(a, series("text", "A", "B"));
+  assert.equal(missing.outputs.sales.reason, "rowCount");
+  assert.deepEqual(missing.getCounterexample("sales").reference.row, ["A"]);
+});
+
+test("overlapping windows require a perfect one-to-one matching, not greedy matching or reuse", () => {
+  const nums = (...vs) => series("decimalNumber", ...vs);
+  const tol = { absTol: 1 };
+  assert.equal(result(nums(1, 0), nums(0, 2), {}, tol).status, "match");
+  assert.equal(result(nums(1, 2, 0), nums(0, 1, 3), {}, tol).status, "match");
+  assert.equal(result(nums(1, 1, 4), nums(0, 3, 4), {}, tol).status, "different");
+  assert.equal(result(nums(0, null), nums(0, 0), {}, tol).status, "different");
+});
+
+test("decimal comparison is inclusive, symmetric and exact by default; overrides replace suite defaults", () => {
+  const num = v => series("decimalNumber", v);
+  assert.equal(result(num(0.3), num(0.4)).status, "different");
+  assert.equal(result(num(0.3), num(0.4), {}, { absTol: 0.1 }).status, "match");
+  assert.equal(result(num("3e-1"), num("0.40000000000000001"), {}, { absTol: "0.1" }).status, "different");
+  assert.equal(result(num(-90), num(-100), {}, { relTol: 0.1 }).status, "match");
+  assert.equal(result(num(-100), num(-90), {}, { relTol: "1e-1" }).status, "match");
+  assert.equal(result(num(100), num(89), {}, { absTol: 2, relTol: 0.1 }).status, "different");
+  assert.equal(result(num(0.3), num(0.4), { tolerances: { value: { absTol: 0 } } }, { absTol: 1 }).status, "different");
+  assert.throws(() => compare(num(1), num(1), {}, { absTol: -1 }), /nonnegative/);
+  assert.throws(() => compare(num(1), num(1), {}, { relTol: NaN }), /nonnegative/);
+});
+
+test("exact integers and currency do not pass through binary floating point", () => {
+  const whole = v => series("wholeNumber", v), fixed = v => series("fixedDecimal", v);
+  const a = whole(9007199254740993n), b = whole("9007199254740992");
+  assert.equal(result(a, whole("9007199254740993")).status, "match");
+  assert.equal(result(a, b, {}, { relTol: 1 }).status, "different");
+  assert.equal(result(a, whole(Number.MAX_SAFE_INTEGER + 1)).status, "inconclusive");
+  const c = fixed("922337203685477.5807"), d = fixed("922337203685477.5806");
+  assert.equal(result(c, d, {}, { absTol: 1 }).status, "different");
+  assert.equal(result(c, d, { tolerances: { value: { absTol: "0.0001" } } }).status, "match");
+  assert.equal(result(c, fixed(922337203685477.5807)).status, "inconclusive");
+  assert.equal(result(c, fixed("1.00001")).status, "inconclusive");
+});
