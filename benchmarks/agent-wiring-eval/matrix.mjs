@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { assign, baselineMs } from "./assignment.mjs";
 import { classify, markdown, scorecard } from "./scorecard.mjs";
 import { trial } from "./trial.mjs";
-import { gradeTrial, verdictPass } from "./verifier/grade.mjs";
+import { describeError, gradeTrial, verdictPass } from "./verifier/grade.mjs";
 
 const spaceParts = "8e3d3929-b839-4eb2-98c6-fc95ea43e720";
 
@@ -39,12 +39,12 @@ async function grade(conditions, { arm, steps }, { verify = gradeTrial, planFor,
         try {
           return await replay.runner(structuredClone(request), scope);
         } catch (error) {
-          const incident = { source: "replay", requestId: request.id, retry, evidence: String(error) };
+          const incident = { source: "replay", requestId: request.id, retry, evidence: describeError(error) };
           let confirmed;
           try {
             confirmed = await confirmInfrastructure?.(structuredClone(incident), structuredClone(conditions));
           } catch (confirmationError) {
-            incident.confirmationError = String(confirmationError);
+            incident.confirmationError = describeError(confirmationError);
           }
           if (confirmed !== true) {
             recordEvidence({ ...incident, confirmed: false });

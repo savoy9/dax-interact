@@ -29,11 +29,13 @@ function installDependencies(app, arm, temp, run, measuredSdk) {
   if (arm === "B") rmSync(join(app, "node_modules/dax-interact/skills"), { recursive: true, force: true });
 }
 
-const excluded = new Set([".git", "node_modules", "dist", "capture.json", "holdout.test.tsx", "cases.mjs"]);
+const reserved = new Set(["dist", "capture.json", "holdout.test.tsx", "cases.mjs"]);
 
 function copySources(from, to) {
   cpSync(from, to, { recursive: true, filter(path) {
-    if (excluded.has(relative(from, path).toLowerCase()) || path.endsWith(".tsbuildinfo")) return false;
+    const name = basename(path).toLowerCase();
+    if (name === ".git" || name === "node_modules" || name.endsWith(".tsbuildinfo") ||
+        reserved.has(relative(from, path).toLowerCase())) return false;
     if (lstatSync(path).isSymbolicLink()) throw new Error("Submission must contain ordinary files.");
     return true;
   } });
@@ -50,6 +52,8 @@ export async function trial({ arm, task, assign, dryRun = false, install = insta
   const result = { arm, pass: null, invalid: true, checks: {}, daxFilesModified: null, steps: [], errors: [] };
   const run = (command, args, options = {}) => {
     const grading = command === process.execPath;
+    // Terminating Vitest must also stop a worker stuck in submitted synchronous code.
+    if (grading && basename(args[0]) === "vitest.mjs") args = [...args, "--pool=threads"];
     try {
       return execFileSync(command, args, { cwd: app, stdio: "pipe", encoding: "utf8", ...options,
         ...(grading && { timeout: checkTimeoutMs, killSignal: "SIGKILL" }) });

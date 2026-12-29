@@ -9,6 +9,7 @@ import { compareEvidence, loadBaseline, runVerification, saveBaseline }
   from "../../packages/dax-interact/dist/verification-replay.js";
 import { assign, baselineMs } from "./assignment.mjs";
 import { gradeTrace } from "./holdout/grade.mjs";
+import { gradeT4 } from "./holdout/t4/grade.mjs";
 import { runMatrix } from "./matrix.mjs";
 import { classify } from "./scorecard.mjs";
 import { trial } from "./trial.mjs";
@@ -221,6 +222,7 @@ test("reject invalid matrix inputs before launch and retain overlapping evidence
   const named = classify({ errors: ["highlight: narrowed highlight: missing accounts"],
     steps: [{ name: "narrowed highlight" }], checks: {} });
   assert.equal(named[0].provisional, true);
+  assert.ok(classify({ ...gradeT4([]), checks: {} }).every(f => f.provisional));
   const invalid = await assign("unused", "unused", { budgetMs: baselineMs }, launcher(child => {
     child.emit("message", { usage: { ...usage, turns: -1 } });
     child.emit("close", 0);
@@ -314,7 +316,7 @@ test("gradeTrial uses the frozen T3 repair and real Arrow replay, not developmen
   };
   stub.replay.runner = async () => {
     if ([1, 3, 4].includes(++calls)) throw new Error("503 private transport failure");
-    if (calls === 5) return { error: "private DAX engine error", resultSets: [] };
+    if (calls === 5) return { error: { code: "DAX", message: "private DAX engine error" }, resultSets: [] };
     if (calls === 6) throw new Error("unconfirmed transport error");
     if (calls === 7) throw new Error("unavailable");
     return { resultSets: [table("42")] };
@@ -326,7 +328,9 @@ test("gradeTrial uses the frozen T3 repair and real Arrow replay, not developmen
   assert.equal(results[0].tier2.incidents[0].replacedBy, 1);
   assert.equal(results[1].tier2.verdict, "inconclusive");
   assert.equal(results[2].tier2.verdict, "executionFailure");
-  assert.deepEqual(results[2].evidence, [{ source: "engine", requestId: "0:0", evidence: "private DAX engine error" }]);
+  assert.equal(results[2].evidence[0].requestId, "0:0");
+  assert.equal(results[2].evidence[0].source, "engine");
+  assert.match(results[2].evidence[0].evidence, /code.*DAX.*message.*private DAX engine error/s);
   assert.match(results[3].evidence[0].evidence, /unconfirmed transport/);
   assert.match(results[4].evidence[0].confirmationError, /private confirmation/);
   assert.equal(calls, 8);
@@ -343,7 +347,11 @@ test("grading subprocesses time out without reopening the assignment", async () 
       for (const bin of ["typescript/bin/tsc", "vite/bin/vite.js", "vitest/vitest.mjs"]) {
         const file = join(app, "node_modules", bin);
         mkdirSync(join(file, ".."), { recursive: true });
-        writeFileSync(file, "setInterval(() => {}, 1000);");
+        writeFileSync(file, bin.endsWith("vitest.mjs") ? `
+          import { Worker } from "node:worker_threads";
+          if (!process.argv.includes("--pool=threads")) throw new Error("expected in-process workers");
+          new Worker("for (;;) {}", { eval: true });
+        ` : "setInterval(() => {}, 1000);");
       }
     },
     assign() { assignments++; },
@@ -353,6 +361,7 @@ test("grading subprocesses time out without reopening the assignment", async () 
   assert.equal(result.gradingTimeouts.length, 4);
   assert.ok(result.gradingTimeouts.every(t => t.timeoutMs === 300));
   assert.match(result.errors.join("\n"), /scenario: Grading timeout/);
+  assert.ok(classify(result).every(f => f.provisional));
 });
 
 test("reject weakened public checks before running submitted code", async () => {
@@ -391,6 +400,8 @@ test("real task copies omit history and grader caches, include dependencies and 
       writeFileSync(join(workspace, "capture.json"), "not a submission");
       writeFileSync(join(workspace, "src/cases.mjs"), `// ${"x".repeat(1024 * 1024)}\n`);
       writeFileSync(join(workspace, "src/capture.json"), "{}\n");
+      mkdirSync(join(workspace, "src/node_modules"), { recursive: true });
+      writeFileSync(join(workspace, "src/node_modules/override.js"), "not a dependency");
       rmSync(join(workspace, "src/queries/accounts.dax"));
       return { error: "Agent exhausted assignment clock", timeout: true };
     } });

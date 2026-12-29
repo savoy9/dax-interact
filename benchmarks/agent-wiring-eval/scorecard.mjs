@@ -1,4 +1,5 @@
 import { counters } from "./assignment.mjs";
+import { cases as advanced } from "./holdout/t4/cases.mjs";
 
 const taxonomy = {
   "dax-syntax": /syntax|splice|unexpected (?:token|comma)|parse error|invalid comma/i,
@@ -12,14 +13,16 @@ const taxonomy = {
 export function classify(tier1, tier2) {
   const evidence = [...tier1.errors];
   if (tier2?.pass === false) evidence.push(tier2.verdict, ...(tier2.errors ?? []));
+  const labels = [...(tier1.steps ?? []), ...advanced].map(s => s.name);
+  labels.push(...Object.keys(tier1.checks ?? {}));
   const diagnostic = text => {
     const message = text.replace(/^(?:filter|highlight|switch): /, "");
-    const step = tier1.steps?.find(s => message.startsWith(`${s.name}: `));
-    return step ? message.slice(step.name.length + 2) : message;
+    const label = labels.find(name => message.startsWith(`${name}: `));
+    return label ? message.slice(label.length + 2) : message;
   };
   const findings = [];
   for (const [category, pattern] of Object.entries(taxonomy)) {
-    const matches = evidence.filter(text => !/unexpected query \d+/i.test(text) && pattern.test(diagnostic(text)));
+    const matches = evidence.filter(text => !/unexpected query \d+|grading timeout/i.test(text) && pattern.test(diagnostic(text)));
     if (matches.length) findings.push({ category, evidence: matches });
   }
   if (findings.length) return findings;

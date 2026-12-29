@@ -1,4 +1,4 @@
-import { isDeepStrictEqual } from "node:util";
+import { inspect, isDeepStrictEqual } from "node:util";
 import { unchangedTarget } from "../holdout/grade.mjs";
 import { gradeStep as checkAdvanced } from "../holdout/t4/grade.mjs";
 
@@ -9,6 +9,7 @@ const controls = ["positive", "intentionalEmpty"];
 export const verdictPass = Object.freeze({
   match: true, different: false, executionFailure: false, invalidTest: null, inconclusive: null,
 });
+export const describeError = error => typeof error === "string" ? error : inspect(error, { customInspect: false });
 const stateKeys = ["month", "systems", "productTypes", "account", "type", "drill"];
 const duration = value => value == null || (Number.isFinite(value) && value >= 0);
 const skipped = item => item.skipped !== undefined && item.skipped !== false;
@@ -201,7 +202,7 @@ async function gradeStep(mode, input, plan, replay, report, cache, recordEvidenc
     try {
       response = await replay.runner(request, scope);
     } catch (error) {
-      recordEvidence?.({ source: "replay", requestId: request.id, evidence: String(error) });
+      recordEvidence?.({ source: "replay", requestId: request.id, evidence: describeError(error) });
       return { complete: false, resultSets: [] };
     }
     const { clientElapsedMs, serverDurationMs } = response ?? {};
@@ -220,7 +221,7 @@ async function gradeStep(mode, input, plan, replay, report, cache, recordEvidenc
   const captured = candidate.getLocal();
   if (captured.status === "executionFailed") {
     recordEvidence?.({ source: "engine", requestId: input.requests[report.executedCount - 1]?.id,
-      evidence: String(captured.error) });
+      evidence: describeError(captured.error) });
     return "executionFailure";
   }
   const dispatched = input.outputs.filter(output => !input.reused.includes(output.name));
