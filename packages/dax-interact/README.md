@@ -549,6 +549,8 @@ const replay = compareHighlightOutputs(contract, reference, {
 
 The `baseline` and `highlighted` outputs use the same exact grouping keys and logical comparison policy. The optional fourth argument accepts `columns`, `ordered`, `tolerance`, `tolerances` and `numericCompatibility`. The highlighted table retains unselected baseline values but uses the observed selected columns' types. `membership` compares independent presence evidence by key. Set `active: false` for a clear (no applied highlight mode), not for an empty active subset.
 
+`active` describes the whole packet. To verify the unpacked `geo` header during a body highlight, use an `InactiveHighlightContract` with `active: true, inactive: true, targetId: "geo"`, the analysis and header keys, but no `highlightOutputs` or `pairedPresence`. This compares the baseline count across strategies without requiring membership evidence. Malformed observed `targetIds` yield `missingPairs`, not a match.
+
 Missing paired presence or subset-only groups prevent a match. If a paired BLANK could instead be an absent group with a zero replacement, that difference is inconclusive. Independent baseline or selected-value differences still count. Malformed rows, incomplete pair descriptors and a missing or mismatched cache identity are inconclusive. A duplicate reference identity is inconclusive, while a new candidate duplicate is a difference. A refresh difference alone does not invalidate compatible evidence. Physical counts are reported separately. Keep `highlightEvidence(contract, observation)` and `report.getCounterexample("highlighted")` local: they expose values. Serializing the report omits the rows. No queries are run and no cache keys are generated.
 
 ## Suggest bindings at authoring time

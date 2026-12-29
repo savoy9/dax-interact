@@ -101,6 +101,37 @@ fn dual_baseline_keeps_global_and_target_filters_but_neither_kind_of_highlight()
 }
 
 #[test]
+fn paired_card_width_follows_the_packet_to_every_consumer() {
+    let dax = r#"DEFINE VAR Cards = CROSSJOIN(ROW("A", [Net sales EUR]), ROW("B", [Invoiced EUR]))
+        EVALUATE Cards ORDER BY [A]"#;
+    let schema = schema_value();
+    let mut request = json!({"highlights":account_filters(),"highlightOutputs":[{"name":"A"}]});
+    let unsafe_order = dax.replace("[A]", r#"COUNTROWS(UNION(Cards, ROW("A",1,"B",2)))"#);
+    let fallback = success(&unsafe_order, &request, Some(&schema));
+    assert_eq!(fallback["appliedStrategy"]["highlightMode"], "dualQuery");
+    assert_eq!(fallback["dax"], unsafe_order);
+    request["highlightMode"] = json!("singleQuery");
+    let refused = run_rewrite(&unsafe_order, &request, Some(&schema));
+    assert_eq!(refused["status"], "refused");
+    assert!(refused["dax"].is_null() && refused["highlightDax"].is_null());
+    for query in [dax.to_owned(), dax.replace("[A]", "COUNTROWS(Cards)")] {
+        let result = success(&query, &request, Some(&schema));
+        assert!(result["dax"].as_str().unwrap().contains("__hl_A"));
+    }
+}
+
+#[test]
+fn shared_card_sumx_reads_the_named_baseline_not_the_added_pair() {
+    let dax = r#"DEFINE VAR Cards = SUMMARIZECOLUMNS("V", [Net sales EUR])
+        EVALUATE CROSSJOIN(Cards, ROW("Other", SUMX(Cards, [V])))"#;
+    let request = json!({"highlights":account_filters(),"highlightOutputs":[{"name":"V"}],"highlightMode":"singleQuery"});
+    let result = success(dax, &request, Some(&schema_value()));
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains(r#""__hl_V", IGNORE(CALCULATE([Net sales EUR],"#));
+    assert!(out.contains("SUMX(Cards, [V])"));
+}
+
+#[test]
 fn card_pairs_do_not_widen_tables_consumed_as_filters() {
     let dax = r#"DEFINE VAR Cards = ROW("Sales", [Net sales EUR])
         EVALUATE CROSSJOIN(Cards, CALCULATETABLE(ROW("Other", [Invoiced EUR]), TREATAS(Cards, 'Account'[Key])))"#;

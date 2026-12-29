@@ -1,5 +1,6 @@
 import { defineInteractiveQuery, normalizeHighlightResult, type HighlightOptions, type HighlightResult, type HighlightTable,
   type PreparedQuery, type RewriteResult } from "dax-interact";
+import { highlightEvidence, type HighlightContract, type HighlightObservation, type InactiveHighlightContract } from "dax-interact/verification/highlights";
 
 const options = { groupingKeys: [], measures: [{ name: "Sales" }] };
 const result = normalizeHighlightResult({
@@ -63,6 +64,12 @@ normalizeHighlightResult({ ...options, appliedStrategy: { highlightMode: "highli
 normalizeHighlightResult({ ...typed, measures: [{ name: "Sales", missingValue: 0 }] });
 
 declare const prepared: PreparedQuery, rewrite: RewriteResult;
+declare const observation: HighlightObservation, body: HighlightContract;
+const header: InactiveHighlightContract = { active: true, inactive: true, targetId: "geo", analysis: prepared.analysis, groupingKeys: [] };
+highlightEvidence(header, observation);
+highlightEvidence(body, observation);
+// @ts-expect-error An inactive output cannot select the body's measures.
+highlightEvidence({ ...header, highlightOutputs: body.highlightOutputs }, observation);
 const named = defineInteractiveQuery({
   dax: "EVALUATE ROW(\"Sales\", [Sales])",
   bindings: {

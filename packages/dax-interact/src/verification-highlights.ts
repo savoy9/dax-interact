@@ -11,9 +11,17 @@ export interface HighlightContract extends Pick<QueryBinding, "groupingKeys" | "
   analysis: SelectedHighlightOptions["analysis"];
   /** The unpacked logical target for scoped highlight pairs. */
   targetId?: string;
+  /** Packet-level interaction state, independent of this output's participation. */
   active: boolean;
+  inactive?: false;
   /** Host-supplied identity, independent of the observed cache entry and of replay freshness. */
   expectedBaselineId?: string;
+}
+
+/** An unpacked header or other unaffected output has no selected values. */
+export interface InactiveHighlightContract extends Omit<HighlightContract, "inactive" | "highlightOutputs"> {
+  inactive: true;
+  highlightOutputs?: never;
 }
 
 export interface HighlightObservation extends Pick<SelectedHighlightOptions,
@@ -84,6 +92,11 @@ function validAdditions(added: HighlightObservation["addedOutputColumns"], width
     const name = identifierKey(column.name);
     if (column.role === "highlight") {
       if (typeof column.baseline?.name !== "string" || !column.baseline.name.trim()) return false;
+      const ids = column.targetIds;
+      if (ids !== undefined) {
+        if (!Array.isArray(ids) || !ids.length || new Set(ids).size !== ids.length) return false;
+        for (const id of ids) if (typeof id !== "string" || !id.trim()) return false;
+      }
       if (column.table !== undefined || prepared.has(name) || aliases.has(name)) return false;
       aliases.add(name);
     } else if (column.role !== "sortHelper" ||
@@ -101,7 +114,7 @@ function validAdditions(added: HighlightObservation["addedOutputColumns"], width
 }
 
 /** Local, value-bearing evidence. Share the comparison report instead. */
-export function highlightEvidence(contract: HighlightContract, observation: HighlightObservation): Evidence {
+export function highlightEvidence(contract: HighlightContract | InactiveHighlightContract, observation: HighlightObservation): Evidence {
   const { appliedStrategy, addedOutputColumns, connectorMapping, table, highlightTable, cachedBaseline,
     pairedPresence, physicalQueryCount } = observation;
   if (!Number.isSafeInteger(physicalQueryCount) || physicalQueryCount < 0)
@@ -124,7 +137,8 @@ export function highlightEvidence(contract: HighlightContract, observation: High
 
   let aligned;
   try {
-    aligned = alignHighlights({ analysis, groupingKeys, highlightOutputs, targetId: contract.targetId, appliedStrategy, addedOutputColumns,
+    aligned = alignHighlights({ analysis, groupingKeys, highlightOutputs, targetId: contract.targetId, inactive: contract.inactive,
+      appliedStrategy, addedOutputColumns,
       connectorMapping, table: connectorTable(table), highlightTable: highlightTable && connectorTable(highlightTable),
       cachedBaseline: mode === "highlightOnly" && cachedBaseline
         ? { id: cachedBaseline.id, table: connectorTable(baseline) } : undefined,
@@ -158,7 +172,7 @@ export function highlightEvidence(contract: HighlightContract, observation: High
     baseline: { columns, rows: result.all.rows },
     highlighted: { columns: selected, rows: result.highlighted.rows },
     matched: result.matched,
-    missingMembership: mode === "singleQuery" && pairedPresence === undefined,
+    missingMembership: mode === "singleQuery" && result.matched !== null && pairedPresence === undefined,
     extraSubsetRows,
   };
 }
@@ -208,7 +222,7 @@ function possibleAbsence(side: Aligned, other: Aligned, contract: HighlightContr
 }
 
 /** Compare one resolved interaction. Physical counts and host refresh metadata are not value evidence. */
-export function compareHighlightOutputs(contract: HighlightContract, reference: HighlightObservation,
+export function compareHighlightOutputs(contract: HighlightContract | InactiveHighlightContract, reference: HighlightObservation,
   candidate: HighlightObservation, policy: Omit<OutputPolicy, "keys"> & { tolerance?: NumericTolerance } = {}): HighlightComparison {
   const a = highlightEvidence(contract, reference), b = highlightEvidence(contract, candidate);
   const report = {
@@ -232,7 +246,7 @@ export function compareHighlightOutputs(contract: HighlightContract, reference: 
       numericCompatibility: options.numericCompatibility?.filter(name => a.keys.includes(name)).map(name => `key:${name}`) };
   }
   const comparison = compareLogicalOutputs(left, right, { outputs, tolerance });
-  if (comparison.outputs.highlighted.reason === "rowMismatch" && (a.missingMembership || b.missingMembership) &&
+  if (!contract.inactive && comparison.outputs.highlighted.reason === "rowMismatch" && (a.missingMembership || b.missingMembership) &&
       contract.highlightOutputs.some(o => o.missing === 0)) {
     const alternative = compareLogicalOutputs({ highlighted: possibleAbsence(a, b, contract) },
       { highlighted: possibleAbsence(b, a, contract) }, { outputs: { highlighted: data }, tolerance });

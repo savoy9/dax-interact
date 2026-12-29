@@ -228,14 +228,16 @@ impl Plan {
     }
 
     // Follow the widened table, including lexical aliases, until each use
-    // consumes named columns, counts rows, or reaches the final packet.
+    // consumes named columns, counts rows, or reaches EVALUATE. The packet
+    // itself can be bound to a VAR and reused in ORDER BY.
     fn can_widen(&self, site: Id) -> bool {
         let ast = &self.ast;
+        let result = self.evaluate.and_then(|e| ast.expr(e));
         let mut pending = vec![site];
         let mut seen = HashSet::new();
         while let Some(node) = pending.pop() {
             let usage = self.consumer_expression(node);
-            if !seen.insert(usage) || self.packet_sites.contains_key(&usage) {
+            if !seen.insert(usage) || Some(usage) == result {
                 continue;
             }
             if let Some(parent) = ast.parent(usage)
@@ -251,8 +253,12 @@ impl Plan {
                 return false;
             };
             match ast.function(call) {
-                "COUNTROWS" | "MAXX" | "SELECTCOLUMNS"
-                    if ast.args(call).first() == Some(&usage) => {}
+                "CROSSJOIN" | "UNION" if self.packet_sites.contains_key(&usage) => {
+                    pending.push(call)
+                }
+                name if (matches!(name, "COUNTROWS" | "SELECTCOLUMNS")
+                    || iterator_aggregate(name))
+                    && ast.args(call).first() == Some(&usage) => {}
                 "TOPN" | "FILTER" | "CALCULATETABLE"
                     if self.projection_input(call) == Some(usage) =>
                 {
