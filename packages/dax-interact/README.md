@@ -635,9 +635,31 @@ When the only bound parameter is a `filterValues` input, the plugin also checks 
 
 In development, edits to DAX, config or model snapshots refresh the imports. With `server.hmr: false` and file watching enabled, reload the page manually to see the changes. Because Vite skips `node_modules` by default, the plugin polls only selected inputs there, unless you disable watching or set custom `server.watch.ignored` rules. If removing a polled query or model makes the project invalid, imports report the error instead of serving stale results. Restoring the file triggers another check without a restart.
 
-New queries matching project include patterns also refresh imports and declarations, even in sibling directories outside the Vite root. An empty sibling directory still produces the CLI's no-match diagnostic; adding the first matching query clears it without restarting Vite.
+With file watching enabled, new queries matching project include patterns refresh imports and declarations. If an external include directory exists but is empty when Vite starts, adding the first matching query clears the CLI's no-match diagnostic automatically. If the directory itself was **missing at startup**, create it and add the query, then restart Vite or edit `dax-interact.config.json` to trigger a new scan.
 
-Vite's `server.fs` policy must allow both the selected path and its real target for `?interact` imports. Denied queries are still checked, but their dev declarations use general SDK types without literal settings. If a denied query fails validation, the overlay directs you to run `dax-interact check` locally. Allowed diagnostics retain their details and one-based columns, as in the CLI. Correct any errors shown in the Vite overlay to resume. Production builds fail on incompatible queries or strict warnings.
+#### Sibling queries in development
+
+Client and SSR `?interact` imports follow the same Vite `server.fs` policy. It must allow both the selected path and its real target. By default, direct requests outside the workspace are restricted. Vite can allow files imported by app code, so a working relative import does not imply that a direct request will work.
+
+For example, let `app/` be the Vite root and `queries/` its sibling, with `"include": ["queries/*.dax"]` in their parent's `dax-interact.config.json`. To import `../queries/count.dax?interact` from `app/entry.js`, explicitly allow the query directory, not the entire parent. Setting `server.fs.allow` replaces Vite's automatic workspace detection, so keep the workspace in the list:
+
+```ts
+// app/vite.config.ts
+import { fileURLToPath } from "node:url";
+import { defineConfig, searchForWorkspaceRoot } from "vite";
+import { daxPlugin } from "dax-interact/build";
+
+const root = fileURLToPath(new URL(".", import.meta.url));
+const queries = fileURLToPath(new URL("../queries/", import.meta.url));
+
+export default defineConfig({
+  root,
+  plugins: [daxPlugin()],
+  server: { fs: { allow: [searchForWorkspaceRoot(root), queries] } },
+});
+```
+
+Denied queries are still checked, but their dev declarations use general SDK types without literal settings. If a denied query fails validation, the overlay directs you to run `dax-interact check` locally. Allowed diagnostics retain their details and one-based columns, as in the CLI. Correct any errors shown in the Vite overlay to resume. Production builds fail on incompatible queries or strict warnings.
 
 ### Explicit file checks
 
