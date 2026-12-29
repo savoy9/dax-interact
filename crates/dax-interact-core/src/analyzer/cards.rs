@@ -1,6 +1,40 @@
 use super::*;
 
 impl Plan {
+    // Unknown initializer functions may return tables. A direct card value
+    // or scalar operator establishes the role; an arbitrary argument cannot.
+    pub(super) fn scalar_card_uses(&self, var: Variable) -> bool {
+        let ast = &self.ast;
+        let mut pending = self.visible_uses(var);
+        let mut seen = HashSet::new();
+        while let Some(id) = pending.pop() {
+            let expr = self.consumer_expression(id);
+            match self.parent_kind(expr) {
+                Some(BinaryExpression | PrefixUnaryExpression) => continue,
+                Some(VariableDeclaration | QueryVariableDefinition) => {
+                    let declaration = ast.parent(expr).unwrap();
+                    if seen.insert(declaration) {
+                        pending.extend_from_slice(ast.var_uses(declaration));
+                    }
+                }
+                Some(Argument) => {
+                    let Some(call) = parameters::argument_call(ast, expr) else {
+                        return false;
+                    };
+                    if ast.function(call) == "IGNORE" {
+                        pending.push(call);
+                    } else if !matches!(ast.function(call), "ROW" | "SUMMARIZECOLUMNS")
+                        || !ast.projections(call).iter().any(|p| p.expression == expr)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(super) fn card_projection(&self, operand: Id) -> Option<Id> {
         let ast = &self.ast;
         let node = self.resolve_input(operand);

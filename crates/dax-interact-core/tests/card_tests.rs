@@ -120,6 +120,30 @@ EVALUATE CROSSJOIN(totals, comparisons)"#
 }
 
 #[test]
+fn syntax_only_card_filters_an_earlier_qualified_measure_at_its_definition() {
+    let query = r#"DEFINE VAR earlier = INT('Invoices'[Net sales EUR])
+EVALUATE CROSSJOIN(ROW("Before", earlier), ROW("Now", [Net sales EUR]))"#;
+    let result = run_rewrite(query, &account_request(), None);
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains("VAR earlier = CALCULATE(INT('Invoices'[Net sales EUR]), KEEPFILTERS("),
+        "{dax}"
+    );
+}
+
+#[test]
+fn qualified_card_local_keeps_interaction_outside_the_authored_reset() {
+    let calc = r#"CALCULATETABLE(VAR n = INT('Invoices'[Net sales EUR]) RETURN ROW("N", n), PeriodRows, REMOVEFILTERS('Account'))"#;
+    let query = format!("{PERIOD}\nEVALUATE CROSSJOIN({SUMMARY}, {calc})");
+    let result = run_rewrite(&query, &account_request(), None);
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.ends_with(&format!("CALCULATETABLE({calc}, KEEPFILTERS(__ix_f1)))")),
+        "{dax}"
+    );
+}
+
+#[test]
 fn an_external_table_consumer_cannot_be_treated_as_a_scalar_initializer() {
     let query = format!(
         r#"{PERIOD}
@@ -128,14 +152,21 @@ EVALUATE CROSSJOIN({SUMMARY}, CALCULATETABLE(
     VAR n = COUNTROWS(candidates)
     RETURN ROW("Sampled", n), PeriodRows))"#
     );
-    let result = run_rewrite(&query, &account_request(), Some(&schema_value()));
-    assert_eq!(result["status"], "refused");
-    assert!(result["dax"].is_null() && result["highlightDax"].is_null());
-    assert!(diagnostics(&result).iter().any(|d| {
-        d["code"] == "DAXR2004_AMBIGUOUS_FILTER_TARGET"
-            && d["message"].as_str().unwrap().contains("candidates")
-            && d["fixHint"].as_str().unwrap().contains("filterSlot")
-    }));
+    for consumer in [
+        "COUNTROWS(candidates)",
+        "TOCSV(candidates)",
+        "GEOMEANX(candidates, [Value])",
+    ] {
+        let query = query.replace("COUNTROWS(candidates)", consumer);
+        let result = run_rewrite(&query, &account_request(), Some(&schema_value()));
+        assert_eq!(result["status"], "refused", "{result}");
+        assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+        assert!(diagnostics(&result).iter().any(|d| {
+            d["code"] == "DAXR2004_AMBIGUOUS_FILTER_TARGET"
+                && d["message"].as_str().unwrap().contains("candidates")
+                && d["fixHint"].as_str().unwrap().contains("filterSlot")
+        }));
+    }
 }
 
 #[test]

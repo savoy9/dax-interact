@@ -1547,6 +1547,14 @@ impl Plan {
     }
 
     fn evaluates_in(&self, expr: Id, source: Option<Id>) -> bool {
+        // Qualified card values can be measures, including in a VAR evaluated
+        // before the card or inside an authored reset.
+        if self.model.schema.is_null()
+            && self.state.card_scalars.contains(&expr)
+            && self.nodes(expr).any(|n| self.ast.kind(n) == QualifiedName)
+        {
+            return true;
+        }
         self.evaluates_except(expr, false, |member| {
             let name = self.ast.name(member);
             (self.is_measure(name) || self.model.schema.is_null())
@@ -2340,9 +2348,7 @@ impl Plan {
                 self.ambiguous(expr);
                 return;
             }
-            if self.ast.kind(value) == TableConstructorExpression
-                || !parameters::scalar_compatible(self, expr)
-            {
+            if self.ast.kind(value) == TableConstructorExpression || !self.scalar_card_uses(v) {
                 self.state.ambiguous = true;
                 self.diagnostic(
                     "DAXR2004_AMBIGUOUS_FILTER_TARGET",
@@ -3457,7 +3463,10 @@ impl Plan {
         for p in self.ast.projections(c) {
             let expr = self.ast.without_ignore(p.expression);
             match self.ast.function(c) {
-                "ROW" => self.state.reset_scalars.push((expr, None)),
+                "ROW" => {
+                    self.state.card_scalars.insert(expr);
+                    self.state.reset_scalars.push((expr, None));
+                }
                 "ADDCOLUMNS" | "SELECTCOLUMNS" | "SUMMARIZE" => {
                     self.state
                         .reset_scalars
@@ -3491,6 +3500,9 @@ impl Plan {
                     continue;
                 }
                 let value = self.ast.unwrap(dep.expression);
+                if card && !self.is_table(value) && !self.only_filter_uses(dep) {
+                    self.state.card_scalars.insert(dep.expression);
+                }
                 if card_input.is_some_and(|input| input.contains(self.ast.span(dep.declaration)))
                     && self.variable_hint(dep).is_empty()
                 {
@@ -3517,9 +3529,6 @@ impl Plan {
                     self.visit(dep.expression, false, hint, false);
                     pairable = false;
                 } else {
-                    if card {
-                        self.state.card_scalars.insert(dep.expression);
-                    }
                     let reads = self.reads_filter_context(value);
                     let start = self.ast.span(dep.expression).start;
                     if outer_local {
