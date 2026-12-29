@@ -5,7 +5,8 @@ use dax_core::{
 };
 
 pub const AMBIGUOUS: &str = "DAXR2004_AMBIGUOUS_FILTER_TARGET";
-pub type Applications = IndexMap<Id, (Site, Vec<String>)>;
+// A CALCULATETABLE may need both an argument and an outer context wrapper.
+pub type Applications = IndexMap<(Id, bool), (Site, Vec<String>)>;
 
 pub(crate) struct Writer<'a, 'b> {
     pub plan: &'a Plan,
@@ -156,7 +157,6 @@ impl<'a, 'b> Writer<'a, 'b> {
             &plan.sites
         };
         let mut applications = Applications::new();
-        let mut outside_resets = Applications::new();
         for (filter, highlight) in filters
             .iter()
             .map(|f| (f, false))
@@ -223,6 +223,17 @@ impl<'a, 'b> Writer<'a, 'b> {
                 targets.retain(|s| !grain(s));
                 for target in &targets {
                     let s = ast.span(target.node);
+                    if let Some(&(top, _, _)) =
+                        plan.iterator_ranks.iter().find(|(top, eval, tables)| {
+                            s.contains(ast.span(*top)) && (*eval || unknown || reaches(tables))
+                        })
+                    {
+                        return Err(self.ambiguous_target(
+                            "Highlight could change the rows selected by TOPN inside the iterator.",
+                            Some(top),
+                            "Use a separate baseline-key VAR with explicit filters and ignore-filters; compute selected values outside TOPN.",
+                        ));
+                    }
                     if plan.shared_top_count_tables.iter().any(|g| g.contains(s)) {
                         return Err(self.ambiguous_target(
                             "Highlight would alter a table shared with the TOPN count.",
@@ -287,25 +298,48 @@ impl<'a, 'b> Writer<'a, 'b> {
                 if dynamic && t.kind == "ranking" && plan.output_ranks.contains_key(&start) {
                     continue;
                 }
-                if dynamic && let Some(owner) = plan.rank_only_owners.get(&start) {
-                    self.deferred.entry(*owner).or_default().push((
-                        t.clone(),
-                        p.clone(),
-                        applied.clone(),
-                    ));
-                    continue;
-                }
-                used = true;
+                let deferred = plan.rank_only_owners.get(&start).filter(|_| dynamic);
+                let mut place = |site: &Site, text: String| {
+                    if let Some(owner) = deferred {
+                        self.deferred.entry(owner.start).or_default().push((
+                            site.clone(),
+                            p.clone(),
+                            text,
+                        ));
+                        Ok(())
+                    } else {
+                        used = true;
+                        self.add(&mut applications, site, p, text)
+                    }
+                };
                 if resets.contains_key(&t.node) {
                     let mut outer = t.clone();
                     outer.kind = "table".into();
-                    self.add(&mut outside_resets, &outer, p, applied.clone())?;
+                    place(&outer, applied.clone())?;
+                    // Keep the remaining tuple correlated when an authored
+                    // filter inside the calculation could replace its fields.
+                    if fields.len() > 1 {
+                        let remaining = fields
+                            .iter()
+                            .filter(|f| {
+                                !plan
+                                    .placement_resets_for(std::slice::from_ref(*f), &ranks)
+                                    .contains_key(&t.node)
+                            })
+                            .map(field_dax)
+                            .collect::<Vec<_>>();
+                        if !remaining.is_empty() {
+                            place(
+                                t,
+                                filter
+                                    .apply(&format!("SUMMARIZE({expr}, {})", remaining.join(", "))),
+                            )?;
+                        }
+                    }
                     continue;
                 }
-                self.add(
-                    &mut applications,
+                place(
                     t,
-                    p,
                     if t.enumerated_key.is_some() {
                         expr.clone()
                     } else {
@@ -321,7 +355,6 @@ impl<'a, 'b> Writer<'a, 'b> {
             }
         }
         self.apply_filters(applications);
-        self.apply_filters(outside_resets);
         Ok(())
     }
 
@@ -354,7 +387,7 @@ impl<'a, 'b> Writer<'a, 'b> {
         {
             self.intersect_cluster(t.node, &f)?;
         }
-        apps.entry(t.node)
+        apps.entry((t.node, t.kind == "table"))
             .or_insert_with(|| (t.clone(), vec![]))
             .1
             .push(text);
@@ -363,7 +396,7 @@ impl<'a, 'b> Writer<'a, 'b> {
 
     pub fn apply_filters(&mut self, apps: Applications) {
         let ast = &self.plan.ast;
-        for (i, (site, args)) in apps {
+        for ((i, _), (site, args)) in apps {
             self.injected += 1;
             if let Some(t) = self.trace.as_deref_mut() {
                 t.place(&site);
@@ -378,6 +411,11 @@ impl<'a, 'b> Writer<'a, 'b> {
             }
             let text = args.join(", ");
             match site.kind.as_str() {
+                "enumeratedTable" => {
+                    let table = ast.text(ast.args(i)[0]);
+                    self.insert(s.start, format!("CALCULATETABLE({table}, "));
+                    self.insert(s.end, format!(", {text})"));
+                }
                 "SUMMARIZECOLUMNS" | "CALCULATETABLE" | "ADDMISSINGITEMS"
                     if ast.kind(i) == CallExpression =>
                 {
