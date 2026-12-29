@@ -3051,6 +3051,9 @@ impl Plan {
             }
             "CALCULATETABLE" => {
                 let mut resets = vec![];
+                if !forced {
+                    self.check_card_filters(e, &args[1..]);
+                }
                 for &filter in &args[1..] {
                     self.visit_table_dependencies(filter, true, false);
                     let modifier = self.ast.unwrap(filter);
@@ -3203,6 +3206,10 @@ impl Plan {
                 self.mark_grain(args[0], Some(e));
             }
             "SUMMARIZECOLUMNS" => {
+                if !forced && let Some(first) = args.iter().position(|&arg| self.ast.is_label(arg))
+                {
+                    self.check_card_filters(e, &args[..first]);
+                }
                 for &arg in &args {
                     if self.ast.is_label(arg) {
                         break;

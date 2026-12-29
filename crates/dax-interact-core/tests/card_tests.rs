@@ -140,6 +140,33 @@ EVALUATE CROSSJOIN(ROW("Before", {value}), ROW("Now", [Net sales EUR]))"#
 }
 
 #[test]
+fn earlier_scalar_programs_can_feed_nested_date_arithmetic() {
+    for (initializer, consumer) in [
+        ("INT([Net sales EUR] / 100)", "MOD(earlier, 100)"),
+        (
+            "EOMONTH(MAX('Trend Date'[Month Start]), -1)",
+            "YEAR(earlier)",
+        ),
+    ] {
+        let query = format!(
+            r#"DEFINE VAR earlier = {initializer}
+EVALUATE CROSSJOIN(ROW("Current", [Net sales EUR]), ROW("Period", {consumer}))"#
+        );
+        for model in [None, Some(&schema_value())] {
+            let result = run_rewrite(&query, &account_request(), model);
+            let dax = result["dax"].as_str().unwrap();
+            assert!(
+                dax.contains(&format!(
+                    "VAR earlier = CALCULATE({initializer}, KEEPFILTERS("
+                )),
+                "{dax}"
+            );
+            assert!(dax.contains(consumer));
+        }
+    }
+}
+
+#[test]
 fn earlier_card_context_reads_are_not_just_column_references() {
     for function in ["ISCROSSFILTERED", "SELECTEDVALUE"] {
         let value = format!("{function}('Invoices'[Customer Key])");
@@ -217,6 +244,8 @@ fn an_external_table_consumer_cannot_be_treated_as_a_scalar_initializer() {
         (summary, "COUNTROWS(candidates)"),
         (summary, "TOCSV(candidates)"),
         (summary, "GEOMEANX(candidates, [Value])"),
+        (summary, "COUNTROWS(WINDOW(1, ABS, 1, ABS, candidates))"),
+        ("'Account', 'Account'[Key]", "COUNTROWS(candidates)"),
         (
             "'Account', 'Account'[Key]",
             "MAXX(candidates, 'Account'[Key])",
@@ -237,6 +266,57 @@ EVALUATE CROSSJOIN({SUMMARY}, CALCULATETABLE(
                 && d["message"].as_str().unwrap().contains("candidates")
                 && d["fixHint"].as_str().unwrap().contains("filterSlot")
         }));
+    }
+}
+
+#[test]
+fn a_sibling_selection_cannot_recompute_a_card_filter_argument() {
+    let filter = "TREATAS({SELECTEDVALUE('Trend Date'[Year Month])}, 'Trend Date'[Year Month])";
+    for operand in [
+        format!(r#"SUMMARIZECOLUMNS({filter}, "Sales", [Net sales EUR])"#),
+        format!(r#"CALCULATETABLE(ROW("Sales", [Net sales EUR]), KEEPFILTERS({filter}))"#),
+    ] {
+        let query = format!(r#"EVALUATE CROSSJOIN(ROW("Other", [Invoiced EUR]), {operand})"#);
+        for model in [None, Some(&schema_value())] {
+            let result = run_rewrite(&query, &json!({"filters":[date_filter()]}), model);
+            assert_eq!(result["status"], "refused", "{result}");
+            assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+            assert!(diagnostics(&result).iter().any(|d| {
+                d["code"] == "DAXR2004_AMBIGUOUS_FILTER_TARGET"
+                    && span_slice(&query, &d["span"]).contains(filter)
+            }));
+        }
+    }
+}
+
+#[test]
+fn explicit_placement_on_a_non_card_operand_precedes_card_inference() {
+    for hint in ["ignore-filters", "filter-target"] {
+        let input = "VALUES('Account'[Key])";
+        let marked = format!("-- @dax-interact: {hint}\n");
+        for (prefix, operand) in [
+            (String::new(), format!("{marked}{input}")),
+            (
+                format!("DEFINE\n{marked}VAR keysSeen = {input}\n"),
+                "keysSeen".to_owned(),
+            ),
+        ] {
+            let query =
+                format!(r#"{prefix}EVALUATE CROSSJOIN(ROW("Sales", [Net sales EUR]), {operand})"#);
+            let result = success(&query, &account_request(), Some(&schema_value()));
+            assert_eq!(result["appliedStrategy"]["injectedSites"], 1, "{result}");
+            let dax = result["dax"].as_str().unwrap();
+            assert_eq!(
+                dax.contains(&format!("CALCULATETABLE({input},")),
+                hint == "filter-target",
+                "{dax}"
+            );
+            assert_eq!(
+                dax.contains("CALCULATETABLE(ROW("),
+                hint == "ignore-filters",
+                "{dax}"
+            );
+        }
     }
 }
 

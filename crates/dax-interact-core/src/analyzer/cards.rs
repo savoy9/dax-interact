@@ -14,13 +14,49 @@ impl Plan {
             })
     }
 
-    // Only needed for earlier VARs of unknown type, never for the scalar
-    // program inside a card. An arbitrary argument may take a table (e.g.
-    // SAMEPERIODLASTYEAR), so require a scalar position at every use.
+    // Follow scalar data flow, not the spelling of the arithmetic or formatting
+    // functions. A table or column input can instead produce a table (DATESYTD,
+    // for example), so it needs independent evidence from the consumer.
+    fn scalar_card_inputs(&self, expr: Id) -> bool {
+        let ast = &self.ast;
+        let mut pending = vec![expr];
+        let mut seen = HashSet::new();
+        while let Some(input) = pending.pop() {
+            let value = self.resolve_input(input);
+            if !seen.insert(value) {
+                continue;
+            }
+            match ast.kind(value) {
+                LiteralExpression
+                | BinaryExpression
+                | PrefixUnaryExpression
+                | MembershipExpression
+                | BracketedName => {}
+                QualifiedName
+                    if self
+                        .qualified(value)
+                        .is_some_and(|(t, m)| self.is_measure_in_table(t, m)) => {}
+                CallExpression if scalar_function(ast.function(value)) => {}
+                CallExpression
+                    if !table_function(ast.function(value)) && !ast.args(value).is_empty() =>
+                {
+                    pending.extend(ast.args(value));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(super) fn ambiguous_card_value(&self, expr: Id) -> bool {
         let ast = &self.ast;
         let value = self.resolve_input(expr);
+        let scalar_inputs = self.scalar_card_inputs(value);
         ast.kind(value) == TableConstructorExpression
+            || matches!(
+                ast.function(value),
+                "SAMPLE" | "TOPNSKIP" | "WINDOW" | "INDEX" | "OFFSET"
+            )
             || self.has_bound_use(expr, |usage| {
                 if self.card_column_argument(usage) || parameters::is_filter_argument(ast, usage) {
                     return true;
@@ -37,7 +73,7 @@ impl Plan {
                     }
                     "IGNORE" | "FORMAT" => false,
                     name if iterator_aggregate(name) => ast.args(call).first() == Some(&usage),
-                    name => !scalar_function(name),
+                    name => !scalar_inputs && !scalar_function(name),
                 }
             })
     }
@@ -74,6 +110,10 @@ impl Plan {
     pub(super) fn visit_cards(&mut self, args: &[Id]) {
         for &operand in args {
             let Some(projection) = self.card_projection(operand) else {
+                if self.has_hints && self.explicit_card_placement(operand) {
+                    self.visit(operand, false, "", false);
+                    continue;
+                }
                 self.state.ambiguous = true;
                 self.diagnostic(
                     "DAXR2004_AMBIGUOUS_FILTER_TARGET",
@@ -86,6 +126,54 @@ impl Plan {
             };
             self.visit(operand, false, "", false);
             self.mark_card_evaluation(operand, projection);
+        }
+    }
+
+    fn explicit_card_placement(&self, mut operand: Id) -> bool {
+        let ast = &self.ast;
+        let mut seen = HashSet::new();
+        while seen.insert(operand) {
+            let e = ast.unwrap(operand);
+            if !self.hint(operand).is_empty() || !self.hint(e).is_empty() {
+                return true;
+            }
+            if ast.kind(e) == VariableExpression
+                && let Some(ret) = ast.expr(e)
+            {
+                operand = ret;
+                continue;
+            }
+            let Some(v) = self.resolve_variable(e, true) else {
+                break;
+            };
+            if !self.variable_hint(v).is_empty() {
+                return true;
+            }
+            operand = v.expression;
+        }
+        false
+    }
+
+    // Sibling filters are evaluated before the incoming selection takes effect.
+    pub(super) fn check_card_filters(&mut self, call: Id, filters: &[Id]) {
+        for &filter in filters {
+            let name = self.ast.function(self.ast.unwrap(filter));
+            if filter_modifier(name) && name != "KEEPFILTERS" {
+                continue;
+            }
+            if (self.reads(filter) || self.evaluates(filter))
+                && self.card_projection(call).is_some()
+            {
+                self.state.ambiguous = true;
+                self.diagnostic(
+                    "DAXR2004_AMBIGUOUS_FILTER_TARGET",
+                    "A card filter reads context before the incoming selection is applied.",
+                    "Use a static period or bind a filterSlot where the filter is evaluated.",
+                    filter,
+                    "warning",
+                );
+                return;
+            }
         }
     }
 
