@@ -168,6 +168,24 @@ test("an invalid numeric replacement for text cannot erase an independent mismat
   assert.equal(report.getCounterexample("highlighted").reference.row[1], "x");
 });
 
+test("grouping helpers, pairs and sort aliases cannot claim each other's final positions", () => {
+  const observed = structuredClone(paired);
+  observed.connectorMapping = "ordinal";
+  observed.table.columns.unshift({ name: "Group", type: "wholeNumber" });
+  observed.table.columns.push({ name: "Sort", type: "wholeNumber" });
+  observed.table.rows.forEach(row => { row.unshift(1); row.push(2); });
+  observed.addedOutputColumns.forEach(c => c.ordinal++);
+  observed.addedOutputColumns.unshift({ role: "sortHelper", table: "T", name: "Group", ordinal: 0 });
+  observed.addedOutputColumns.push({ role: "sortHelper", name: "Sort", ordinal: 7 });
+  assert.equal(compareHighlightOutputs(contract, observed, observed).status, "match");
+  for (const [index, position] of [[0, 2], [3, 2], [2, 7]]) {
+    const invalid = structuredClone(observed);
+    if (position === 7) invalid.addedOutputColumns[3].ordinal = 6;
+    invalid.addedOutputColumns[index].ordinal = position;
+    assert.deepEqual(highlightEvidence(contract, invalid), { issue: "missingPairs" });
+  }
+});
+
 test("malformed observations are inconclusive; invalid author selections still throw", () => {
   const sparse = structuredClone(dual);
   delete sparse.highlightTable.rows[0][0];

@@ -71,21 +71,27 @@ function validAdditions(added: HighlightObservation["addedOutputColumns"], width
   const positions = new Set<number>();
   const aliases = new Set<string>();
   const prepared = new Set(analysis.outputColumns.map(c => identifierKey(c.name)));
-  const firstAppend = width - added.length + added.filter(c => c?.role === "sortHelper" && c.table !== undefined).length;
+  // Core inserts grouping helpers before the prepared columns, then appends
+  // highlight pairs followed by unqualified sort aliases (not connector order).
+  const leading = added.filter(c => c?.role === "sortHelper" && c.table !== undefined).length;
+  const firstPair = width - added.length + leading;
+  const firstSortAlias = firstPair + added.filter(c => c?.role === "highlight").length;
   for (const column of added) {
     if (typeof column?.name !== "string" || !column.name.trim()) return false;
-    if (column.table !== undefined && typeof column.table !== "string") return false;
+    if (column.table !== undefined && (typeof column.table !== "string" || !column.table.trim())) return false;
     const name = identifierKey(column.name);
     if (column.role === "highlight") {
       if (typeof column.baseline?.name !== "string" || !column.baseline.name.trim()) return false;
-      if (prepared.has(name) || aliases.has(name)) return false;
+      if (column.table !== undefined || prepared.has(name) || aliases.has(name)) return false;
       aliases.add(name);
     } else if (column.role !== "sortHelper" ||
         (column.dataType !== undefined && typeof column.dataType !== "string")) return false;
     const { ordinal } = column;
     if (ordinal === null) continue;
     if (!Number.isInteger(ordinal) || ordinal < 0 || ordinal >= width || positions.has(ordinal)) return false;
-    if (column.role === "highlight" && ordinal < firstAppend) return false;
+    if (column.role === "highlight") {
+      if (ordinal < firstPair || ordinal >= firstSortAlias) return false;
+    } else if (column.table !== undefined ? ordinal >= leading : ordinal < firstSortAlias) return false;
     positions.add(ordinal);
   }
   return !added.some(c => c.role === "sortHelper" && aliases.has(identifierKey(c.name)));
