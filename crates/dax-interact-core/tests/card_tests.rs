@@ -140,6 +140,51 @@ EVALUATE CROSSJOIN(ROW("Before", {value}), ROW("Now", [Net sales EUR]))"#
 }
 
 #[test]
+fn earlier_card_context_reads_are_not_just_column_references() {
+    for function in ["ISCROSSFILTERED", "SELECTEDVALUE"] {
+        let value = format!("{function}('Invoices'[Customer Key])");
+        let query = format!(
+            r#"DEFINE VAR earlier = {value}
+EVALUATE CROSSJOIN(ROW("Now", {value}), ROW("Before", earlier))"#
+        );
+        let result = run_rewrite(&query, &account_request(), None);
+        let dax = result["dax"].as_str().unwrap();
+        assert!(
+            dax.contains(&format!("VAR earlier = CALCULATE({value}, KEEPFILTERS(")),
+            "{dax}"
+        );
+    }
+}
+
+#[test]
+fn ambiguous_time_intelligence_inputs_never_receive_scalar_wrappers() {
+    let day = "'Trend Date'[Month Start]";
+    for (dates, shifted) in [
+        (format!("DATESYTD({day})"), "DATEADD(earlier, -1, YEAR)"),
+        (
+            format!("DATESBETWEEN({day}, MIN({day}), MAX({day}))"),
+            "SAMEPERIODLASTYEAR(earlier)",
+        ),
+    ] {
+        let query = format!(
+            r#"DEFINE VAR earlier = {dates}
+EVALUATE CROSSJOIN(ROW("Now", [Net sales EUR]),
+    ROW("Before", CALCULATE([Net sales EUR], {shifted})))"#
+        );
+        for model in [None, Some(&schema_value())] {
+            let result = run_rewrite(&query, &account_request(), model);
+            assert_eq!(result["status"], "refused", "{result}");
+            assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+            assert!(
+                diagnostics(&result)
+                    .iter()
+                    .any(|d| d["code"] == "DAXR2004_AMBIGUOUS_FILTER_TARGET")
+            );
+        }
+    }
+}
+
+#[test]
 fn syntax_only_card_filters_a_materialized_row_with_a_qualified_measure() {
     let query = r#"DEFINE VAR earlier = ROW("Val", 'Invoices'[Net sales EUR])
 EVALUATE CROSSJOIN(ROW("Before", MAXX(earlier, [Val])), ROW("Now", [Net sales EUR]))"#;

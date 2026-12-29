@@ -1552,8 +1552,9 @@ impl Plan {
         if self.model.schema.is_null()
             && self.state.card_scalars.contains(&expr)
             && self.nodes(expr).any(|n| {
-                self.ast.kind(n) == QualifiedName
-                    && !self.card_column_argument(self.consumer_expression(n))
+                context_function(self.ast.function(n))
+                    || self.ast.kind(n) == QualifiedName
+                        && !self.card_column_argument(self.consumer_expression(n))
             })
         {
             return true;

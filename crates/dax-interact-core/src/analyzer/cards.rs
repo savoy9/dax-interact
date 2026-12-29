@@ -14,21 +14,31 @@ impl Plan {
             })
     }
 
-    // Check both ends of a materialization. A scalar consumer can coerce a
-    // single-cell table, but that does not make its producer a scalar.
+    // Only needed for earlier VARs of unknown type, never for the scalar
+    // program inside a card. An arbitrary argument may take a table (e.g.
+    // SAMEPERIODLASTYEAR), so require a scalar position at every use.
     pub(super) fn ambiguous_card_value(&self, expr: Id) -> bool {
         let ast = &self.ast;
         let value = self.resolve_input(expr);
         ast.kind(value) == TableConstructorExpression
-            || matches!(ast.function(value), "SAMPLE" | "TOPNSKIP")
             || self.has_bound_use(expr, |usage| {
-                self.card_column_argument(usage)
-                    || parameters::is_filter_argument(ast, usage)
-                    || parameters::argument_call(ast, usage).is_some_and(|call| {
-                        let name = ast.function(call);
-                        (iterator_aggregate(name) || matches!(name, "TOCSV" | "TOJSON"))
-                            && ast.args(call).first() == Some(&usage)
-                    })
+                if self.card_column_argument(usage) || parameters::is_filter_argument(ast, usage) {
+                    return true;
+                }
+                let Some(call) = parameters::argument_call(ast, usage) else {
+                    return !matches!(
+                        self.parent_kind(usage),
+                        Some(BinaryExpression | PrefixUnaryExpression | MembershipExpression)
+                    );
+                };
+                match ast.function(call) {
+                    "ROW" | "SUMMARIZECOLUMNS" => {
+                        !ast.projections(call).iter().any(|p| p.expression == usage)
+                    }
+                    "IGNORE" | "FORMAT" => false,
+                    name if iterator_aggregate(name) => ast.args(call).first() == Some(&usage),
+                    name => !scalar_function(name),
+                }
             })
     }
 
