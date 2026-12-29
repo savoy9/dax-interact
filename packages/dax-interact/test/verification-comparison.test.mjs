@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { assessMeaningfulness } from "dax-interact/verification";
+import { assessMeaningfulness, mapQueryResults } from "dax-interact/verification";
 import { compareLogicalOutputs, compareScenario } from "dax-interact/verification/comparison";
 
 const id = { name: "id", type: "text" }, value = { name: "value", type: "decimalNumber" };
@@ -149,17 +149,43 @@ test("coverage, assertions, execution and mapping completeness cannot masquerade
   assert.equal(scenario({ candidate: { ...reference, complete: false } }).status, "inconclusive");
 });
 
-test("scenario summaries count declared exclusions without disclosing physical data or free text", () => {
+test("split and fused results compare by named output, including actual exclusion and unmapped evidence", () => {
   const coverage = { id: "baseline", status: "covered" };
-  const reference = { scenarioId: coverage.id, outputs: { sales: series("text", "private row") },
-    complete: true, accounting: [] };
-  const source = { requestId: "private request", resultSet: "private set", reason: "private reason" };
-  const candidate = { ...reference, accounting: [
-    { ...source, kind: "excludedColumn", column: 2 }, { ...source, kind: "excludedRow", row: 1 },
-    { requestId: source.requestId, resultSet: source.resultSet, kind: "discriminator", column: 0 },
-  ] };
-  const report = compareScenario({ coverage, reference, candidate });
+  const plan = requests => ({ version: 1, scenarioId: coverage.id, requests });
+  const columns = [{ from: "id" }, { from: "value" }];
+  const parts = [["sales", "private A", 5], ["sales", "private B", 2], ["margin", "private A", null]];
+  const reference = mapQueryResults(plan(parts.map(([output, key], i) => ({
+    id: String(i), dax: `EVALUATE ROW("id", "${key}", "value", [${output}])`,
+    resultSets: [{ id: "main", mappings: [{ output, columns }] }],
+  }))), parts.map(([, key, amount], i) => ({
+    requestId: String(i), resultSet: "main", table: table([[key, amount]]),
+  })));
+  const fused = plan([{
+    id: "private request", dax: "EVALUATE UNION(SalesDetails, MarginDetails, RetiredDetails)",
+    resultSets: [{
+      id: "main", mappings: ["sales", "margin"].map(output => ({
+        output, where: { column: "kpi", equals: output }, columns: [...columns].reverse(),
+      })),
+      excludeColumns: [{ column: "sort", reason: "private reason" }],
+      excludeRows: [{ where: { column: "kpi", equals: "retired" }, reason: "private reason" }],
+    }],
+  }]);
+  function run(rows) {
+    const mapped = mapQueryResults(fused, [{
+      requestId: "private request", resultSet: "main",
+      table: table(rows.map((row, i) => [...row, i]), [{ name: "kpi", type: "text" }, id, value,
+        { name: "sort", type: "wholeNumber" }]),
+    }]);
+    const candidate = { ...mapped, status: "captured", elapsedMs: 123, queryCount: 1 };
+    return compareScenario({ coverage, reference, candidate });
+  }
+  const report = run([...parts].reverse().concat([["retired", "private C", 7]]));
   assert.equal(report.status, "match");
   assert.deepEqual(report.exclusions, { reference: { rows: 0, columns: 0 }, candidate: { rows: 1, columns: 1 } });
   assert.doesNotMatch(JSON.stringify(report), /private/);
+  assert.equal(run([...parts, ["unexpected", "private D", 3]]).reason, "incompleteMapping");
+  const changed = run([parts[0], parts[1], ["margin", "private A", 0]]);
+  assert.equal(changed.status, "different");
+  assert.equal(changed.comparison.outputs.sales.status, "match");
+  assert.equal(changed.comparison.outputs.margin.status, "different");
 });
