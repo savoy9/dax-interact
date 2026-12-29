@@ -1549,6 +1549,18 @@ impl Plan {
             let name = self.ast.name(member);
             (self.is_measure(name) || self.model.schema.is_null())
                 && !source.is_some_and(|table| self.has_alias(table, name, &mut HashSet::new()))
+                && !self
+                    .ast
+                    .ancestors(member)
+                    .into_iter()
+                    .take_while(|&a| self.ast.span(expr).contains(self.ast.span(a)))
+                    .any(|call| {
+                        iterator_aggregate(self.ast.function(call))
+                            && self.iterator_input(call, member).is_some_and(|(table, _)| {
+                                self.literal_table(table)
+                                    && self.has_alias(table, name, &mut HashSet::new())
+                            })
+                    })
                 && !self.ast.ancestors(expr).into_iter().any(|call| {
                     matches!(self.ast.function(call), "GENERATE" | "GENERATEALL")
                         && matches!(self.ast.args(call)[..], [outer, inner]
@@ -1556,6 +1568,12 @@ impl Plan {
                             && self.has_alias(outer, name, &mut HashSet::new()))
                 })
         })
+    }
+
+    fn literal_table(&self, table: Id) -> bool {
+        let input = self.resolve_input(table);
+        self.ast.kind(input) == TableConstructorExpression
+            || self.ast.function(input) == "DATATABLE"
     }
 
     fn in_output_rank(&self, n: Id) -> bool {
@@ -1583,13 +1601,11 @@ impl Plan {
                     "MIN" | "MAX" => self.ast.argument_slot_count(n) == 1,
                     // A constructor supplies its own rows. Its expressions are
                     // visited separately, so measures inside it still count.
-                    name if name == "COUNTROWS" || iterator_aggregate(name) => {
-                        !self.ast.args(n).first().is_some_and(|&arg| {
-                            let input = self.resolve_input(arg);
-                            self.ast.kind(input) == TableConstructorExpression
-                                || self.ast.function(input) == "DATATABLE"
-                        })
-                    }
+                    name if name == "COUNTROWS" || iterator_aggregate(name) => !self
+                        .ast
+                        .args(n)
+                        .first()
+                        .is_some_and(|&arg| self.literal_table(arg)),
                     name => name == "CALCULATE" || aggregate(name),
                 },
                 _ => false,
@@ -1761,6 +1777,11 @@ impl Plan {
             && self.nodes(expr).any(|n| {
                 self.ast.is_unqualified_member(n) && names.contains(&key(self.ast.name(n)))
             })
+    }
+
+    fn reads_computed_column(&mut self, expression: Id, input: Id) -> bool {
+        let names = self.computed_columns(input, &mut HashMap::new());
+        self.references(expression, &names)
     }
 
     fn computed_columns(
@@ -2103,17 +2124,18 @@ impl Plan {
         // CALCULATE inside an iterator would transition the current row.
         // Inline sites (including late-registered locals) inherit the iterator's
         // context; VARs materialized outside it still need their own sites.
-        if !self.state.iterator_scopes.is_empty() {
-            for reset in &mut self.placement_resets {
-                reset.scoped |= self
+        for reset in &mut self.placement_resets {
+            reset.scoped |= self.state.materialized_inputs.contains(&reset.call)
+                || self
                     .ast
                     .ancestors(reset.call)
                     .iter()
                     .any(|a| self.state.iterator_scopes.contains(a));
-            }
+        }
+        if !self.state.iterator_scopes.is_empty() {
             self.sites.retain(|site| {
-                // Grouping filters (including NONVISUAL) go in the summary itself.
-                site.kind == "SUMMARIZECOLUMNS"
+                // Grouping and ALL enumerations need their own selection.
+                matches!(site.kind.as_str(), "SUMMARIZECOLUMNS" | "enumeratedTable")
                     || !self
                         .ast
                         .ancestors(site.node)
@@ -2708,6 +2730,38 @@ impl Plan {
 }
 
 impl Plan {
+    fn register_iterator_rank(&mut self, top: Id) {
+        let args = self.ast.args(top);
+        let [count, table, ranks @ ..] = args.as_slice() else {
+            return;
+        };
+        let computed = self.computed_columns(*table, &mut HashMap::new());
+        let mut evaluates = self.evaluates(*count)
+            || self.reads(*count)
+            || ranks.iter().step_by(2).any(|&r| {
+                self.rank_evaluates(r, top) || self.reads(r) || self.references(r, &computed)
+            });
+        // Projections only affect membership when a rank or predicate uses them.
+        let mut rows = self.ast.unwrap(*table);
+        loop {
+            let inputs = self.ast.args(rows);
+            match (self.ast.function(rows), inputs.as_slice()) {
+                ("ADDCOLUMNS" | "SELECTCOLUMNS", [input, ..]) => rows = self.ast.unwrap(*input),
+                ("FILTER", [input, predicate]) => {
+                    evaluates |= self.evaluates_in(*predicate, Some(*input))
+                        || self.reads(*predicate)
+                        || self.reads_computed_column(*predicate, *input);
+                    rows = self.ast.unwrap(*input);
+                }
+                _ => break,
+            }
+        }
+        evaluates |=
+            self.evaluates(rows) || self.ast.args(rows).into_iter().any(|arg| self.reads(arg));
+        self.iterator_ranks
+            .push((top, evaluates, self.tables(rows)));
+    }
+
     fn omitted(&self, call: Id) -> bool {
         self.ast.has_omitted_argument(call)
     }
@@ -2809,19 +2863,7 @@ impl Plan {
                     .iter()
                     .any(|&a| matches!(self.ast.function(a), "GENERATE" | "GENERATEALL"))
                 {
-                    let computed = self.computed_columns(args[1], &mut HashMap::new());
-                    let evaluates = args.iter().skip(2).step_by(2).any(|&r| {
-                        self.rank_evaluates(r, e) || self.reads(r) || self.references(r, &computed)
-                    });
-                    // Scalar extensions need not affect membership. Only
-                    // consider them above when the ranking reads their aliases.
-                    let mut rows = self.ast.unwrap(args[1]);
-                    while matches!(self.ast.function(rows), "ADDCOLUMNS" | "SELECTCOLUMNS")
-                        && let Some(&input) = self.ast.args(rows).first()
-                    {
-                        rows = self.ast.unwrap(input);
-                    }
-                    self.iterator_ranks.push((e, evaluates, self.tables(rows)));
+                    self.register_iterator_rank(e);
                 }
                 self.mark_grain(args[1], Some(e));
                 self.visit(args[1], output, hint, track_top);
@@ -2839,7 +2881,22 @@ impl Plan {
                 }
                 return;
             }
-            "GENERATE" | "GENERATEALL" if args.len() == 2 && !forced => {
+            "GENERATE" | "GENERATEALL" if forced => {
+                // An explicit target controls placement, not highlight safety.
+                for node in self.ast.descendants(e) {
+                    if self.ast.function(node) == "TOPN"
+                        && !self
+                            .ast
+                            .ancestors(node)
+                            .into_iter()
+                            .take_while(|&a| a != e)
+                            .any(|a| self.ast.function(a) == "ROW")
+                    {
+                        self.register_iterator_rank(node);
+                    }
+                }
+            }
+            "GENERATE" | "GENERATEALL" if args.len() == 2 => {
                 // A counted iterator is a scalar dependency, not a new row
                 // consumer of a previously declared grouping calculation.
                 let count_only = self.counted_only(e);
@@ -2993,13 +3050,12 @@ impl Plan {
                     self.output.get_or_insert(e);
                 }
                 if !resets.is_empty() {
-                    let scoped = materialized
-                        || !self.state.materialized_inputs.is_empty()
-                            && self.active_dependencies(inner).iter().any(|v| {
-                                let source = self.resolve_input(v.expression);
-                                self.ast.function(source) == "FILTER"
-                                    && self.state.materialized_inputs.contains(&source)
-                            });
+                    let scoped = !self.state.materialized_inputs.is_empty()
+                        && self.active_dependencies(inner).iter().any(|v| {
+                            let source = self.resolve_input(v.expression);
+                            self.ast.function(source) == "FILTER"
+                                && self.state.materialized_inputs.contains(&source)
+                        });
                     self.placement_resets
                         .extend(resets.into_iter().map(|modifier| PlacementReset {
                             call: e,
@@ -3045,7 +3101,7 @@ impl Plan {
                     && let Some(site) = self.projected_enumeration(input, false) =>
             {
                 // Narrow the keys, not the filter context of the per-key calculations.
-                let alias = self.ast.name(self.ast.args(input)[1]);
+                let aliases = self.ast.projections(input);
                 let extensions = self.ast.projections(e);
                 if extensions.is_empty()
                     || extensions.len() * 2 + 1 != args.len()
@@ -3054,7 +3110,7 @@ impl Plan {
                         self.ast.total_var_uses(v.declaration) != 1 && self.is_table(v.expression)
                     })
                     || extensions.iter().any(|p| {
-                        eq(alias, &p.alias)
+                        aliases.iter().any(|a| eq(&a.alias, &p.alias))
                             || self.dependencies(p.expression, true).iter().any(|v| {
                                 !contains(self.ast.span(p.expression), self.ast.span(v.declaration))
                             })
@@ -3221,12 +3277,19 @@ impl Plan {
                 self.visit_table_dependencies(p, true, true);
                 self.state.reset_scalars.push((p, Some(*table)));
                 // The consumer's context cannot reach a predicate evaluated in a VAR.
-                if materialized && (self.evaluates(p) || self.reads(p)) {
-                    if !self.counted_only(value) {
+                if materialized {
+                    let direct = self.evaluates(p) || self.reads(p);
+                    if !self.counted_only(value)
+                        && (direct || self.reads_computed_column(p, *table))
+                    {
                         self.grain_table_spans.insert(self.ast.span(value));
+                        let inputs = self.active_dependencies(*table);
+                        self.state.direct_grain_tables.extend(inputs);
                     }
-                    self.sites
-                        .push(Site::new(value, "FILTER", true, vec![], false));
+                    if direct {
+                        self.sites
+                            .push(Site::new(value, "FILTER", true, vec![], false));
+                    }
                 }
             }
             return;
@@ -3445,15 +3508,21 @@ impl Plan {
         let [filter, keys @ ..] = args.as_slice() else {
             return None;
         };
-        if keys.is_empty()
-            || self.ast.function(*filter) != "FILTER"
-            || !self.hint(*filter).is_empty()
+        if !self.hint(*filter).is_empty() {
+            return None;
+        }
+        let filter = self.ast.unwrap(*filter);
+        if keys.is_empty() || self.ast.function(filter) != "FILTER" || !self.hint(filter).is_empty()
         {
             return None;
         }
-        let [all, predicate] = self.ast.args(*filter)[..] else {
+        let [all, predicate] = self.ast.args(filter)[..] else {
             return None;
         };
+        if !self.hint(all).is_empty() {
+            return None;
+        }
+        let all = self.ast.unwrap(all);
         if self.ast.function(all) != "ALL"
             || !self.hint(all).is_empty()
             || self.evaluates(predicate)
@@ -3471,7 +3540,10 @@ impl Plan {
         }
         let table = self.ast.name(source);
         keys.iter()
-            .all(|&k| self.qualified(k).is_some_and(|(t, _)| eq(t, table)))
+            .all(|&k| {
+                self.qualified(self.ast.unwrap(k))
+                    .is_some_and(|(t, _)| eq(t, table))
+            })
             .then(|| Site::new(all, "enumeratedTable", false, vec![table.to_owned()], false))
     }
 
@@ -3480,18 +3552,19 @@ impl Plan {
             return None;
         }
         let args = self.ast.args(projection);
-        let [filter, label, column, ref rest @ ..] = args[..] else {
+        let [filter, _, column, ..] = args[..] else {
             return None;
         };
+        let column = self.ast.unwrap(column);
         let bound_input = self.ast.kind(self.ast.unwrap(filter)) == IdentifierName;
-        if !rest.is_empty()
-            && (!bound_input
-                || rest.len() % 2 != 0
-                || rest.as_chunks::<2>().0.iter().any(|p| {
-                    !self.ast.is_label(p[0])
-                        || self.is_measure(self.ast.name(p[0]))
-                        || !self.same_column(column, p[1])
-                }))
+        let (pairs, remainder) = args[1..].as_chunks::<2>();
+        if !remainder.is_empty()
+            || (!bound_input && pairs.len() > 1)
+            || pairs.iter().any(|p| !self.ast.is_label(p[0]))
+            || pairs
+                .iter()
+                .skip(1)
+                .any(|p| !self.same_column(column, self.ast.unwrap(p[1])))
         {
             return None;
         }
@@ -3513,8 +3586,7 @@ impl Plan {
             }
         };
         let filter = resolve(filter);
-        if !self.ast.is_label(label)
-            || self.ast.function(filter) != "FILTER"
+        if self.ast.function(filter) != "FILTER"
             || self.omitted(filter)
             || !self.hint(filter).is_empty()
         {
@@ -3527,7 +3599,7 @@ impl Plan {
         if self.ast.function(all) != "ALL" || self.omitted(all) || !self.hint(all).is_empty() {
             return None;
         }
-        if self.is_measure(self.ast.name(label)) {
+        if pairs.iter().any(|p| self.is_measure(self.ast.name(p[0]))) {
             self.ambiguous(projection);
             return None;
         }

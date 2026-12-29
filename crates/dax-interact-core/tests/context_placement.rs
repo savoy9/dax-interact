@@ -80,13 +80,47 @@ fn bound_predicate_preserves_highlight_grain() {
 }
 
 #[test]
+fn highlighted_predicate_keeps_its_projected_input() {
+    let grain =
+        r#"FILTER(ADDCOLUMNS(VALUES('Trend Date'[Month Start]), "S", [Net sales EUR]), [S] > 100)"#;
+    let q = format!(r#"EVALUATE VAR g = {grain} RETURN ADDCOLUMNS(g, "Sales", [Net sales EUR])"#);
+    let request = json!({"highlightMode":"dualQuery","highlights":account_filters(),"highlightOutputs":[{"name":"Sales"}]});
+    let result = success(&q, &request, None);
+    let dax = result["highlightDax"].as_str().unwrap();
+    assert!(
+        dax.contains(grain) && dax.contains("RETURN CALCULATETABLE(ADDCOLUMNS(g,"),
+        "{dax}"
+    );
+    assert!(filtered(&q, &account_request()).contains("FILTER(CALCULATETABLE(ADDCOLUMNS("));
+    let bound = r#"EVALUATE VAR t = ADDCOLUMNS(VALUES('Trend Date'[Month Start]), "S", [Net sales EUR]) VAR g = FILTER(t, [S] > 100) RETURN ADDCOLUMNS(g, "Sales", [Net sales EUR])"#;
+    let result = success(bound, &request, None);
+    let dax = result["highlightDax"].as_str().unwrap();
+    assert!(
+        dax.contains("VAR t = ADDCOLUMNS(") && dax.contains("RETURN CALCULATETABLE(ADDCOLUMNS(g,"),
+        "{dax}"
+    );
+}
+
+#[test]
 fn bound_all_intersects_before_projecting_multiple_columns() {
     let q = r#"EVALUATE VAR g = FILTER(ALL('Account'[Key]), 'Account'[Key] > 0) RETURN SELECTCOLUMNS(g, "K", 'Account'[Key], "Copy", 'Account'[Key])"#;
-    let dax = filtered(
-        q,
-        &json!({"filters":[{"kind":"set","column":{"table":"Account","column":"Key"},"values":[1]}]}),
-    );
+    let request = json!({"filters":[{"kind":"set","column":{"table":"Account","column":"Key"},"values":[1]}]});
+    let dax = filtered(q, &request);
     assert!(dax.contains("INTERSECT(ALL('Account'[Key]),"), "{dax}");
+    let wrapped = q.replace("\"Copy\", 'Account'[Key]", "\"Copy\", ('Account'[Key])");
+    assert!(filtered(&wrapped, &request).contains("INTERSECT(ALL('Account'[Key]),"));
+}
+
+#[test]
+fn enumerated_aliases_cannot_collide_with_extensions() {
+    let q = r#"EVALUATE VAR g = FILTER(ALL('Account'[Key]), 'Account'[Key] > 0) RETURN ADDCOLUMNS(SELECTCOLUMNS(g, "K", 'Account'[Key], "Copy", 'Account'[Key]), "copy", 1)"#;
+    let request = json!({"filters":[{"kind":"set","column":{"table":"Account","column":"Key"},"values":[1]}]});
+    let result = run_rewrite(q, &request, Some(&schema_value()));
+    assert!(
+        has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET") && result["dax"].is_null(),
+        "{result}"
+    );
+    assert!(filtered(&q.replace("\"copy\"", "\"Other\""), &request).contains("INTERSECT(ALL("));
 }
 
 #[test]
@@ -198,7 +232,41 @@ fn earlier_topn_consumer_does_not_hide_iterator_input() {
             dax.contains("VAR keysG = CALCULATETABLE(SELECTCOLUMNS("),
             "{dax}"
         );
+        for count in ["5", "5 + 0 * COUNTROWS(k)"] {
+            let q = format!(
+                r#"EVALUATE VAR k = CALCULATETABLE(VALUES('Account'[Key]), REMOVEFILTERS('Account')) RETURN TOPN({count}, {op}(k, ROW("N", 1)), 'Account'[Key], ASC)"#
+            );
+            let dax = filtered(&q, &account_request());
+            assert!(
+                dax.contains("REMOVEFILTERS('Account')), KEEPFILTERS("),
+                "{dax}"
+            );
+        }
     }
+}
+
+#[test]
+fn inline_rank_guards_cover_candidate_dependencies_and_forced_scopes() {
+    let request = json!({"highlightMode":"highlightOnly","highlights":account_filters(),"highlightOutputs":[{"name":"Sales"}]});
+    for left in [
+        "TOPN(1, FILTER(VALUES('Trend Date'[Month Start]), [Net sales EUR] > 100), 'Trend Date'[Month Start], ASC)",
+        "TOPN(1, GENERATESERIES(1, [Invoice line count]), [Value], DESC)",
+        "TOPN(1, VALUES('Trend Date'[Month Start]), [Net sales EUR], DESC)",
+    ] {
+        for hint in ["-- @dax-interact: filter-target\n", ""] {
+            let q = format!("EVALUATE\n{hint}GENERATE({left}, ROW(\"Sales\", [Net sales EUR]))");
+            let result = run_rewrite(&q, &request, Some(&schema_value()));
+            assert!(
+                has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET") && result["dax"].is_null(),
+                "{q}: {result}"
+            );
+            assert!(filtered(&q, &account_request()).contains("CALCULATETABLE(GENERATE("));
+        }
+    }
+    let q = r#"EVALUATE GENERATE(TOPN(1, FILTER(VALUES('Trend Date'[Month Start]), 'Trend Date'[Month Start] > DATE(2025,1,1)), 'Trend Date'[Month Start], ASC), ROW("Sales", [Net sales EUR]))"#;
+    success(q, &request, None);
+    let scalar = "EVALUATE\n-- @dax-interact: filter-target\nGENERATE(VALUES('Trend Date'[Month Start]), ROW(\"Sales\", COUNTROWS(TOPN(1, VALUES('Account'[Key]), [Net sales EUR], DESC))))";
+    success(scalar, &request, None);
 }
 
 #[test]
@@ -263,6 +331,23 @@ fn window_grain_intersects_the_selected_month() {
         "{dax}"
     );
     assert!(filtered(q, &account_request()).contains("FILTER(ALL('Trend Date'),"));
+    let window = q
+        .split_once("g = ")
+        .unwrap()
+        .1
+        .split_once(" RETURN")
+        .unwrap()
+        .0;
+    for query in [
+        q.replace("ALL('Trend Date')", "(ALL('Trend Date'))"),
+        format!(r#"EVALUATE GENERATE({window}, ROW("Sales", [Net sales EUR]))"#),
+    ] {
+        let dax = filtered(&query, &json!({"filters":[date_filter()]}));
+        assert!(
+            dax.contains("CALCULATETABLE('Trend Date', ALL('Trend Date'), KEEPFILTERS("),
+            "{dax}"
+        );
+    }
 }
 
 #[test]
@@ -305,6 +390,20 @@ fn literal_count_keeps_grouping() {
 fn literal_iterator_keeps_grouping() {
     for binding in ["VAR n = SUMX({1,2}, 1)", "VAR t = {1,2} VAR n = SUMX(t, 1)"] {
         let dax = grouped(binding);
+        assert!(
+            dax.contains("SUMMARIZECOLUMNS('Account'[Key], KEEPFILTERS("),
+            "{dax}"
+        );
+    }
+    for expr in [
+        "SUMX({1,2}, [Value])",
+        "SUMX(DATATABLE(\"K\", INTEGER, {{1},{2}}), [K])",
+    ] {
+        let q = format!(
+            "EVALUATE CALCULATETABLE(VAR n = {expr} RETURN SUMMARIZECOLUMNS('Account'[Key], \"N\", n), REMOVEFILTERS('Account'))"
+        );
+        let result = run_rewrite(&q, &account_request(), None);
+        let dax = result["dax"].as_str().unwrap();
         assert!(
             dax.contains("SUMMARIZECOLUMNS('Account'[Key], KEEPFILTERS("),
             "{dax}"
