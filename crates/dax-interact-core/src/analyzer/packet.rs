@@ -52,13 +52,15 @@ impl Plan {
             }
         }
         self.ranked_packet = !self.tops.is_empty();
-        if self.model.schema.is_null() {
-            for site in &mut self.sites {
-                if matches!(site.kind.as_str(), "SUMMARIZECOLUMNS" | "ROW")
-                    && !self.ast.projections(site.node).is_empty()
-                {
-                    site.evaluates = true;
-                }
+        // One branch's measure must not hide a sibling that only reads the
+        // filter context (e.g. a SELECTEDVALUE caption without a grouping key).
+        for i in 0..self.sites.len() {
+            let site = &self.sites[i];
+            if !site.evaluates && matches!(site.kind.as_str(), "SUMMARIZECOLUMNS" | "ROW") {
+                let columns = self.ast.projections(site.node);
+                self.sites[i].evaluates = columns
+                    .iter()
+                    .any(|p| self.model.schema.is_null() || self.reads(p.expression));
             }
         }
     }
@@ -365,7 +367,7 @@ impl Plan {
             return None;
         }
         let source = self.resolve_variable(*input, false)?;
-        if self.visible_uses(source) != [*input] {
+        if ast.total_var_uses(source.declaration) != 1 {
             return None;
         }
         let summary = ast.unwrap(source.expression);
@@ -394,7 +396,7 @@ impl Plan {
 
         let counted = self.packet_count(&header_cols, &body_cols, &text.alias, group, &measures)?;
         (ast.var_declaration(counted) == Some(window.declaration)
-            && self.visible_uses(window).len() == 2)
+            && ast.total_var_uses(window.declaration) == 2)
             .then_some((title, summary, top))
     }
 
@@ -508,7 +510,7 @@ impl Plan {
         ast.kind(left) == IdentifierName
             && ast.kind(right) == IdentifierName
             && ast.var_declaration(right) == Some(period.declaration)
-            && self.visible_uses(period).len() == 2
+            && ast.total_var_uses(period.declaration) == 2
             && ast.function(call) == "TREATAS"
             && !self.omitted(call)
             && self.qualified(column).is_some()

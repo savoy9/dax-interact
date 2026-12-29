@@ -88,6 +88,21 @@ fn shared_evaluations_are_filtered_once_and_unresolved_consumers_are_located() {
 }
 
 #[test]
+fn context_reading_summary_is_not_skipped_when_another_branch_has_a_measure() {
+    let dax = r#"EVALUATE UNION(
+        SUMMARIZECOLUMNS("Display", SELECTEDVALUE('Account'[Account Type])),
+        ROW("Display", [Net sales EUR])
+    )"#;
+    let result = success(dax, &account_request(), None);
+    let out = result["dax"].as_str().unwrap();
+    assert!(
+        out.contains("SUMMARIZECOLUMNS(KEEPFILTERS(__ix_f1),"),
+        "{out}"
+    );
+    assert!(out.contains("CALCULATETABLE(ROW("), "{out}");
+}
+
+#[test]
 fn shared_literal_inputs_leave_calculations_at_their_consumers() {
     let dax = r#"DEFINE VAR Labels = ROW("Label", "All")
     EVALUATE UNION(
@@ -250,6 +265,10 @@ fn matching_slot_does_not_authorize_an_unknown_or_conflicting_consumer() {
         ("COALESCE(COUNTROWS(Ranked), 0)", "COUNTROWS(Ranked) + 1"),
         ("EVALUATE", "VAR Other = COUNTROWS(Ranked)\nEVALUATE"),
         ("EVALUATE", "VAR Other = COUNTROWS(Totals)\nEVALUATE"),
+        (
+            "DEFINE",
+            "DEFINE MEASURE 'Sales'[Extra] = COUNTROWS(Ranked)\n",
+        ),
         (
             "SUMMARIZECOLUMNS(PeriodRows,",
             "SUMMARIZECOLUMNS(TREATAS({\"Dec\"}, 'Dates'[Month]),",
