@@ -87,7 +87,8 @@ export interface InventoryOptions {
 function collectQueries(path: string, files: string[], ancestors: Set<string>, options: InventoryOptions, linked = false) {
   // Only suppress cycles; distinct aliases must each appear under their original path.
   const target = realpathSync.native(path);
-  if (linked) options.onDirectoryLink?.(path, target);
+  // The root has no parent entry here and may itself resolve through a link.
+  if (linked || ancestors.size === 0) options.onDirectoryLink?.(path, target);
   if (ancestors.has(target)) return;
   ancestors.add(target);
   const base = prefix(path);

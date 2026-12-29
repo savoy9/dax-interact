@@ -259,6 +259,28 @@ test("an explicitly included uppercase literal-star query loads and gets a decla
     assert.match(readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8"), /"\*\.DAX\?interact"/);
   });
 
+// Change a directory after inventory but before the selection is cached.
+async function retargetDuringRead(t, file, link, destination, compile) {
+  const read = fs.readFileSync, target = realpathSync.native(file);
+  let retargeted = false;
+  const hook = t.mock.method(fs, "readFileSync", (path, ...args) => {
+    if (!retargeted && path === target) {
+      fs.unlinkSync(link);
+      symlinkSync(destination, link, "junction");
+      retargeted = true;
+    }
+    return read(path, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await compile();
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(retargeted, true);
+}
+
 test("retargeted selected ancestors refresh membership even when all existing files resolve identically", async t => {
   const { root } = buildProject(t, JSON.stringify({ include: ["selected/**/*.dax"] }), "");
   const selected = join(root, "selected"), shared = join(root, "shared");
@@ -288,30 +310,41 @@ test("retargeted selected ancestors refresh membership even when all existing fi
   const update = () => plugin.hotUpdate.call({ environment: dev.environments.client },
     { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
   const types = () => readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
-  // Retarget after inventory but before the new selection is cached.
-  const read = fs.readFileSync;
-  const newFile = realpathSync.native(join(second, "new.dax"));
-  let retargeted = false;
-  const hook = t.mock.method(fs, "readFileSync", (path, ...args) => {
-    if (!retargeted && path === newFile) {
-      fs.unlinkSync(extra);
-      symlinkSync(populated, extra, "junction");
-      retargeted = true;
-    }
-    return read(path, ...args);
-  });
-  syncBuiltinESMExports();
-  try {
-    await update();
-  } finally {
-    hook.mock.restore();
-    syncBuiltinESMExports();
-  }
-  assert.equal(retargeted, true);
+  await retargetDuringRead(t, join(second, "new.dax"), extra, populated, update);
   assert.match(types(), /new\.dax\?interact/);
   assert.doesNotMatch(types(), /added\.dax\?interact/);
   await update();
   assert.match(types(), /added\.dax\?interact/);
+});
+
+test("retargeting the project root during compilation refreshes membership on the next edit", async t => {
+  const parent = mkdtempSync(join(tmpdir(), "dax-root-"));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  const root = join(parent, "project"), shared = join(parent, "shared");
+  const first = join(parent, "first"), second = join(parent, "second");
+  mkdirSync(shared);
+  for (const dir of [first, second]) {
+    mkdirSync(dir);
+    writeFileSync(join(dir, "dax-interact.config.json"), JSON.stringify({ include: ["**/*.dax"] }));
+    symlinkSync(shared, join(dir, "nested"), "junction");
+  }
+  symlinkSync(first, root, "junction");
+  const file = join(root, "nested", "count.dax");
+  writeFileSync(file, 'EVALUATE ROW("Count", 1)');
+  writeFileSync(join(second, "new.dax"), 'EVALUATE ROW("New", 1)');
+  const dev = await createServer({ root, resolve: { preserveSymlinks: true }, logLevel: "silent",
+    server: { watch: null, fs: { allow: [parent] } } });
+  t.after(() => dev.close());
+  const plugin = daxPlugin();
+  plugin.configResolved(dev.config);
+  plugin.configureServer(dev);
+  await retargetDuringRead(t, file, root, second,
+    () => plugin.buildStart.call({ addWatchFile() {}, warn() {} }));
+  const types = () => readFileSync(join(root, "dax-interact.generated.d.ts"), "utf8");
+  assert.doesNotMatch(types(), /new\.dax\?interact/);
+  await plugin.hotUpdate.call({ environment: dev.environments.client },
+    { server: dev, file, type: "update", read: async () => readFileSync(file, "utf8") });
+  assert.match(types(), /new\.dax\?interact/);
 });
 
 test("query edits reuse selection and parse a shared model once, but retargeting refreshes membership", async t => {
