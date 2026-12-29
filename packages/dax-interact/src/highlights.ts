@@ -65,6 +65,10 @@ export interface SelectedHighlightResult<T extends HighlightTable = HighlightTab
   extraSubsetRows: number[];
 }
 
+export class MissingHighlightColumn extends Error {}
+export class MissingHighlightPair extends Error {}
+export class InvalidHighlightRow extends Error {}
+
 function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
   if (!Array.isArray(table?.columns) || !Array.isArray(table.rows))
     throw new Error(`Expected a ${role} table with columns and rows.`);
@@ -87,9 +91,9 @@ function columnsOf(table: HighlightTable, role: string, legacy: boolean) {
     if (typeof ref !== "string" && ref.table) names.push(`${ref.table}[${ref.name}]`);
     const matches = names.map(name => columns.get(name)).filter(i => i !== undefined);
     if (optional && (matches.length !== 1 || matches[0] < 0)) return -1;
-    if (!matches.length) throw new Error(`Missing ${role} column: ${names[0]}.`);
+    if (!matches.length) throw new MissingHighlightColumn(`Missing ${role} column: ${names[0]}.`);
     const index = matches[0];
-    if (matches.length > 1 || index < 0) throw new Error(`Ambiguous ${role} column: ${names[0]}.`);
+    if (matches.length > 1 || index < 0) throw new MissingHighlightColumn(`Ambiguous ${role} column: ${names[0]}.`);
     return index;
   };
 }
@@ -126,7 +130,7 @@ function connectorHeader({ analysis, addedOutputColumns: added = [], connectorMa
   const width = outputs.length + added.length;
   if (analysis.outputColumnsComplete &&
       (baseline.columns.length !== width || (subset && subset.columns.length !== width)))
-    throw new Error(`Expected ${width} columns in each result table. Pass result.addedOutputColumns and the full rewritten tables.`);
+    throw new MissingHighlightColumn(`Expected ${width} columns in each result table. Pass result.addedOutputColumns and the full rewritten tables.`);
   if (connectorMapping === "name") return (output: OutputIdentity) => output;
   if (connectorMapping !== "ordinal")
     throw new Error("Expected name or ordinal connectorMapping.");
@@ -138,7 +142,7 @@ function connectorHeader({ analysis, addedOutputColumns: added = [], connectorMa
   for (const a of added) {
     const i = a.ordinal;
     if (i === null || !Number.isInteger(i) || i < 0 || i >= width || inserted.has(i))
-      throw new Error("Invalid or duplicate final ordinal in addedOutputColumns.");
+      throw new MissingHighlightPair("Invalid or duplicate final ordinal in addedOutputColumns.");
     inserted.add(i);
     positions.set(a, i);
   }
@@ -168,7 +172,7 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
   if (mode && (!Array.isArray(measures) || !measures.length))
     throw new Error("Supply the explicit highlightOutputs from the active request.");
   if (pairs.length !== (paired ? measures.length : 0))
-    throw new Error("Expected exactly the selected highlight pairs in result.addedOutputColumns for singleQuery only.");
+    throw new MissingHighlightPair("Expected exactly the selected highlight pairs in result.addedOutputColumns for singleQuery only.");
   const header = connectorHeader(options, baseline, subset);
   function resolve(ref: OutputReference, role: "grouping key" | "highlight output") {
     const name = ref.name === undefined ? undefined : identifierKey(ref.name);
@@ -257,7 +261,7 @@ function selectedMapping(options: SelectedHighlightOptions, baseline: HighlightT
     if (paired) {
       const aliases = pairs.filter(({ baseline: b }) =>
         b.ordinal === output.ordinal && b.name === output.name && b.table === output.table);
-      if (aliases.length !== 1) throw new Error(`Missing or ambiguous highlight pair for ${output.name}.`);
+      if (aliases.length !== 1) throw new MissingHighlightPair(`Missing or ambiguous highlight pair for ${output.name}.`);
       sources.push(outputPosition(source, aliases[0], ref.highlight));
     } else {
       sources.push(outputPosition(source, output, ref.highlight));
@@ -288,29 +292,31 @@ function safeCurrency(value: number) {
     (scaled - 1) / 10_000 !== value && (scaled + 1) / 10_000 !== value;
 }
 
+export class DuplicateHighlightKey extends Error {}
+
 function indexRows(table: HighlightTable, role: string, keys: number[], measures: number[], legacy: boolean,
   currencyKeys?: ReadonlySet<number>) {
   const rows = new Map<string, readonly unknown[]>();
   for (const [index, row] of table.rows.entries()) {
     if (!Array.isArray(row) || row.length !== table.columns.length)
-      throw new Error(`Expected ${table.columns.length} cells in ${role} row ${index}.`);
+      throw new InvalidHighlightRow(`Expected ${table.columns.length} cells in ${role} row ${index}.`);
     const tuple = keys.map((i, k) => {
       const value = row[i];
       if (value !== null && typeof value !== "string" && typeof value !== "boolean" && !Number.isFinite(value))
-        throw new Error(`Expected a scalar key in ${role} row ${index}, column ${table.columns[i].name}.`);
+        throw new InvalidHighlightRow(`Expected a scalar key in ${role} row ${index}, column ${table.columns[i].name}.`);
       if (Number.isInteger(value) && !Number.isSafeInteger(value))
-        throw new Error(`Unsafe integer grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact IDs as strings.`);
+        throw new InvalidHighlightRow(`Unsafe integer grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact IDs as strings.`);
       if (typeof value === "number" && currencyKeys?.has(k) && !safeCurrency(value))
-        throw new Error(`Unsafe Currency grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact values as strings.`);
+        throw new InvalidHighlightRow(`Unsafe Currency grouping key in ${role} row ${index}, column ${table.columns[i].name}. Supply exact values as strings.`);
       return value;
     });
     const key = JSON.stringify(tuple);
-    if (rows.has(key)) throw new Error(`Duplicate ${role} grouping key at row ${index}. Include all identity columns.`);
+    if (rows.has(key)) throw new DuplicateHighlightKey(`Duplicate ${role} grouping key at row ${index}. Include all identity columns.`);
     for (const i of measures) {
       if (!legacy && (typeof row[i] === "boolean" || typeof row[i] === "string")) continue;
       if (row[i] !== null && !Number.isFinite(row[i])) {
         const expected = legacy ? "a finite number or null" : "a scalar output";
-        throw new Error(`Expected ${expected} in ${role} row ${index}, column ${table.columns[i].name}.`);
+        throw new InvalidHighlightRow(`Expected ${expected} in ${role} row ${index}, column ${table.columns[i].name}.`);
       }
     }
     rows.set(key, row);
@@ -349,6 +355,12 @@ export function normalizeHighlightResult<
   HighlightResult<"highlightOnly" extends M ? T | B : T>;
 export function normalizeHighlightResult(options: HighlightOptions | SelectedHighlightOptions):
   Omit<SelectedHighlightResult, "extraSubsetRows"> & { extraSubsetRows?: number[] } {
+  const { result, extraSubsetRows } = alignHighlights(options);
+  return "analysis" in options ? { ...result, extraSubsetRows } : result;
+}
+
+/** Internal: verification also needs the physical positions that supplied the aligned cells. */
+export function alignHighlights(options: HighlightOptions | SelectedHighlightOptions) {
   const { appliedStrategy, table, highlightTable, cachedBaseline, expectedBaselineId, pairedPresence } = options;
   const mode = appliedStrategy?.highlightMode;
   if (!appliedStrategy || (mode != null && mode !== "singleQuery" && mode !== "dualQuery" && mode !== "highlightOnly"))
@@ -377,10 +389,13 @@ export function normalizeHighlightResult(options: HighlightOptions | SelectedHig
   const baselineFields = [...keys, ...targets];
   const highlightFields = [...(paired ? baselineFields : sourceKeys), ...sources];
   const declared = new Set(baselineFields);
-  if (declared.size !== baselineFields.length || new Set(highlightFields).size !== highlightFields.length)
+  const ambiguousSources = new Set(highlightFields).size !== highlightFields.length;
+  if (!legacy && paired && declared.size === baselineFields.length && ambiguousSources)
+    throw new MissingHighlightPair("Ambiguous mapping: highlight pairs must have distinct source columns.");
+  if (declared.size !== baselineFields.length || ambiguousSources)
     throw new Error("Ambiguous mapping: grouping keys and measure columns must be distinct in each table.");
   if (pairedPresence !== undefined && (!paired || !Array.isArray(pairedPresence) || pairedPresence.length !== baseline.rows.length))
-    throw new Error("pairedPresence requires one boolean per singleQuery row.");
+    throw new MissingHighlightPair("pairedPresence requires one boolean per singleQuery row.");
 
   const rows = indexRows(baseline, "baseline", keys, paired ? [...targets, ...sources] : targets, legacy, currencyKeys);
   const highlights = subset ? indexRows(subset, "highlight", sourceKeys, sources, legacy, currencyKeys) : rows;
@@ -400,7 +415,7 @@ export function normalizeHighlightResult(options: HighlightOptions | SelectedHig
     all.rows.push(values);
     if (mode == null) continue;
     if (pairedPresence && typeof pairedPresence[index] !== "boolean")
-      throw new Error(`Expected a boolean in pairedPresence at row ${index}.`);
+      throw new MissingHighlightPair(`Expected a boolean in pairedPresence at row ${index}.`);
     const match = pairedPresence?.[index] === false ? undefined : highlights.get(key);
     const unknown = !legacy && paired && !pairedPresence;
     matched.push(unknown ? null : match !== undefined);
@@ -411,14 +426,13 @@ export function normalizeHighlightResult(options: HighlightOptions | SelectedHig
     highlighted.rows.push(overlay);
   }
   const result = mode == null ? { all, highlighted: all, matched: null } : { all, highlighted, matched };
-  if (legacy) return result;
   const extraSubsetRows: number[] = [];
-  if (subset) {
+  if (!legacy && subset) {
     let index = 0;
     for (const key of highlights.keys()) {
       if (!rows.has(key)) extraSubsetRows.push(index);
       index++;
     }
   }
-  return { ...result, extraSubsetRows };
+  return { result, extraSubsetRows, keep, keys, sourceKeys, output, sources };
 }

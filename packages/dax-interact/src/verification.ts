@@ -1,4 +1,5 @@
 import type { SemanticSelection } from "./fabric.js";
+export * from "./verification-mapping.js";
 
 export type TargetEffect = "filter" | "highlight" | "none";
 export interface InteractionSource {
