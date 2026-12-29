@@ -302,7 +302,7 @@ query IDs with components. Neither path invokes a connector or hydrates a model.
 
 ## Offline verification plans
 
-`dax-interact/verification` generates candidate interactions, not queries or equivalence verdicts. It needs no project loader, manager, browser, WASM or model. Declare the available fields and resolved effects, or use `createFabricVerification(configuration)` from `dax-interact/verification/fabric` with an Interaction Manager v1.5 configuration instead.
+`dax-interact/verification` generates candidate interactions and maps supplied query results, without executing DAX or deciding equivalence. It needs no project loader, manager, browser, WASM or model. Declare the available fields and resolved effects, or use `createFabricVerification(configuration)` from `dax-interact/verification/fabric` with an Interaction Manager v1.5 configuration instead.
 
 ```ts
 import { createVerificationPlan, expandVerificationPlan, assessMeaningfulness } from "dax-interact/verification";
@@ -346,6 +346,82 @@ Omitted effects mean `none`. Sources with no fields or no enabled targets produc
 `coverage` reports `covered` (probes supplied), `notCovered` (missing slots), or `notApplicable` (nonempty public reason required). Strict mode throws on gaps. Only covered cases can be retrieved. Optional `nonempty` and `changed` assertions use host-supplied `rowCount` and `changed` relative to the host's chosen reference. Outcomes are `notRequested`, `notObserved`, `satisfied` or `invalidTestCase`. None implies that two implementations agree.
 
 Storage is caller-owned. Save `JSON.stringify(plan)` at any path and pass the parsed object back to `expandVerificationPlan`. Keep plans and logical mapping documents apart from reviewed probes and sensitive captures. For a split layout, store `{ version, interactions }` and `scenarios` separately and reassemble with `{ ...header, scenarios }`; a private bundle can instead contain `{ plan, probes }`. Don't serialize `getCase` results or resolved states into public reports: they contain selections. The plan and coverage contain IDs, effects, steps and any public exclusion reasons, not probe values or observed rows.
+
+### Mapping physical queries to logical outputs
+
+`createQueryPlans` takes one covered case and a resolver (for example, the Fabric adapter's `resolve`). Each side is either a complete declarative `QueryPlan` for that scenario or a sync/async generator returning `QueryRequest[]`. The resolver runs once; generators receive isolated copies of the same structured-cloneable state. Call the application's existing factory directly, including any legacy marker handling it already owns. An adapter using `client.rewrite` should reject refusals and return the actual generated requests, including separate highlight queries when applicable. No adapter receives result rows.
+
+```ts
+import { createQueryPlans, mapQueryResults, type QueryPlan } from "dax-interact/verification";
+
+// A covered baseline; make a separate declaration for each resolved scenario.
+const baseline: QueryPlan = {
+  version: 1, scenarioId: "baseline",
+  requests: [{
+    id: "kpis",
+    dax: 'EVALUATE UNION(ROW("KPI", "Sales", "Value", [Sales]), ROW("KPI", "Margin", "Value", [Margin]))',
+    resultSets: [{ id: "main", mappings: ["Sales", "Margin"].map(output => ({
+      output, where: { column: "KPI", equals: output }, columns: [{ from: "Value", as: "Amount" }],
+    })) }],
+  }],
+};
+const plans = await createQueryPlans(getCase("baseline"), resolve, {
+  reference: baseline,
+  candidate: state => ["Sales", "Margin"].map(output => ({
+    id: output, dax: existingKpiFactory(output, state),
+    resultSets: [{ id: "main", mappings: [{ output, columns: [{ from: "Value", as: "Amount" }] }] }],
+  })),
+});
+const mapped = mapQueryResults(plans.reference, [{
+  requestId: "kpis", resultSet: "main",
+  table: {
+    columns: [{ name: "KPI", type: "text" }, { name: "Value", type: "fixedDecimal" }],
+    rows: [["Sales", "123.4000"], ["Margin", null]],
+  },
+}]);
+// mapped.outputs.Margin: { columns: [{ name: "Amount", type: "fixedDecimal" }], rows: [[null]] }
+```
+
+Both resulting plans are JSON data. Use `validateQueryPlan` when loading one independently. **Keep query plans private:** generated DAX can embed probe values. A matching scenario ID checks association, not that a declaration or factory used the correct filters. Keep the resolved scenario provenance separately.
+
+- Declare result sets in request order. Supply exactly one table per `(requestId, resultSet)` in any arrival order. Keep positional cells and descriptors even for empty or all-BLANK results. Use `null` for BLANK, exact strings for currency and strings or `bigint` for large whole numbers. Omit unknown types rather than guessing from values. In-memory results need not be JSON.
+- Select columns by exact unique header or zero-based position, in desired order. Use `as` to give distinct logical names. `where` matches one discriminator by strict equality, without coercion. Multiple outputs may read the same row (for example, baseline and selected projections). Keep strategy-specific highlight alignment and missing-value policies in the declared highlight normalizer, not a mapping callback.
+- To split a logical table across queries, repeat its output name with compatible ordered names and types. Partitions concatenate in plan order, preserving row order and duplicates. A physical row cannot enter the same output twice. No aggregation, calculations, arbitrary predicates or application-source parsing.
+- Inspect `accounting` and `complete` before comparing. A third KPI or an unused column makes the mapping incomplete. Each result set can declare `excludeRows: [{ where: { column: "KPI", equals: "Retired" }, reason: "Retired KPI" }]` and `excludeColumns: [{ column: "Sort", reason: "Presentation only" }]`. Accounting reports discriminator positions, actual exclusions with reasons and unmapped positions, not values. Completeness alone is not a pass.
+
+The [offline examples](https://github.com/savoy9/dax-interact/blob/main/packages/dax-interact/test/verification-mapping.test.mjs) exercise real Fabric and SDK query generation, fused versus independent KPIs, and split versus combined detail rows using synthetic observations only.
+
+### Comparing logical outputs
+
+Use `compareScenario` from `dax-interact/verification/comparison` with one coverage entry, the optional result of `assessMeaningfulness` for that probe, and both mapped results. Pass `{ status: "executionFailed" }` for a failed execution, never a fabricated empty table. The report separates `notCovered`, `notApplicable`, `invalidTestCase` and `executionFailed` from semantic verdicts. Unobserved assertions, missing evidence, a different scenario ID or incomplete mapping are `inconclusive`. Exclusion counts are reported by side; keep the physical accounting and exclusion reasons local.
+
+```ts
+import { compareScenario, type ComparisonPolicy } from "dax-interact/verification/comparison";
+import type { MappedOutputs, ScenarioCoverage } from "dax-interact/verification";
+
+const policy: ComparisonPolicy = {
+  tolerance: { relTol: "1e-8" },
+  outputs: {
+    sales: {
+      columns: [{ name: "Region", type: "text" }, { name: "Amount", type: "decimalNumber" }],
+      keys: ["Region"],
+      tolerances: { Amount: { absTol: "0.1" } },
+    },
+  },
+};
+function compare(coverage: ScenarioCoverage, reference: MappedOutputs, candidate: MappedOutputs) {
+  const report = compareScenario({ coverage, reference, candidate }, policy);
+  // JSON contains public IDs, counts and verdicts, not rows or probe values.
+  // Inspect report.comparison.getCounterexample("sales") locally when comparison is present.
+  return JSON.stringify(report);
+}
+```
+
+For already complete results from the same covered case, use `compareLogicalOutputs(reference.outputs, candidate.outputs, policy)` directly. A `match` applies only to these observed outputs and policy, not other selections or live data. The comparator checks every named output and column, regardless of column order. The author's `columns` contract takes precedence over the approved reference schema. An unusable reference or missing type evidence, even on empty or all-BLANK columns, is `inconclusive`. A candidate mismatch is `different`; the report retains per-output verdicts even when another output is inconclusive. DAX, physical query counts and timings are not compared.
+
+Rows are unordered multisets by default, including duplicates. Set `ordered: true` for positional comparison. Supply `keys` only for declared or proven unique identities. Keys are exact; duplicate reference keys invalidate the assumption, while new candidate duplicates are differences. Tolerant multiset matching is one-to-one, even when several rows fit the same window.
+
+Use `null` for BLANK, not zero, `false` or `""`. Supply Whole Number as bigint, safe integer or exact integer text; use exact decimal text for fractional Fixed Decimal (up to four decimal places). Decimal Number accepts finite numbers or decimal text. Text and date/time representations compare as exact strings; booleans stay booleans. `numericCompatibility: ["Amount"]` explicitly permits numeric type changes for that column only. All numbers default to exact comparison. Suite tolerance applies to Decimal Number nonkeys; per-column tolerances replace it and can opt in other numeric nonkeys. Missing terms are zero: `abs(a-b) <= max(absTol, relTol * max(abs(a), abs(b)))`, evaluated in base ten without display rounding.
 
 ## Named query bindings
 

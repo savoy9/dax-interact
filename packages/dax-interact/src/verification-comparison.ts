@@ -1,4 +1,4 @@
-import type { LogicalColumn, LogicalTable, SemanticType } from "./verification.js";
+import type { assessMeaningfulness, LogicalColumn, LogicalTable, MappedOutputs, ScenarioCoverage, SemanticType } from "./verification.js";
 
 export interface NumericTolerance {
   absTol?: number | string;
@@ -35,6 +35,51 @@ export interface ComparisonResult {
   status: Status;
   outputs: Readonly<Record<string, OutputComparison>>;
   getCounterexample(output: string): { reference?: ExampleSide; candidate?: ExampleSide } | undefined;
+}
+
+type ScenarioEvidence = MappedOutputs | { status: "executionFailed" };
+export interface ScenarioComparisonInput {
+  coverage: ScenarioCoverage;
+  meaningfulness?: ReturnType<typeof assessMeaningfulness>;
+  reference?: ScenarioEvidence;
+  candidate?: ScenarioEvidence;
+}
+
+function exclusions(side: MappedOutputs) {
+  return {
+    rows: side.accounting.filter(entry => entry.kind === "excludedRow").length,
+    columns: side.accounting.filter(entry => entry.kind === "excludedColumn").length,
+  };
+}
+
+export type ScenarioComparison = { scenarioId: string } & (
+  | { status: "notCovered" | "notApplicable" | "invalidTestCase" | "executionFailed" }
+  | { status: "inconclusive"; reason: "notObserved" | "missingEvidence" | "scenarioMismatch" }
+  | { exclusions: Record<"reference" | "candidate", ReturnType<typeof exclusions>> } & (
+    | { status: "inconclusive"; reason: "incompleteMapping" }
+    | { status: Status; comparison: ComparisonResult }
+  )
+);
+
+/** Gate comparison on the same covered scenario and complete evidence from both implementations. */
+export function compareScenario({ coverage, meaningfulness, reference, candidate }: ScenarioComparisonInput,
+  policy: ComparisonPolicy = {}): ScenarioComparison {
+  const scenarioId = coverage.id;
+  if (coverage.status !== "covered") return { scenarioId, status: coverage.status };
+  if (meaningfulness?.status === "invalidTestCase") return { scenarioId, status: "invalidTestCase" };
+  if ((reference && "status" in reference) || (candidate && "status" in candidate))
+    return { scenarioId, status: "executionFailed" };
+  if (meaningfulness?.status === "notObserved")
+    return { scenarioId, status: "inconclusive", reason: "notObserved" };
+  if (!reference || !candidate)
+    return { scenarioId, status: "inconclusive", reason: "missingEvidence" };
+  if (reference.scenarioId !== scenarioId || candidate.scenarioId !== scenarioId)
+    return { scenarioId, status: "inconclusive", reason: "scenarioMismatch" };
+  const summary = { scenarioId, exclusions: { reference: exclusions(reference), candidate: exclusions(candidate) } };
+  if (!reference.complete || !candidate.complete)
+    return { ...summary, status: "inconclusive", reason: "incompleteMapping" };
+  const comparison = compareLogicalOutputs(reference.outputs, candidate.outputs, policy);
+  return { ...summary, status: comparison.status, comparison };
 }
 
 // Canonical base-ten rationals keep exact keys and inclusive tolerance boundaries.
@@ -150,18 +195,18 @@ function groups(rows: Cell[][], positions: number[]) {
 function compareRows(a: Cell[][], b: Cell[][], keys: number[] | undefined, ordered: boolean,
   tolerances: Tolerance[]): Finding {
   const same = (i: number, j: number) => a[i].every((v, k) => equal(v, b[j][k], tolerances[k]));
+  function compareOrdered() {
+    if (a.length !== b.length) return different("rowCount", b.length < a.length ? b.length : undefined,
+      a.length < b.length ? a.length : undefined);
+    const i = a.findIndex((_, i) => !same(i, i));
+    return i < 0 ? match : different("rowMismatch", i, i);
+  }
   if (ordered && !keys) return compareOrdered();
   const exact = tolerances.flatMap((tol, i) => tol ? [] : [i]);
   const left = groups(a, keys ?? exact), right = groups(b, keys ?? exact);
   if (keys) {
     for (const group of left.values()) if (group.length > 1) return insufficient("duplicateReferenceKey", group[1]);
     for (const group of right.values()) if (group.length > 1) return different("duplicateCandidateKey", undefined, group[1]);
-  }
-  function compareOrdered() {
-    if (a.length !== b.length) return different("rowCount", b.length < a.length ? b.length : undefined,
-      a.length < b.length ? a.length : undefined);
-    const i = a.findIndex((_, i) => !same(i, i));
-    return i < 0 ? match : different("rowMismatch", i, i);
   }
   if (ordered) return compareOrdered();
   if (a.length !== b.length) {
