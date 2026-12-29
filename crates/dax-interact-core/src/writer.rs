@@ -144,7 +144,12 @@ impl<'a, 'b> Writer<'a, 'b> {
         )
     }
 
-    pub fn inject(&mut self, filters: &[Filter], highlights: &[Filter]) -> Result<(), Refusal> {
+    pub fn inject(
+        &mut self,
+        filters: &[Filter],
+        targeted: &[TargetFilter],
+        highlights: &[Filter],
+    ) -> Result<(), Refusal> {
         let plan = self.plan;
         let ast = &plan.ast;
         if plan.filter_only_packet && !highlights.is_empty() {
@@ -164,10 +169,11 @@ impl<'a, 'b> Writer<'a, 'b> {
             &plan.sites
         };
         let mut applications = Applications::new();
-        for (filter, highlight) in filters
+        for (filter, scope, highlight) in filters
             .iter()
-            .map(|f| (f, false))
-            .chain(highlights.iter().map(|f| (f, true)))
+            .map(|f| (f, None, false))
+            .chain(targeted.iter().map(|t| (&t.filter, Some(t), false)))
+            .chain(highlights.iter().map(|f| (f, None, true)))
         {
             let p = &filter.predicate;
             let mode = p["mode"].as_str().unwrap_or("keepFilters");
@@ -203,6 +209,9 @@ impl<'a, 'b> Writer<'a, 'b> {
                 .filter(|s| mode != "nonVisual" || s.kind == "SUMMARIZECOLUMNS")
                 .filter(|s| !inside_reset(s.node) || fields.len() > 1 && s.kind == "CALCULATETABLE")
                 .collect();
+            if let Some(scope) = scope {
+                plan.restrict_sites(scope, &mut targets)?;
+            }
             if highlight {
                 let grain = |s: &Site| {
                     let span = ast.span(s.node);
@@ -290,7 +299,9 @@ impl<'a, 'b> Writer<'a, 'b> {
             } else {
                 filter.expression.clone()
             };
-            let can_rank = dynamic && mode == "keepFilters";
+            let can_rank = dynamic
+                && mode == "keepFilters"
+                && (scope.is_none() || plan.packet_sites.len() == 1);
             let applied = filter.apply(&expr);
             if can_rank {
                 self.ranking_filters

@@ -46,9 +46,15 @@ export interface QueryBinding {
   highlightOutputs: readonly [HighlightSelection, ...HighlightSelection[]];
 }
 export type HighlightSelection = OutputReference & { missing?: 0 | null };
+/** Match all authored literal projections in one selector, or a named table VAR. */
+export type TargetSelector =
+  | { discriminators: Record<string, Scalar>; tableVar?: never }
+  | { tableVar: string; discriminators?: never };
 export interface QueryConfig {
   parameters?: Record<string, Binding>;
   bindings?: Record<string, QueryBinding>;
+  /** A target owns the union of its selectors, independent of output bindings. */
+  targets?: Record<string, readonly [TargetSelector, ...TargetSelector[]]>;
   /** Reviewed snapshot of a complete analysis.outputColumns, in order. */
   expectedOutputs?: readonly OutputColumn[];
 }
@@ -83,12 +89,16 @@ export interface SlicerQuery {
 }
 /** Identity in the prepared output, before any sort helpers or pairs are added. */
 export type OutputReference = { name: string; ordinal?: number } | { name?: string; ordinal: number };
-export interface InteractionRequest {
-  /** Collect shareable planner decisions for this rewrite only. */
-  explain?: boolean;
+export interface TargetInteraction {
   filters?: readonly Predicate[]; highlights?: readonly Predicate[];
   /** Required and nonempty for active highlights, including separate-query modes. */
   highlightOutputs?: readonly OutputReference[];
+}
+export interface InteractionRequest extends TargetInteraction {
+  /** Collect shareable planner decisions for this rewrite only. */
+  explain?: boolean;
+  /** Host-resolved interactions in addition to global filters. Omitted targets inherit globals. */
+  targets?: Record<string, TargetInteraction>;
   highlightMode?: "auto" | "singleQuery" | "dualQuery" | "highlightOnly"; baselineCached?: boolean;
   orderBy?: readonly SortKey[]; startAt?: Cursor;
   parameters?: Record<string, Scalar | Values | Predicate>; config?: QueryConfig;
@@ -121,7 +131,7 @@ export interface OutputColumn extends OutputIdentity {
 export type AddedOutputColumn = OutputIdentity & (
   /** A grouping addition carries the backing model type when known. */
   | { role: "sortHelper"; dataType?: string }
-  | { role: "highlight"; baseline: OutputIdentity }
+  | { role: "highlight"; baseline: OutputIdentity; targetIds?: string[] }
 );
 export interface QueryAnalysis {
   tier: "Canonical" | "Hybrid" | "Parameterized" | "Incompatible";

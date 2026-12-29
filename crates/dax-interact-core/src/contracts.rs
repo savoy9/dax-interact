@@ -287,6 +287,20 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
     if kind == "json" {
         return Ok(());
     }
+    if matches!(kind, "targetDefinitions" | "targetRequests") {
+        for (id, entry) in v.as_object().ok_or("Expected a targets object.")? {
+            if id.trim().is_empty() {
+                return Err("Expected a nonempty target ID.".into());
+            }
+            let result = if kind == "targetDefinitions" {
+                validate_selectors(entry)
+            } else {
+                validate_contract(entry, "targetInteraction")
+            };
+            result.map_err(|e| format!("Target '{id}': {e}"))?;
+        }
+        return Ok(());
+    }
     if kind == "queryBindings" {
         for (id, binding) in v.as_object().ok_or("Expected a bindings object.")? {
             if id.trim().is_empty() {
@@ -317,7 +331,10 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
     }
     let fields = match kind {
         "request" => {
-            "explain:bool filters:[]predicate highlights:[]predicate highlightOutputs:[]outputRef highlightMode:str baselineCached:bool orderBy:[]sort startAt:cursor parameters:map config:config"
+            "explain:bool filters:[]predicate highlights:[]predicate highlightOutputs:[]outputRef highlightMode:str baselineCached:bool orderBy:[]sort startAt:cursor parameters:map config:config targets:targetRequests"
+        }
+        "targetInteraction" => {
+            "filters:[]predicate highlights:[]predicate highlightOutputs:[]outputRef"
         }
         "outputRef" => "name:str ordinal:int",
         "selectedOutput" => "name:str ordinal:int missing:json",
@@ -332,7 +349,9 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
         "slicer" => {
             "field:field key:field filters:[]predicate includeSelf:bool nonEmptyMeasure:measure search:str includeBlank:bool pageSize:int after:cursor"
         }
-        "config" => "parameters:bindings bindings:queryBindings expectedOutputs:[]expectedOutput",
+        "config" => {
+            "parameters:bindings bindings:queryBindings expectedOutputs:[]expectedOutput targets:targetDefinitions"
+        }
         "field" => "table:str column:str dataType:str",
         "binding" => "kind:str column:field default:json onEmpty:str columns:[]field",
         "sort" => "alias:str column:field direction:str",
@@ -369,8 +388,60 @@ pub fn validate_contract(v: &Value, kind: &str) -> Result<(), String> {
                     .1
             }
         };
-        if !item.is_null() || matches!(ty, "bool" | "int" | "queryBindings" | "[]expectedOutput") {
+        if kind == "targetInteraction"
+            && item
+                .as_array()
+                .is_some_and(|a| a.iter().any(Value::is_null))
+        {
+            return Err(format!("Expected non-null entries in {k}."));
+        }
+        if !item.is_null()
+            || kind == "targetInteraction"
+            || matches!(
+                ty,
+                "bool"
+                    | "int"
+                    | "queryBindings"
+                    | "[]expectedOutput"
+                    | "targetDefinitions"
+                    | "targetRequests"
+            )
+        {
             validate_contract(item, ty)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_selectors(entry: &Value) -> Result<(), String> {
+    let selectors = entry
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or("Expected a nonempty selector array.")?;
+    for selector in selectors {
+        if selector.as_object().is_none_or(|o| o.len() != 1) {
+            return Err("Specify exactly one of tableVar or discriminators.".into());
+        }
+        if selector["tableVar"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            continue;
+        }
+        let columns = selector["discriminators"]
+            .as_object()
+            .filter(|o| !o.is_empty())
+            .ok_or("Expected a tableVar name or a nonempty discriminators object.")?;
+        let mut names = std::collections::HashSet::new();
+        for (name, value) in columns {
+            if name.trim().is_empty() || !names.insert(crate::key(name)) {
+                return Err("Expected distinct nonempty discriminator names.".into());
+            }
+            if value.is_array() || value.is_object() && raw_number(value).is_none() {
+                return Err(format!(
+                    "Expected a scalar literal for discriminator '{name}'."
+                ));
+            }
         }
     }
     Ok(())

@@ -1,0 +1,271 @@
+use super::*;
+
+pub(crate) struct TargetFilter {
+    pub filter: Filter,
+    consumers: HashSet<Id>,
+}
+
+impl Plan {
+    pub(super) fn resolve_targets(&mut self, targets: &serde_json::Map<String, Value>) {
+        let Some(root) = self.evaluate.and_then(|e| self.ast.expr(e)) else {
+            return;
+        };
+        if self.packet_sites.is_empty()
+            && !matches!(
+                self.ast.function(self.resolve_input(root)),
+                "UNION" | "CROSSJOIN"
+            )
+        {
+            self.packet_sites
+                .insert(root, self.sites.iter().map(|s| s.node).collect());
+        }
+        for (id, selectors) in targets {
+            for selector in list(selectors) {
+                match self.match_selector(selector) {
+                    Ok(consumers) if !consumers.is_empty() => {
+                        for consumer in consumers {
+                            if let Some(previous) = self.target_owners.get(&consumer) {
+                                if previous != id {
+                                    self.diagnostic(AMBIGUOUS,
+                                        &format!("Targets '{previous}' and '{id}' own the same table expression."),
+                                        "Assign each expression to just one target. Narrow the selectors with another discriminator.",
+                                        consumer, "error");
+                                }
+                            } else {
+                                self.target_owners.insert(consumer, id.clone());
+                            }
+                        }
+                    }
+                    Ok(_) => self.diagnostic(
+                        AMBIGUOUS,
+                        &format!("Target '{id}' has no matching authored table for {selector}."),
+                        "Select literal output columns or a named table VAR used as a table input.",
+                        root,
+                        "error",
+                    ),
+                    Err((node, message)) => self.diagnostic(
+                        AMBIGUOUS,
+                        &format!("Target '{id}': {message}"),
+                        "Use unique names and literal discriminator values.",
+                        node,
+                        "error",
+                    ),
+                }
+            }
+        }
+    }
+
+    fn match_selector(&self, selector: &Value) -> Result<Vec<Id>, (Id, String)> {
+        let mut matches = vec![];
+        if let Some(name) = selector["tableVar"].as_str() {
+            let mut vars = self
+                .variables
+                .values()
+                .filter(|v| eq(self.ast.name(v.declaration), name));
+            let Some(var) = vars.next() else {
+                return Ok(matches);
+            };
+            if vars.next().is_some() || !self.is_table(var.expression) {
+                return Err((
+                    var.declaration,
+                    format!("Expected a unique table VAR '{name}'."),
+                ));
+            }
+            for &consumer in self.packet_sites.keys() {
+                if self.uses_table_input(consumer, var.declaration) {
+                    matches.push(consumer);
+                }
+            }
+            return Ok(matches);
+        }
+        let columns = selector["discriminators"].as_object().unwrap();
+        for &consumer in self.packet_sites.keys() {
+            let output = self.resolve_input(consumer);
+            if !matches!(
+                self.ast.function(output),
+                "SELECTCOLUMNS" | "ROW" | "SUMMARIZECOLUMNS" | "ADDCOLUMNS"
+            ) {
+                continue;
+            }
+            let projections = self.ast.projections(output);
+            let mut matched = true;
+            for (name, expected) in columns {
+                let mut found = projections.iter().filter(|p| eq(&p.alias, name));
+                let Some(p) = found.next() else {
+                    matched = false;
+                    break;
+                };
+                if found.next().is_some() {
+                    return Err((output, format!("Ambiguous discriminator '{name}'.")));
+                }
+                if !self.matches_literal(p.expression, expected) {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                matches.push(consumer);
+            }
+        }
+        Ok(matches)
+    }
+
+    // Only the table argument supplies rows. A reference inside a scalar
+    // (e.g. a header's COUNTROWS) shares work but does not own that header.
+    fn uses_table_input(&self, mut input: Id, declaration: Id) -> bool {
+        loop {
+            input = self.ast.unwrap(input);
+            if let Some(v) = self.resolve_variable(input, true) {
+                if v.declaration == declaration {
+                    return true;
+                }
+                input = v.expression;
+            } else if self.ast.kind(input) == VariableExpression
+                && let Some(ret) = self.ast.expr(input)
+            {
+                input = ret;
+            } else {
+                let index = match self.ast.function(input) {
+                    "TOPN" => 1,
+                    "SELECTCOLUMNS" | "ADDCOLUMNS" | "CALCULATETABLE" | "FILTER" | "SUMMARIZE" => 0,
+                    _ => return false,
+                };
+                let Some(&next) = self.ast.args(input).get(index) else {
+                    return false;
+                };
+                input = next;
+            }
+        }
+    }
+
+    fn matches_literal(&self, expr: Id, expected: &Value) -> bool {
+        let ast = &self.ast;
+        let expr = ast.unwrap(expr);
+        if let Some(text) = expected.as_str() {
+            return ast.is_label(expr) && ast.name(expr) == text;
+        }
+        if expected.is_boolean() || expected.is_null() {
+            let token = match expected.as_bool() {
+                Some(true) => "TRUE",
+                Some(false) => "FALSE",
+                None => "BLANK",
+            };
+            return ast.function(expr) == token && ast.argument_slot_count(expr) == 0
+                || expected.is_boolean() && ast.text(expr).eq_ignore_ascii_case(token);
+        }
+        // Do not round large numeric discriminators through f64.
+        literal(expected, None).is_ok_and(|number| ast.text(expr) == number)
+    }
+
+    pub(crate) fn target_filters(
+        &self,
+        request: &Value,
+        global: &[Filter],
+    ) -> Result<Vec<TargetFilter>, Refusal> {
+        let Some(targets) = request["targets"].as_object() else {
+            return Ok(vec![]);
+        };
+        let mut scoped = IndexMap::<String, TargetFilter>::new();
+        for (id, effect) in targets {
+            if !self.target_owners.values().any(|owner| owner == id) {
+                return Err(Refusal::new(format!("Unknown interaction target '{id}'."))
+                    .hint("Declare the target in query configuration before preparation."));
+            }
+            let highlights = compile_all(&self.model, &effect["highlights"])?;
+            if !highlights.is_empty() {
+                return Err(Refusal::new(format!(
+                    "Target '{id}' requires a target-aware highlight strategy."
+                ))
+                .hint("Remove the highlight or use a separate query for this target."));
+            }
+            for filter in compile_all(&self.model, &effect["filters"])? {
+                if filter.mode() != "keepFilters" || !filter.predicate["parameter"].is_null() {
+                    return Err(Refusal::new(format!(
+                        "Target '{id}' requires additive, unbound filters."
+                    )));
+                }
+                if global
+                    .iter()
+                    .any(|g| g.mode() == "keepFilters" && g.expression == filter.expression)
+                {
+                    continue;
+                }
+                let entry =
+                    scoped
+                        .entry(filter.expression.clone())
+                        .or_insert_with(|| TargetFilter {
+                            filter,
+                            consumers: HashSet::new(),
+                        });
+                for (&consumer, owner) in &self.target_owners {
+                    if owner == id {
+                        entry.consumers.insert(consumer);
+                    }
+                }
+            }
+        }
+        Ok(scoped.into_values().collect())
+    }
+
+    pub(crate) fn restrict_sites(
+        &self,
+        scope: &TargetFilter,
+        sites: &mut Vec<&Site>,
+    ) -> Result<(), Refusal> {
+        let selected: HashSet<_> = scope
+            .consumers
+            .iter()
+            .flat_map(|id| self.packet_sites[id].iter().copied())
+            .collect();
+        sites.retain(|s| selected.contains(&s.node));
+        let mut covered = HashSet::new();
+        for (consumer, nodes) in &self.packet_sites {
+            if let Some(site) = sites.iter().find(|s| nodes.contains(&s.node)) {
+                if !scope.consumers.contains(consumer) {
+                    return Err(self.shared_target_conflict(site.node));
+                }
+                covered.insert(&self.target_owners[consumer]);
+            }
+        }
+        for consumer in &scope.consumers {
+            let id = &self.target_owners[consumer];
+            if !covered.contains(id) {
+                return Err(
+                    Refusal::new(format!("No safe evaluation site for target '{id}'."))
+                        .code(AMBIGUOUS)
+                        .at(*consumer)
+                        .hint("Select an expression that evaluates the requested filter."),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn shared_target_conflict(&self, site: Id) -> Refusal {
+        let evaluation = self
+            .variables
+            .values()
+            .find(|v| self.ast.span(v.expression).contains(self.ast.span(site)))
+            .map_or_else(
+                || self.ast.function(site).to_owned(),
+                |v| format!("VAR {}", self.ast.name(v.declaration)),
+            );
+        let consumers = self
+            .packet_sites
+            .iter()
+            .filter(|(_, nodes)| nodes.contains(&site))
+            .map(|(consumer, _)| {
+                let span = self.ast.source_span(self.ast.span(*consumer));
+                let id = self
+                    .target_owners
+                    .get(consumer)
+                    .map_or("global only", String::as_str);
+                format!("{id} at {}:{}", span["line"], span["col"])
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Refusal::new(format!("{evaluation} is shared by consumers with conflicting filters: {consumers}."))
+            .code(AMBIGUOUS).at(site)
+            .hint("Give these consumers the same filters or author separate table VARs for independent evaluations.")
+    }
+}

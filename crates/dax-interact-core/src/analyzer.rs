@@ -7,7 +7,9 @@ use std::collections::{HashMap, HashSet};
 mod cards;
 mod output;
 mod packet;
+mod targets;
 pub(crate) use output::{HighlightOutput, HighlightPair};
+pub(crate) use targets::TargetFilter;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Projection {
@@ -78,6 +80,7 @@ pub(crate) struct Plan {
     pub variables: IndexMap<Id, Variable>,
     pub parameters: Vec<Id>,
     pub sites: Vec<Site>,
+    pub target_owners: IndexMap<Id, String>,
     placement_resets: Vec<PlacementReset>,
     context_ranks: HashSet<Span>,
     context_sort_aliases: HashSet<String>,
@@ -165,6 +168,7 @@ impl Plan {
             variables: IndexMap::new(),
             parameters: vec![],
             sites: vec![],
+            target_owners: IndexMap::new(),
             placement_resets: vec![],
             context_ranks: HashSet::new(),
             context_sort_aliases: HashSet::new(),
@@ -433,6 +437,9 @@ impl Plan {
             }
             self.finish_sites();
             self.index_packet_sites();
+            if let Some(targets) = config["targets"].as_object().filter(|map| !map.is_empty()) {
+                self.resolve_targets(targets);
+            }
             self.finish_resets();
             self.diagnose_resets(resets);
         }

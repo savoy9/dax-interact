@@ -1,5 +1,5 @@
 import type { Binding, Field, HighlightSelection, InteractionRequest, ModelSchema, OutputColumn, OutputLineage, OutputReference,
-  OutputSource, Predicate, QueryBinding, QueryConfig, Scalar, SlicerOptions, Values } from "./contracts.js";
+  OutputSource, Predicate, QueryBinding, QueryConfig, Scalar, SlicerOptions, TargetInteraction, TargetSelector, Values } from "./contracts.js";
 
 // JSON.stringify would otherwise silently turn non-finite numbers into DAX blanks.
 function finiteNumbers(_key: string, value: unknown) {
@@ -156,7 +156,20 @@ function inspectedReference(ref: OutputReference) {
   return { name: inspectedScalar(ref.name), ordinal: inspectedScalar(ref.ordinal) };
 }
 
-function projectConfig({ parameters, bindings, expectedOutputs }: QueryConfig, mode: ConfigMode) {
+function targetMap<T, U>(input: Record<string, T>, convert: (item: T) => U, validate: boolean) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    if (!validate) return inspectedScalar(input);
+    throw new TypeError("Expected a target map.");
+  }
+  return Object.fromEntries(Object.entries(input).map(([id, item]) => [id, convert(item)]));
+}
+
+function targetFields(input: object, keys: string[]) {
+  if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).some(k => !keys.includes(k)))
+    throw new TypeError(`Expected a target object with only ${keys.join(", ")}.`);
+}
+
+function projectConfig({ parameters, bindings, targets, expectedOutputs }: QueryConfig, mode: ConfigMode) {
   const validate = mode !== "inspection";
   // Retain malformed values at their own position, never fall back to enclosing host objects.
   function project<T, U>(input: T, convert: (value: T) => U) {
@@ -183,6 +196,20 @@ function projectConfig({ parameters, bindings, expectedOutputs }: QueryConfig, m
       componentIds: componentIds === undefined ? undefined : list(componentIds, text),
       groupingKeys: list(groupingKeys, reference),
       highlightOutputs: list(highlightOutputs, selection),
+    };
+  }
+  function selector(item: TargetSelector) {
+    if (validate) targetFields(item, ["tableVar", "discriminators"]);
+    const { tableVar, discriminators } = item;
+    return {
+      tableVar: text(tableVar),
+      discriminators: discriminators === undefined ? undefined : targetMap(discriminators, literal => {
+        if (!validate) return inspectedScalar(literal);
+        if (literal !== null && !["string", "number", "boolean"].includes(typeof literal) ||
+            Number.isInteger(literal) && !Number.isSafeInteger(literal))
+          throw new TypeError("Expected a scalar discriminator with safe integer precision.");
+        return literal;
+      }, validate),
     };
   }
   function outputSource({ kind, table, name }: OutputSource) {
@@ -223,6 +250,7 @@ function projectConfig({ parameters, bindings, expectedOutputs }: QueryConfig, m
     }
   }
   return {
+    targets: targets === undefined ? undefined : targetMap(targets, items => list(items, selector), validate),
     bindings: bindings === undefined ? undefined : project(bindings, entries => {
       if (!entries || typeof entries !== "object" || Array.isArray(entries)) {
         if (!validate) return inspectedScalar(entries);
@@ -249,6 +277,8 @@ function cursorScalar(v: Scalar) {
 }
 
 export function slicerJson(o: SlicerOptions, request: InteractionRequest) {
+  if (request.targets !== undefined)
+    throw new TypeError("Slicer queries accept global filters only. Resolve target filters before building a slicer.");
   if (o.pageSize !== undefined && (!Number.isSafeInteger(o.pageSize) || o.pageSize <= 0))
     throw new TypeError("Expected a positive safe integer page size.");
   const { nonEmptyMeasure, after } = o;
@@ -262,10 +292,21 @@ export function slicerJson(o: SlicerOptions, request: InteractionRequest) {
 
 function projectRequest(r: InteractionRequest, explain: boolean | undefined, validate = true) {
   const filter = validate ? predicate : (p: Predicate) => predicate(p, false);
+  const reference = (ref: OutputReference) => validate ? outputReference(ref, "request") : inspectedReference(ref);
+  function interaction(item: TargetInteraction) {
+    if (validate) targetFields(item, ["filters", "highlights", "highlightOutputs"]);
+    const { filters, highlights, highlightOutputs } = item;
+    return {
+      filters: filters === undefined ? undefined : copy(filters, filter),
+      highlights: highlights === undefined ? undefined : copy(highlights, filter),
+      highlightOutputs: highlightOutputs === undefined ? undefined : copy(highlightOutputs, reference),
+    };
+  }
   return {
     explain,
+    targets: r.targets === undefined ? undefined : targetMap(r.targets, interaction, validate),
     filters: optional(r.filters, filter), highlights: optional(r.highlights, filter),
-    highlightOutputs: optional(r.highlightOutputs, ref => validate ? outputReference(ref, "request") : inspectedReference(ref)),
+    highlightOutputs: optional(r.highlightOutputs, reference),
     highlightMode: r.highlightMode, baselineCached: r.baselineCached,
     orderBy: optional(r.orderBy, key => ({ direction: key.direction,
       ...(key.alias !== undefined ? { alias: key.alias } : { column: field(key.column) }) })),
@@ -306,8 +347,8 @@ export function refusedInput(request: InteractionRequest, query: QueryConfig): {
   } catch (error) {
     if (!(error instanceof TypeError)) throw error;
     // Malformed JavaScript inputs (e.g. an unknown predicate) can fail projection itself.
-    const { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters } = request;
-    input = { explain, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters };
+    const { explain, targets, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters } = request;
+    input = { explain, targets, filters, highlights, highlightOutputs, highlightMode, baselineCached, orderBy, startAt, parameters };
   }
   const config = request.config && projectConfig(request.config, "inspection");
   const snapshot = plainData({ input: { ...input, config }, ...projectConfig(query, "inspection") });
