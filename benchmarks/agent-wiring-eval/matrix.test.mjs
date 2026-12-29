@@ -315,8 +315,12 @@ test("gradeTrial uses the frozen T3 repair and real Arrow replay, not developmen
     return incident.source === "replay" && incident.evidence.includes("503");
   };
   stub.replay.runner = async () => {
-    if ([1, 3, 4].includes(++calls)) throw new Error("503 private transport failure");
-    if (calls === 5) return { error: { code: "DAX", message: "private DAX engine error" }, resultSets: [] };
+    if ([1, 3, 4].includes(++calls)) throw Object.assign(new Error("private transport failure"), {
+      response: { data: { error: { code: "503" } } },
+    });
+    if (calls === 5) return { error: { code: "DAX", "pbi.error": {
+      details: [{ detail: { value: "private DAX engine error" } }],
+    } }, resultSets: [] };
     if (calls === 6) throw new Error("unconfirmed transport error");
     if (calls === 7) throw new Error("unavailable");
     return { resultSets: [table("42")] };
@@ -330,7 +334,7 @@ test("gradeTrial uses the frozen T3 repair and real Arrow replay, not developmen
   assert.equal(results[2].tier2.verdict, "executionFailure");
   assert.equal(results[2].evidence[0].requestId, "0:0");
   assert.equal(results[2].evidence[0].source, "engine");
-  assert.match(results[2].evidence[0].evidence, /code.*DAX.*message.*private DAX engine error/s);
+  assert.match(results[2].evidence[0].evidence, /code.*DAX.*value.*private DAX engine error/s);
   assert.match(results[3].evidence[0].evidence, /unconfirmed transport/);
   assert.match(results[4].evidence[0].confirmationError, /private confirmation/);
   assert.equal(calls, 8);

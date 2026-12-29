@@ -9,7 +9,9 @@ const controls = ["positive", "intentionalEmpty"];
 export const verdictPass = Object.freeze({
   match: true, different: false, executionFailure: false, invalidTest: null, inconclusive: null,
 });
-export const describeError = error => typeof error === "string" ? error : inspect(error, { customInspect: false });
+export const describeError = error => typeof error === "string" ? error : inspect(error, {
+  customInspect: false, depth: null, maxArrayLength: null, maxStringLength: null,
+});
 const stateKeys = ["month", "systems", "productTypes", "account", "type", "drill"];
 const duration = value => value == null || (Number.isFinite(value) && value >= 0);
 const skipped = item => item.skipped !== undefined && item.skipped !== false;
