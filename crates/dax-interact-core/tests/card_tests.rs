@@ -290,6 +290,33 @@ fn a_sibling_selection_cannot_recompute_a_card_filter_argument() {
 }
 
 #[test]
+fn inline_date_tables_do_not_inherit_sibling_selections() {
+    for period in [
+        "DATESYTD('Trend Date'[Month Start])",
+        "DATEADD('Trend Date'[Month Start], -1, MONTH)",
+    ] {
+        let query = format!(r#"EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), {period})"#);
+        for model in [None, Some(&schema_value())] {
+            let result = run_rewrite(&query, &json!({"filters":[date_filter()]}), model);
+            assert_eq!(result["status"], "refused", "{result}");
+            assert!(
+                result["dax"].is_null() && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET")
+            );
+        }
+    }
+}
+
+#[test]
+fn unresolved_explicit_projection_cannot_redirect_filters_to_another_card() {
+    let query = r#"EVALUATE CROSSJOIN(ROW("Sales", [Net sales EUR]),
+-- @dax-interact: filter-target
+SELECTCOLUMNS(VALUES('Account'[Key]), "K", 'Account'[Key]))"#;
+    let result = run_rewrite(query, &account_request(), Some(&schema_value()));
+    assert_eq!(result["status"], "refused", "{result}");
+    assert!(result["dax"].is_null() && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+}
+
+#[test]
 fn explicit_placement_on_a_non_card_operand_precedes_card_inference() {
     for hint in ["ignore-filters", "filter-target"] {
         let input = "VALUES('Account'[Key])";
@@ -314,6 +341,27 @@ fn explicit_placement_on_a_non_card_operand_precedes_card_inference() {
             assert_eq!(
                 dax.contains("CALCULATETABLE(ROW("),
                 hint == "ignore-filters",
+                "{dax}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_operand_hints_take_effect_in_either_order() {
+    let row = r#"ROW("Sales", [Net sales EUR], "Seen", COUNTROWS(keysSeen))"#;
+    for hint in ["ignore-filters", "filter-target"] {
+        let marked = format!("-- @dax-interact: {hint}\nkeysSeen");
+        for operands in [format!("{row}, {marked}"), format!("{marked}, {row}")] {
+            let query = format!(
+                "DEFINE VAR keysSeen = VALUES('Account'[Key])\nEVALUATE CROSSJOIN({operands})"
+            );
+            let result = success(&query, &account_request(), Some(&schema_value()));
+            let dax = result["dax"].as_str().unwrap();
+            assert_eq!(result["appliedStrategy"]["injectedSites"], 1, "{dax}");
+            assert_eq!(
+                dax.contains("VAR keysSeen = CALCULATETABLE("),
+                hint == "filter-target",
                 "{dax}"
             );
         }

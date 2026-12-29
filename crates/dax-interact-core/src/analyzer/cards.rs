@@ -108,12 +108,41 @@ impl Plan {
     }
 
     pub(super) fn visit_cards(&mut self, args: &[Id]) {
-        for &operand in args {
-            let Some(projection) = self.card_projection(operand) else {
-                if self.has_hints && self.explicit_card_placement(operand) {
-                    self.visit(operand, false, "", false);
+        // A sibling may also use this materialization. Settle explicit
+        // placement before a consumer can visit its definition implicitly.
+        let mut placements = IndexMap::new();
+        if self.has_hints {
+            for &operand in args {
+                let mut hint = "";
+                let source = self.follow_input(operand, |node| {
+                    let placement = self.hint(node);
+                    if !placement.is_empty() {
+                        hint = placement;
+                    }
+                });
+                if hint.is_empty() {
                     continue;
                 }
+                if let Some((_, previous)) = placements.insert(source, (operand, hint))
+                    && previous != hint
+                {
+                    self.ambiguous(operand);
+                    return;
+                }
+            }
+            for (&source, &(operand, hint)) in &placements {
+                self.visit(operand, false, hint, false);
+                if hint == "target" && !self.sites.iter().any(|s| s.node == source && s.forced) {
+                    self.ambiguous(operand);
+                    return;
+                }
+            }
+        }
+        for &operand in args {
+            if !placements.is_empty() && placements.contains_key(&self.resolve_input(operand)) {
+                continue;
+            }
+            let Some(projection) = self.card_projection(operand) else {
                 self.state.ambiguous = true;
                 self.diagnostic(
                     "DAXR2004_AMBIGUOUS_FILTER_TARGET",
@@ -129,40 +158,23 @@ impl Plan {
         }
     }
 
-    fn explicit_card_placement(&self, mut operand: Id) -> bool {
-        let ast = &self.ast;
-        let mut seen = HashSet::new();
-        while seen.insert(operand) {
-            let e = ast.unwrap(operand);
-            if !self.hint(operand).is_empty() || !self.hint(e).is_empty() {
-                return true;
-            }
-            if ast.kind(e) == VariableExpression
-                && let Some(ret) = ast.expr(e)
-            {
-                operand = ret;
-                continue;
-            }
-            let Some(v) = self.resolve_variable(e, true) else {
-                break;
-            };
-            if !self.variable_hint(v).is_empty() {
-                return true;
-            }
-            operand = v.expression;
-        }
-        false
-    }
-
     // Sibling filters are evaluated before the incoming selection takes effect.
     pub(super) fn check_card_filters(&mut self, call: Id, filters: &[Id]) {
+        if filters.is_empty() || self.card_projection(call).is_none() {
+            return;
+        }
         for &filter in filters {
             let name = self.ast.function(self.ast.unwrap(filter));
             if filter_modifier(name) && name != "KEEPFILTERS" {
                 continue;
             }
-            if (self.reads(filter) || self.evaluates(filter))
-                && self.card_projection(call).is_some()
+            if self.reads(filter)
+                || self.evaluates(filter)
+                || self.nodes(filter).any(|n| {
+                    self.ast.kind(n) == CallExpression
+                        && !table_function(self.ast.function(n))
+                        && !self.scalar_card_inputs(n)
+                })
             {
                 self.state.ambiguous = true;
                 self.diagnostic(

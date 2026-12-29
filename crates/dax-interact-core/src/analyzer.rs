@@ -1384,16 +1384,26 @@ impl Plan {
         })
     }
 
-    fn resolve_input(&self, mut e: Id) -> Id {
+    fn resolve_input(&self, e: Id) -> Id {
+        self.follow_input(e, |_| {})
+    }
+
+    fn follow_input(&self, mut e: Id, mut visit: impl FnMut(Id)) -> Id {
         let mut seen = HashSet::new();
         loop {
+            visit(e);
+            let original = e;
             e = self.ast.unwrap(e);
+            if original != e {
+                visit(e);
+            }
             match self.ast.kind(e) {
                 VariableExpression if let Some(ret) = self.ast.expr(e) => e = ret,
                 IdentifierName
                     if seen.insert(e)
                         && let Some(v) = self.resolve_variable(e, true) =>
                 {
+                    visit(v.declaration);
                     e = v.expression
                 }
                 _ => return e,
