@@ -130,6 +130,7 @@ function complete(local, outputs) {
 // Both physical strategies have already been mapped to two logical tables.
 // Align sparse rows against each side's own baseline, never against the answer key.
 async function alignSeries(input, baseline, local) {
+  let incomplete = false;
   for (const { name } of input.outputs) {
     if (!name.endsWith(":highlight")) continue;
     const keys = baseline.policy?.outputs?.[name]?.keys;
@@ -155,11 +156,21 @@ async function alignSeries(input, baseline, local) {
         physicalQueryCount: side.mappings.filter(request => request.resultSets.some(set =>
           set.mappings.some(m => m.output === base || m.output === name))).length,
       });
-      if (aligned.issue || aligned.extraSubsetRows.length)
-        return side === baseline ? "invalidTest" : aligned.issue === "duplicateIdentity" ? "different" : "inconclusive";
+      if (aligned.issue) {
+        if (side === baseline) return "invalidTest";
+        if (aligned.issue !== "duplicateIdentity") return "inconclusive";
+        // Keep duplicate candidate keys for the typed comparison after scope validation.
+        incomplete = true;
+        continue;
+      }
+      if (aligned.extraSubsetRows.length) {
+        if (side === baseline) return "invalidTest";
+        incomplete = true;
+      }
       side.outputs[name] = aligned.highlighted;
     }
   }
+  return incomplete ? "incomplete" : "aligned";
 }
 
 async function gradeStep(mode, input, plan, replay, report, cache) {
@@ -213,13 +224,14 @@ async function gradeStep(mode, input, plan, replay, report, cache) {
     local.mappings.push(prior.mapping);
   }
   if (input.reused.length) report.reusedCount = input.reused.length;
-  const issue = await alignSeries(input, baseline, local);
-  if (issue) return issue;
+  const alignment = await alignSeries(input, baseline, local);
+  if (alignment === "invalidTest" || alignment === "inconclusive") return alignment;
   const { summary } = replay.compareEvidence({ ...reference, getLocal: () => baseline },
     { ...candidate, getLocal: () => local });
   if (["same", "different"].includes(summary.freshness)) report.freshness = summary.freshness;
   if (summary.status === "executionFailed") return "executionFailure";
   if (summary.candidate?.physicalQueryCount !== input.requests.length) return "inconclusive";
+  if (alignment === "incomplete" && summary.status === "match") return "inconclusive";
   if (summary.status === "match" && (input.task === "T1" || input.interaction.mode === "filter")) {
     for (const { name } of dispatched) {
       const mapping = local.mappings?.find(request => request.resultSets.some(set =>

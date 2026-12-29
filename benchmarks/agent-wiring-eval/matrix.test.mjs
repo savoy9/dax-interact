@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { compareEvidence, loadBaseline, runVerification, saveBaseline }
   from "../../packages/dax-interact/dist/verification-replay.js";
 import { assign, baselineMs } from "./assignment.mjs";
+import { gradeTrace } from "./holdout/grade.mjs";
 import { runMatrix } from "./matrix.mjs";
 import { classify } from "./scorecard.mjs";
 import { trial } from "./trial.mjs";
@@ -211,10 +212,12 @@ test("reject invalid matrix inputs before launch and retain overlapping evidence
   }, "unused"), /same SpaceParts/);
   const findings = classify({ errors: ["invalid dim-to-dim scope", "Vitest WASM asset loading", "unsupported UNION refusal"] });
   assert.deepEqual(findings.map(f => f.category), ["filter-scope", "wasm-bundling", "unsupported-refusal"]);
-  const message = "highlight: initial: unexpected query 1";
-  assert.deepEqual(classify({ errors: [message], checks: {} }), [
-    { category: "filter-scope", provisional: true, evidence: [message] },
-  ]);
+  const { errors } = gradeTrace([{ name: "initial", queries: ["not DAX"] }]);
+  for (const message of ["highlight: initial: unexpected query 1", errors[0], `filter: ${errors[0]}`]) {
+    assert.deepEqual(classify({ errors: [message], checks: {} }), [
+      { category: "filter-scope", provisional: true, evidence: [message] },
+    ]);
+  }
   const invalid = await assign("unused", "unused", { budgetMs: baselineMs }, launcher(child => {
     child.emit("message", { usage: { ...usage, turns: -1 } });
     child.emit("close", 0);

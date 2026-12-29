@@ -14,7 +14,8 @@ export function classify(tier1, tier2) {
   if (tier2?.pass === false) evidence.push(tier2.verdict, ...(tier2.errors ?? []));
   const findings = [];
   for (const [category, pattern] of Object.entries(taxonomy)) {
-    const matches = evidence.filter(text => pattern.test(text.replace(/^(?:filter|highlight|switch): /, "")));
+    const matches = evidence.filter(text => !/unexpected query \d+/i.test(text) &&
+      pattern.test(text.replace(/^(?:filter|highlight|switch): /, "")));
     if (matches.length) findings.push({ category, evidence: matches });
   }
   if (findings.length) return findings;

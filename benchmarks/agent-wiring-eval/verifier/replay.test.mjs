@@ -66,10 +66,17 @@ test("dual and paired traces use one independent Arrow reference and its keyed d
       assert.doesNotMatch(JSON.stringify(report), /private|EVALUATE|__hl_|0\.4/);
     }
     if (arm === "A") {
-      for (const [extra, verdict] of [[["two", "2"], "different"], [["unknown", null], "inconclusive"]]) {
-        const runner = async ({ id }) => ({ resultSets: [id === "0:0" ? table([["one", "0.3"], ["two", "5"]])
+      for (const [extra, sales, identity, verdict] of [
+        [["two", "2"], "5", "offline", "different"],
+        [["two", "2"], "5", "other", "inconclusive"],
+        [["unknown", null], "5", "offline", "inconclusive"],
+        [["unknown", null], "99", "offline", "different"],
+      ]) {
+        const runner = async ({ id }) => ({ resultSets: [id === "0:0" ? table([["one", "0.3"], ["two", sales]])
           : table([["two", "2"], extra])] });
-        const report = await gradeTrial({ task: "T2", mode: "synthetic", trial, plan, replay: { ...replay, runner } });
+        const report = await gradeTrial({ task: "T2", mode: "synthetic", trial, plan, replay: {
+          ...replay, runner, scope: { ...replay.scope, effectiveIdentity: identity },
+        } });
         assert.equal(report.verdict, verdict);
       }
     }
