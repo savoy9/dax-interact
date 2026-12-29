@@ -37,9 +37,7 @@ impl Plan {
                         .qualified(value)
                         .is_some_and(|(t, m)| self.is_measure_in_table(t, m)) => {}
                 CallExpression if scalar_function(ast.function(value)) => {}
-                CallExpression
-                    if !table_function(ast.function(value)) && !ast.args(value).is_empty() =>
-                {
+                CallExpression if !table_function(ast.function(value)) => {
                     pending.extend(ast.args(value));
                 }
                 _ => return false,
@@ -126,14 +124,22 @@ impl Plan {
                 if let Some((_, previous)) = placements.insert(source, (operand, hint))
                     && previous != hint
                 {
-                    self.ambiguous(operand);
+                    self.invalid_card_placement(operand);
                     return;
                 }
             }
+            // A VAR's definition precedes all consumers in its lexical scope.
+            placements.sort_by_key(|&source, _| self.ast.span(source).start);
             for (&source, &(operand, hint)) in &placements {
                 self.visit(operand, false, hint, false);
-                if hint == "target" && !self.sites.iter().any(|s| s.node == source && s.forced) {
-                    self.ambiguous(operand);
+                let mut target = source;
+                while self.ast.function(target) == "TOPN"
+                    && let Some(&input) = self.ast.args(target).get(1)
+                {
+                    target = self.resolve_input(input);
+                }
+                if hint == "target" && !self.sites.iter().any(|s| s.node == target && s.forced) {
+                    self.invalid_card_placement(operand);
                     return;
                 }
             }
@@ -156,6 +162,17 @@ impl Plan {
             self.visit(operand, false, "", false);
             self.mark_card_evaluation(operand, projection);
         }
+    }
+
+    fn invalid_card_placement(&mut self, operand: Id) {
+        // Another forced site must not override a missing explicit target.
+        self.diagnostic(
+            "DAXR2004_AMBIGUOUS_FILTER_TARGET",
+            "Cannot honor the explicit placement for this CROSSJOIN operand.",
+            "Use one consistent hint at the source evaluation or bind a filterSlot.",
+            operand,
+            "error",
+        );
     }
 
     // Sibling filters are evaluated before the incoming selection takes effect.

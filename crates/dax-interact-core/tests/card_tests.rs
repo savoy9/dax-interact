@@ -307,13 +307,45 @@ fn inline_date_tables_do_not_inherit_sibling_selections() {
 }
 
 #[test]
-fn unresolved_explicit_projection_cannot_redirect_filters_to_another_card() {
-    let query = r#"EVALUATE CROSSJOIN(ROW("Sales", [Net sales EUR]),
+fn static_blank_filter_and_delegated_topn_target_remain_supported() {
+    let blank = r#"EVALUATE CALCULATETABLE(ROW("Sales", [Net sales EUR]), TREATAS({BLANK()}, 'Account'[Key]))"#;
+    let result = success(blank, &account_request(), None);
+    assert!(
+        result["dax"]
+            .as_str()
+            .unwrap()
+            .contains("TREATAS({BLANK()}")
+    );
+    let ranked = r#"EVALUATE CROSSJOIN(ROW("Sales", [Net sales EUR]),
 -- @dax-interact: filter-target
-SELECTCOLUMNS(VALUES('Account'[Key]), "K", 'Account'[Key]))"#;
-    let result = run_rewrite(query, &account_request(), Some(&schema_value()));
-    assert_eq!(result["status"], "refused", "{result}");
-    assert!(result["dax"].is_null() && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+TOPN(1, VALUES('Account'[Key]), 'Account'[Key], ASC))"#;
+    let result = success(ranked, &account_request(), None);
+    let dax = result["dax"].as_str().unwrap();
+    assert!(
+        dax.contains("TOPN(1, CALCULATETABLE(VALUES('Account'[Key]),"),
+        "{dax}"
+    );
+}
+
+#[test]
+fn unresolved_explicit_projection_cannot_redirect_filters_to_another_card() {
+    let target = "-- @dax-interact: filter-target\n";
+    let projection =
+        format!(r#"{target}SELECTCOLUMNS(VALUES('Account'[Key]), "K", 'Account'[Key])"#);
+    for hint in ["", target] {
+        let row = format!(r#"{hint}ROW("Sales", [Net sales EUR])"#);
+        for operands in [
+            format!("{row}, {projection}"),
+            format!("{projection}, {row}"),
+        ] {
+            let query = format!("EVALUATE CROSSJOIN({operands})");
+            let result = run_rewrite(&query, &account_request(), Some(&schema_value()));
+            assert_eq!(result["status"], "refused", "{result}");
+            assert!(
+                result["dax"].is_null() && has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET")
+            );
+        }
+    }
 }
 
 #[test]
@@ -349,8 +381,16 @@ fn explicit_placement_on_a_non_card_operand_precedes_card_inference() {
 
 #[test]
 fn shared_operand_hints_take_effect_in_either_order() {
-    let row = r#"ROW("Sales", [Net sales EUR], "Seen", COUNTROWS(keysSeen))"#;
-    for hint in ["ignore-filters", "filter-target"] {
+    let card = r#"ROW("Sales", [Net sales EUR], "Seen", COUNTROWS(keysSeen))"#;
+    for (row, hint, sites) in [
+        (card.to_owned(), "ignore-filters", 1),
+        (card.to_owned(), "filter-target", 1),
+        (
+            format!("-- @dax-interact: filter-target\n{card}"),
+            "filter-target",
+            2,
+        ),
+    ] {
         let marked = format!("-- @dax-interact: {hint}\nkeysSeen");
         for operands in [format!("{row}, {marked}"), format!("{marked}, {row}")] {
             let query = format!(
@@ -358,7 +398,7 @@ fn shared_operand_hints_take_effect_in_either_order() {
             );
             let result = success(&query, &account_request(), Some(&schema_value()));
             let dax = result["dax"].as_str().unwrap();
-            assert_eq!(result["appliedStrategy"]["injectedSites"], 1, "{dax}");
+            assert_eq!(result["appliedStrategy"]["injectedSites"], sites, "{dax}");
             assert_eq!(
                 dax.contains("VAR keysSeen = CALCULATETABLE("),
                 hint == "filter-target",
