@@ -292,11 +292,13 @@ impl Plan {
             }
             for id in self.live_nodes(roots) {
                 if !self.local_measures.is_empty() {
-                    let member = self.qualified(id).map(|(_, name)| name).or_else(|| {
-                        self.ast
-                            .is_unqualified_member(id)
-                            .then(|| self.ast.name(id))
-                    });
+                    let member = match self.qualified(id) {
+                        Some((table, name)) if self.model.column(table, name).is_none() => {
+                            Some(name)
+                        }
+                        _ if self.ast.is_unqualified_member(id) => Some(self.ast.name(id)),
+                        _ => None,
+                    };
                     if member.is_some_and(|name| self.local_measures.contains(&key(name))) {
                         // A query-defined measure has no model lineage.
                         return None;

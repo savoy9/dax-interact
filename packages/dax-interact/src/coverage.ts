@@ -360,7 +360,9 @@ export async function checkPageCoverage(page: CoveragePage, inputs: CoverageInpu
             const outcome = check(use, required, request);
             const known = expected.get(key);
             const accepted = known?.status === outcome.status && known.code === outcome.code;
-            const failed = outcome.status === "fallback" ? single.has(use.bindingId ?? "") : outcome.status !== "ok" && !accepted;
+            const strictFallback = outcome.strategy?.highlightMode === "dualQuery" && single.has(use.bindingId ?? "");
+            if (strictFallback) outcome.reason = `This binding requires single-query highlighting. ${outcome.reason}`;
+            const failed = strictFallback || (!accepted && outcome.status !== "ok" && outcome.status !== "fallback");
             report.rows.push({ id: key, sourceId, targetId, effect, probe, ...use, ...outcome, accepted, failed });
           }
         }

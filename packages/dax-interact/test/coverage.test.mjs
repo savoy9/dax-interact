@@ -227,6 +227,8 @@ test("filter and highlight checks use prepared evaluation evidence without assum
     ["unreachable", "unreachable"]);
   assert.deepEqual(await check(`DEFINE MEASURE 'Account'[M] = COUNTROWS('Account')
     EVALUATE ROW("Amount", COUNTROWS('Budget Rate') + [M])`), ["unchecked", "unchecked"]);
+  assert.deepEqual(await check(`DEFINE MEASURE 'Account'[Rate] = 1
+    EVALUATE ROW("Amount", SUM('Budget Rate'[Rate]))`), ["unreachable", "unreachable"]);
 });
 
 test("highlight dependencies follow referenced variables and resolve unqualified measures", async () => {
@@ -380,4 +382,23 @@ test("CLI: project binding precedence, selected outputs, human strategy and per-
   assert.equal(strict.rows[0].strategy.highlightMode, "dualQuery");
   assert.equal(strict.rows[0].status, "fallback");
   assert.equal(strict.rows[0].failed, true);
+});
+
+test("CLI: accepting missing structural coverage does not waive a strict dual-query failure", t => {
+  const { write, run } = project(t);
+  const configuration = config({ bars, chart: visual });
+  write("queries/chart.dax", subset.slice(0, -1) + `, "Rate", SUM('Budget Rate'[Rate]))`);
+  const pair = { groupingKeys: [{ ordinal: 0 }], highlightOutputs: [{ name: "Amount" }, { name: "Rate" }] };
+  write("dax-interact.config.json", { schema: "schema.json", queries: {
+    "queries/chart.dax": { bindings: { pair } },
+  } });
+  const expected = run({ configuration }, 1, "--json").rows.map(accept);
+  assert.equal(expected[0].status, "unreachable");
+  const accepted = run({ configuration, expected }, 0, "--json").rows[0];
+  assert.equal(accepted.strategy.highlightMode, "dualQuery");
+  const page = { configuration, expected, requireSingleQuery: ["pair"] };
+  const strict = run(page, 1, "--json").rows[0];
+  assert.equal(strict.accepted, true);
+  assert.equal(strict.failed, true);
+  assert.match(run(page, 1), /unreachable accepted.*FAIL/);
 });

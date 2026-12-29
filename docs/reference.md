@@ -105,7 +105,9 @@ verification against the model to check numerical responsiveness.
 Exit 1 for missing source outputs, new `refused`, `unreachable` or `unchecked`
 rows, or a `fallback` to dual queries on a binding in `requireSingleQuery`.
 Other successful fallbacks are warnings. `requireSingleQuery` must list known
-binding IDs. A strict fallback cannot be waived by `expected`. To accept a
+binding IDs. A strict fallback cannot be waived by `expected`. A row can be
+both `accepted: true` for its structural exception and `failed: true` for a
+dual-query strategy on a strict binding. To accept a
 known `refused`, `unreachable` or `unchecked` row, copy **only** its `id`,
 `status` and `code` from `--json` into `expected`. Matches stay visible
 with `accepted: true`; a different probe, binding, outcome or code is not covered.

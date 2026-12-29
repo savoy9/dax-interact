@@ -47,7 +47,8 @@ function printCoverage(report: CoverageReport) {
   }
   for (const row of report.rows) {
     const { sourceId, probe, effect, targetId, queryId, bindingId, association, strategy, status, code, reason } = row;
-    const verdict = row.accepted ? "accepted" : row.failed ? "FAIL" : status === "fallback" ? "warning" : "";
+    const verdict = row.accepted && row.failed ? "accepted; FAIL" :
+      row.accepted ? "accepted" : row.failed ? "FAIL" : status === "fallback" ? "warning" : "";
     console.log(`${sourceId} ${probe.kind}(${probe.fields.join(", ")}) -> ${targetId} ${effect} ` +
       `${queryId ?? "-"} ${bindingId ?? "-"} (${association}) ${status} ${verdict} ${code}`);
     const mode = strategy?.highlightMode ?? (effect === "highlight" ? "no highlight applied" : "filter");
