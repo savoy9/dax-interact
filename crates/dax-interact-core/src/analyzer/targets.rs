@@ -90,14 +90,16 @@ impl Plan {
             .any(|(node, owner)| owner == id && !self.packet_sites.contains_key(node))
     }
 
-    fn projected_join(&self, consumer: Id) -> Option<Id> {
+    fn projected_join(&self, consumer: Id) -> Option<(Id, Vec<Id>)> {
         let mut call = self.resolve_input(consumer);
+        let mut scalars = vec![];
         while matches!(self.ast.function(call), "SELECTCOLUMNS" | "TOPN")
             && let Some(input) = self.projection_input(call)
         {
+            scalars.extend(self.ast.args(call).into_iter().filter(|&arg| arg != input));
             call = self.resolve_input(input);
             if self.ast.function(call) == "CROSSJOIN" {
-                return Some(call);
+                return Some((call, scalars));
             }
         }
         None
@@ -108,7 +110,7 @@ impl Plan {
     fn index_nested_targets(&mut self) {
         let mut sites = self.packet_sites.clone();
         for branch in self.packet_sites.keys().copied().collect::<Vec<_>>() {
-            let Some(join) = self.projected_join(branch) else {
+            let Some((join, scalars)) = self.projected_join(branch) else {
                 continue;
             };
             let cards = self.ast.args(join);
@@ -131,13 +133,14 @@ impl Plan {
                 }
                 continue;
             }
+            // A TOPN count or MAXX may consume the same join via another VAR
+            // reference. Exclude only the table-input path, not the join node.
+            let outside = self.consumer_nodes(scalars);
             for side in cards {
-                sites.insert(side, self.consumer_sites(side));
+                let nodes = self.consumer_sites(side);
+                sites[&branch].retain(|node| !nodes.contains(node) || outside.contains(node));
+                sites.insert(side, nodes);
             }
-            // Follow the other paths independently: a TOPN count or a projected
-            // MAXX can reference the same scalar as a selected card.
-            let outside = self.consumer_nodes(branch, Some(join));
-            sites[&branch].retain(|node| outside.contains(node));
         }
         self.nested_filter_sites = Some(sites);
     }
@@ -156,11 +159,11 @@ impl Plan {
                 .live_nodes(vec![root])
                 .filter(|&id| self.ast.kind(id) == IdentifierName && eq(self.ast.name(id), name))
                 .filter_map(|id| self.resolve_variable(id, true))
-                .filter(|v| seen.insert(v.declaration));
+                .filter(|v| seen.insert(v.declaration) && self.is_table(v.expression));
             let Some(var) = vars.next() else {
                 return Ok(matches);
             };
-            if vars.next().is_some() || !self.is_table(var.expression) {
+            if vars.next().is_some() {
                 return Err((
                     var.declaration,
                     format!("Expected a unique table VAR '{name}'."),
@@ -172,7 +175,7 @@ impl Plan {
             for &consumer in self.packet_sites.keys() {
                 if self.uses_table_input(consumer, var.declaration) {
                     matches.push(consumer);
-                } else if let Some(join) = self.projected_join(consumer) {
+                } else if let Some((join, _)) = self.projected_join(consumer) {
                     matches.extend(
                         self.ast
                             .args(join)
@@ -400,6 +403,18 @@ impl Plan {
             if !covered.contains(&self.target_owners[consumer]) {
                 return Err(self.missing_target_site(*consumer));
             }
+            if let Some(input) = self.missing_measure_site(*consumer, sites) {
+                let target = &self.target_owners[consumer];
+                let name = self.ast.name(input);
+                return Err(Refusal::new(format!(
+                    "Target '{target}' uses a measure that reads VAR {name} without a filter site."
+                ))
+                .code(AMBIGUOUS)
+                .at(input)
+                .hint(
+                    "Expose the VAR as a table input or move the calculation into the measure.",
+                ));
+            }
             self.check_card_membership(*consumer, scope)?;
         }
         Ok(())
@@ -425,7 +440,9 @@ impl Plan {
             && !self.filter_consumers().iter().any(|(&branch, sites)| {
                 !sites.is_empty()
                     && !scope.consumers.contains(&branch)
-                    && self.projected_join(branch) == Some(join)
+                    && self
+                        .projected_join(branch)
+                        .is_some_and(|(source, _)| source == join)
             })
         {
             return Ok(());

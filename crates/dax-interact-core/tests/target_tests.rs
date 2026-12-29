@@ -407,6 +407,29 @@ fn target_var_follows_local_root_and_iterator_row_inputs() {
     let ambiguous = r#"EVALUATE CROSSJOIN(VAR Cards = ROW("Sales", [Net sales EUR]) RETURN Cards, VAR Cards = ROW("Other", [Invoiced EUR]) RETURN Cards)"#;
     let request = json!({"config":{"targets":{"chosen":[{"tableVar":"Cards"}]}},"targets":{"chosen":account_request()}});
     refused(&run_rewrite(ambiguous, &request, None), "unique table VAR");
+    let scalar = ambiguous.replace(
+        r#"ROW("Other", [Invoiced EUR]) RETURN Cards"#,
+        r#"[Invoiced EUR] RETURN ROW("Other", Cards)"#,
+    );
+    let result = success(&scalar, &request, None);
+    assert_eq!(result["appliedStrategy"]["injectedSites"], 1, "{result}");
+}
+
+#[test]
+fn captured_tables_require_live_measure_references_and_a_placement() {
+    let dax = r#"DEFINE VAR Shared = ROW("S", [Net sales EUR])
+        MEASURE 'Invoices'[Account Type] = SUMX(Shared, [S])
+        EVALUATE CROSSJOIN(Shared, ROW("C", SELECTEDVALUE('Account'[Account Type])))"#;
+    let request = json!({"config":{"targets":{"one":[{"tableVar":"Shared"}]}},"targets":{"one":account_request()}});
+    success(dax, &request, None);
+    let captured = r#"DEFINE VAR Shared = ROW("S", [Net sales EUR])
+        MEASURE 'Invoices'[Copy] = SUMX(Shared, [S])
+        EVALUATE CROSSJOIN(VAR Cards = ROW("C", [Copy]) RETURN Cards, ROW("Other", [Invoiced EUR]))"#;
+    let request = json!({"config":{"targets":{"one":[{"tableVar":"Cards"}]}},"targets":{"one":account_request()}});
+    refused(
+        &run_rewrite(captured, &request, Some(&schema_value())),
+        "VAR Shared",
+    );
 }
 
 #[test]
@@ -682,6 +705,24 @@ fn a_blank_suppressing_card_cannot_remove_an_unselected_sibling() {
         );
         assert_eq!(clear["dax"], dax);
     }
+}
+
+#[test]
+fn a_topn_scalar_can_consume_the_same_join_as_the_table_input() {
+    let dax = r#"DEFINE VAR SalesCards = ROW("Sales", [Net sales EUR])
+        VAR OtherCards = ROW("Other", [Invoiced EUR])
+        VAR Packet = CROSSJOIN(SalesCards, OtherCards)
+        EVALUATE TOPN(IF(MAXX(Packet,[Sales])>0,1,0), Packet, [Sales], DESC)"#;
+    let request = json!({"config":{"targets":{"one":[{"tableVar":"SalesCards"}]}},"targets":{"one":account_request()}});
+    refused(
+        &run_rewrite(dax, &request, Some(&schema_value())),
+        "VAR SalesCards",
+    );
+    success(
+        &dax.replace("IF(MAXX(Packet,[Sales])>0,1,0)", "1"),
+        &request,
+        None,
+    );
 }
 
 #[test]

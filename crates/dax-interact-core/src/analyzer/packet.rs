@@ -18,7 +18,7 @@ impl Plan {
     }
 
     pub(super) fn consumer_sites(&self, branch: Id) -> Vec<Id> {
-        let live = self.consumer_nodes(branch, None);
+        let live = self.consumer_nodes(vec![branch]);
         self.sites
             .iter()
             .map(|s| s.node)
@@ -26,15 +26,15 @@ impl Plan {
             .collect()
     }
 
-    pub(super) fn consumer_nodes(&self, branch: Id, excluded: Option<Id>) -> HashSet<Id> {
-        let mut live: HashSet<_> = self.live_nodes_except(vec![branch], excluded).collect();
+    pub(super) fn consumer_nodes(&self, roots: Vec<Id>) -> HashSet<Id> {
+        let mut live: HashSet<_> = self.live_nodes(roots).collect();
         if !self.local_measures.is_empty() {
             let mut captures = vec![];
             self.measure_input(&live, |expr| {
                 captures.push(expr);
                 false
             });
-            live.extend(self.live_nodes_except(captures, excluded));
+            live.extend(self.live_nodes(captures));
         }
         live
     }
@@ -268,6 +268,26 @@ impl Plan {
         Ok(input)
     }
 
+    pub(super) fn missing_measure_site(&self, consumer: Id, sites: &[&Site]) -> Option<Id> {
+        if self.local_measures.is_empty() {
+            return None;
+        }
+        let live = self.live_nodes(vec![consumer]).collect();
+        self.measure_input(&live, |expr| {
+            let input = self.resolve_input(expr);
+            if self.literal_row(input) || self.packet_constant(input) {
+                return false;
+            }
+            let dependencies: HashSet<_> = self.live_nodes(vec![input]).collect();
+            !sites.iter().any(|site| dependencies.contains(&site.node))
+                && (self.is_table(input)
+                    || self.evaluates(input)
+                    || self
+                        .nodes(input)
+                        .any(|n| context_function(self.ast.function(n))))
+        })
+    }
+
     // A filter around a measure cannot reevaluate a query VAR captured by
     // its definition. Follow only referenced measures, in either DEFINE order.
     fn measure_input(&self, live: &HashSet<Id>, mut matches: impl FnMut(Id) -> bool) -> Option<Id> {
@@ -276,9 +296,9 @@ impl Plan {
         let mut measures = HashMap::new();
         for id in ast.children(define) {
             if ast.kind(id) == MeasureDefinition
-                && let Some((_, name)) = self.qualified(*ast.children(id).first()?)
+                && let Some((table, name)) = self.qualified(*ast.children(id).first()?)
             {
-                measures.insert(key(name), ast.expr(id)?);
+                measures.insert(key(name), (table, ast.expr(id)?));
             }
         }
         if measures.is_empty() {
@@ -318,11 +338,17 @@ impl Plan {
                 }
             }
             let name = match self.qualified(id) {
-                Some((_, name)) => name,
+                Some((table, name))
+                    if measures
+                        .get(&key(name))
+                        .is_some_and(|(owner, _)| eq(owner, table)) =>
+                {
+                    name
+                }
                 None if ast.is_unqualified_member(id) => ast.name(id),
                 _ => continue,
             };
-            if let Some(expr) = measures.remove(&key(name)) {
+            if let Some((_, expr)) = measures.remove(&key(name)) {
                 pending.push(expr);
             }
         }
