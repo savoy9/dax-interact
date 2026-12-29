@@ -389,7 +389,10 @@ export function alignHighlights(options: HighlightOptions | SelectedHighlightOpt
   const baselineFields = [...keys, ...targets];
   const highlightFields = [...(paired ? baselineFields : sourceKeys), ...sources];
   const declared = new Set(baselineFields);
-  if (declared.size !== baselineFields.length || new Set(highlightFields).size !== highlightFields.length)
+  const ambiguousSources = new Set(highlightFields).size !== highlightFields.length;
+  if (!legacy && paired && declared.size === baselineFields.length && ambiguousSources)
+    throw new MissingHighlightPair("Ambiguous mapping: highlight pairs must have distinct source columns.");
+  if (declared.size !== baselineFields.length || ambiguousSources)
     throw new Error("Ambiguous mapping: grouping keys and measure columns must be distinct in each table.");
   if (pairedPresence !== undefined && (!paired || !Array.isArray(pairedPresence) || pairedPresence.length !== baseline.rows.length))
     throw new MissingHighlightPair("pairedPresence requires one boolean per singleQuery row.");

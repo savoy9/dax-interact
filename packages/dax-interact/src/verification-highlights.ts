@@ -52,9 +52,32 @@ function connectorTable({ columns, rows }: LogicalTable) {
 }
 
 function logicalRows(rows: readonly (readonly unknown[])[], width: number): rows is LogicalCell[][] {
-  return Array.isArray(rows) && rows.every(row => Array.isArray(row) && row.length === width &&
-    row.every(cell => cell === null || typeof cell === "string" || typeof cell === "boolean" ||
-      typeof cell === "bigint" || Number.isFinite(cell)));
+  if (!Array.isArray(rows)) return false;
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== width) return false;
+    for (const value of row) {
+      if (value !== null && typeof value !== "string" && typeof value !== "boolean" &&
+          typeof value !== "bigint" && !Number.isFinite(value)) return false;
+    }
+  }
+  return true;
+}
+
+function validAdditions(added: HighlightObservation["addedOutputColumns"], width: number) {
+  if (added === undefined) return true;
+  if (!Array.isArray(added)) return false;
+  const positions = new Set<number>();
+  for (const column of added) {
+    if (typeof column?.name !== "string" || !column.name.trim()) return false;
+    if (column.role === "highlight") {
+      if (typeof column.baseline?.name !== "string" || !column.baseline.name.trim()) return false;
+    } else if (column.role !== "sortHelper") return false;
+    const { ordinal } = column;
+    if (ordinal === null) continue;
+    if (!Number.isInteger(ordinal) || ordinal < 0 || ordinal >= width || positions.has(ordinal)) return false;
+    positions.add(ordinal);
+  }
+  return true;
 }
 
 /** Local, value-bearing evidence. Share the comparison report instead. */
@@ -73,12 +96,11 @@ export function highlightEvidence(contract: HighlightContract, observation: High
   const subset = mode === "dualQuery" ? highlightTable : mode === "highlightOnly" ? table : undefined;
   if (!baseline || !table || (mode === "dualQuery" && !subset)) return { issue: "missingTable" };
   for (const observed of subset ? [baseline, subset] : [baseline]) {
-    if (!Array.isArray(observed.columns) ||
-        observed.columns.some(c => typeof c?.name !== "string" || !c.name.trim())) return { issue: "missingColumns" };
+    if (!Array.isArray(observed.columns)) return { issue: "missingColumns" };
+    for (const c of observed.columns)
+      if (typeof c?.name !== "string" || !c.name.trim()) return { issue: "missingColumns" };
   }
-  if (addedOutputColumns !== undefined && (!Array.isArray(addedOutputColumns) ||
-      addedOutputColumns.some(c => !c?.name || (c.role === "highlight" && !c.baseline?.name))))
-    return { issue: "missingPairs" };
+  if (!validAdditions(addedOutputColumns, baseline.columns.length)) return { issue: "missingPairs" };
 
   let aligned;
   try {
@@ -138,16 +160,23 @@ function membership({ baseline, keyPositions, matched, missingMembership }: Alig
   };
 }
 
-// Only an all-BLANK paired row can also describe an absent group. Try that
-// interpretation on keys where the other observation isn't already all BLANK.
+// A paired BLANK may stand for an absent group. Try that interpretation for
+// the whole group, never overwriting an independently different selected value.
 function possibleAbsence(side: Aligned, other: Aligned, contract: HighlightContract): LogicalTable {
   if (!side.missingMembership) return side.highlighted;
   const key = (e: Aligned, row: readonly LogicalCell[]) => signature(
     e.keyPositions.map(i => cell(row[i], e.highlighted.columns[i].type!)!), e.keyPositions.map((_, i) => i));
-  const nonblank = new Set(other.highlighted.rows.filter(row => other.selectedPositions.some(i => row[i] !== null))
+  const replaceable = (e: Aligned, row: readonly LogicalCell[]) => e.selectedPositions.every((position, i) => {
+    if (row[position] === null) return true;
+    const value = cell(row[position], e.highlighted.columns[position].type!);
+    return contract.highlightOutputs[i].missing === 0 && typeof value === "object" && value?.n === 0n;
+  });
+  const possibleKeys = new Set(other.highlighted.rows.filter(row =>
+    (other.missingMembership && replaceable(other, row)) ||
+    other.selectedPositions.every((p, i) => contract.highlightOutputs[i].missing !== 0 || row[p] !== null))
     .map(row => key(other, row)));
   const rows = side.highlighted.rows.map(row => {
-    if (!side.selectedPositions.every(i => row[i] === null) || !nonblank.has(key(side, row))) return row;
+    if (!replaceable(side, row) || !possibleKeys.has(key(side, row))) return row;
     const alternative = row.slice();
     side.selectedPositions.forEach((position, i) => alternative[position] = contract.highlightOutputs[i].missing ?? null);
     return alternative;
@@ -184,10 +213,18 @@ export function compareHighlightOutputs(contract: HighlightContract, reference: 
       contract.highlightOutputs.some(o => o.missing === 0)) {
     const alternative = compareLogicalOutputs({ highlighted: possibleAbsence(a, b, contract) },
       { highlighted: possibleAbsence(b, a, contract) }, { outputs: { highlighted: data }, tolerance });
-    if (alternative.status !== "different") {
-      return { ...report, ...comparison, status: comparison.outputs.baseline.status === "different" ? "different" : "inconclusive",
-        outputs: { ...comparison.outputs, highlighted: { status: "inconclusive" } } };
-    }
+    const different = alternative.status === "different";
+    return { ...report,
+      status: different || comparison.outputs.baseline.status === "different" ? "different" : "inconclusive",
+      outputs: { ...comparison.outputs, highlighted: different ? alternative.outputs.highlighted : { status: "inconclusive" } },
+      getCounterexample(name) {
+        if (name !== "highlighted") return comparison.getCounterexample(name);
+        const example = alternative.getCounterexample(name);
+        // Use the independent mismatch's indices, but show the actual observations.
+        if (example?.reference?.index !== undefined) example.reference.row = a.highlighted.rows[example.reference.index];
+        if (example?.candidate?.index !== undefined) example.candidate.row = b.highlighted.rows[example.candidate.index];
+        return example;
+      } };
   }
   const incomplete = report.issues.reference.length || report.issues.candidate.length;
   return { ...report, ...comparison, status: incomplete && comparison.status === "match" ? "inconclusive" : comparison.status };

@@ -141,24 +141,41 @@ test("unknown paired membership can explain a missing replacement but not unrela
   const changedBaseline = { ...dual, table: { ...baseline, rows: baseline.rows.with(0, [1, 101, 20, 5]) } };
   assert.equal(compareHighlightOutputs(contract, unknown, changedBaseline).status, "different");
   const changedSubset = { ...dual, highlightTable: { ...subset, rows: subset.rows.with(0, [99, 16, 4, 3]) } };
-  assert.equal(compareHighlightOutputs(contract, unknown, changedSubset).status, "different");
+  const independent = compareHighlightOutputs(contract, unknown, changedSubset);
+  assert.equal(independent.status, "different");
+  assert.deepEqual(independent.getCounterexample("highlighted").reference.row, [4, 15, 3, 8]);
+  const returned = { ...dual, highlightTable: { ...subset, rows: [...subset.rows, [7, 90, 3, null]] } };
+  const example = compareHighlightOutputs(contract, unknown, returned).getCounterexample("highlighted");
+  assert.deepEqual(example.reference.row, [3, null, null, 7]);
+  assert.deepEqual(example.candidate.row, [3, 90, null, 7]);
   const wrong = { ...unknown, table: { ...paired.table, rows: paired.table.rows.with(2, [3, 300, 60, 7, null, 9]) } };
   assert.equal(compareHighlightOutputs(contract, wrong, dual).status, "different");
+  const zeros = { ...contract, highlightOutputs: [{ name: "Sales", missing: 0 }, { ordinal: 2, missing: 0 }] };
+  const mixed = { ...unknown, table: { ...paired.table, rows: paired.table.rows.with(2, [3, 300, 60, 7, "0.0", null]) } };
+  assert.equal(compareHighlightOutputs(zeros, mixed, dual).status, "inconclusive");
 });
 
 test("malformed observations are inconclusive; invalid author selections still throw", () => {
+  const sparse = structuredClone(dual);
+  delete sparse.highlightTable.rows[0][0];
+  const pair = changes => ({ ...paired, addedOutputColumns: [
+    { ...paired.addedOutputColumns[0], ...changes }, paired.addedOutputColumns[1],
+  ] });
   for (const [candidate, issue] of [
+    [sparse, "invalidRow"],
     [{ ...dual, table: { ...baseline, rows: [[1, 100]] } }, "invalidRow"],
     [{ ...cached, table: { ...subset, rows: [[99, Infinity, 4, 3]] } }, "invalidRow"],
     [{ ...dual, highlightTable: { ...subset, rows: [[99, 15, 2 ** 53, 3]] } }, "invalidRow"],
-    [{ ...paired, addedOutputColumns: [{ ...paired.addedOutputColumns[0], baseline: undefined },
-      paired.addedOutputColumns[1]] }, "missingPairs"],
+    [pair({ baseline: undefined }), "missingPairs"],
+    [pair({ ordinal: undefined }), "missingPairs"],
+    [pair({ name: "PairA" }), "missingPairs"],
     [{ ...paired, pairedPresence: [true] }, "missingPairs"],
   ]) {
     const report = compareHighlightOutputs(contract, paired, candidate);
     assert.equal(report.status, "inconclusive");
     assert.deepEqual(report.issues.candidate, [issue]);
   }
+  assert.equal(compareHighlightOutputs(contract, pair({ ordinal: null }), dual).status, "match");
   assert.throws(() => compareHighlightOutputs({ ...contract, highlightOutputs: [{ name: "Unknown" }] }, dual, dual),
     /prepared highlight output/);
 });
