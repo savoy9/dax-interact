@@ -4,6 +4,7 @@ use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
+mod cards;
 mod output;
 mod packet;
 pub(crate) use output::{HighlightOutput, HighlightPair};
@@ -119,6 +120,7 @@ struct AnalysisState {
     top_count_variables: HashMap<usize, bool>,
     required_scalars: HashSet<usize>,
     required_locals: IndexMap<usize, Variable>,
+    card_scalars: HashSet<Id>,
     local_count_variables: IndexMap<usize, Variable>,
     reset_scalars: Vec<(Id, Option<Id>)>,
     grain_visited: HashSet<(usize, Option<usize>)>,
@@ -2331,10 +2333,29 @@ impl Plan {
             TableConstructorExpression | VariableExpression
         ) || self.ast.kind(value) == CallExpression && !scalar_function(self.ast.function(value))
         {
-            if evaluates || forced.is_some() || required {
-                self.ambiguous(expr);
+            if !evaluates && forced.is_none() && !required {
+                return;
             }
-            return;
+            if !self.state.card_scalars.contains(&expr) {
+                self.ambiguous(expr);
+                return;
+            }
+            if self.ast.kind(value) == TableConstructorExpression
+                || !parameters::scalar_compatible(self, expr)
+            {
+                self.state.ambiguous = true;
+                self.diagnostic(
+                    "DAXR2004_AMBIGUOUS_FILTER_TARGET",
+                    &format!(
+                        "Cannot establish a scalar evaluation for card VAR {}.",
+                        self.ast.name(v.declaration)
+                    ),
+                    "Expose the table evaluation separately or bind a filterSlot at its source.",
+                    expr,
+                    "warning",
+                );
+                return;
+            }
         }
         self.sites.push(Site::new(
             expr,
@@ -2830,6 +2851,10 @@ impl Plan {
             return;
         }
         match kind.as_str() {
+            "CROSSJOIN" if !forced && args.len() >= 2 => {
+                self.visit_cards(&args);
+                return;
+            }
             "UNION" if !forced => {
                 if output
                     && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
@@ -3426,6 +3451,9 @@ impl Plan {
             }
         }
         let iterator = matches!(self.ast.function(c), "ADDCOLUMNS" | "SELECTCOLUMNS");
+        let card_input = self.filtered_row_input(c);
+        let card = matches!(self.ast.function(c), "ROW" | "SUMMARIZECOLUMNS")
+            && self.card_projection(c).is_some();
         for p in self.ast.projections(c) {
             let expr = self.ast.without_ignore(p.expression);
             match self.ast.function(c) {
@@ -3463,6 +3491,19 @@ impl Plan {
                     continue;
                 }
                 let value = self.ast.unwrap(dep.expression);
+                if card_input.is_some_and(|input| input.contains(self.ast.span(dep.declaration)))
+                    && self.variable_hint(dep).is_empty()
+                {
+                    // The whole initializer already runs in the card's context.
+                    self.state.reset_scalars.push((dep.expression, None));
+                    if self.is_table(value)
+                        || self.evaluates(value)
+                        || self.reads_filter_context(value)
+                    {
+                        pairable = false;
+                    }
+                    continue;
+                }
                 if self.is_table(value) {
                     let hint = self.variable_hint(dep);
                     if hint == "ignore"
@@ -3476,6 +3517,9 @@ impl Plan {
                     self.visit(dep.expression, false, hint, false);
                     pairable = false;
                 } else {
+                    if card {
+                        self.state.card_scalars.insert(dep.expression);
+                    }
                     let reads = self.reads_filter_context(value);
                     let start = self.ast.span(dep.expression).start;
                     if outer_local {

@@ -506,7 +506,7 @@ fn identifiers(plan: &Plan, declaration: Id) -> Vec<Id> {
         .collect()
 }
 
-fn scalar_compatible(plan: &Plan, node: Id) -> bool {
+pub(crate) fn scalar_compatible(plan: &Plan, node: Id) -> bool {
     let ast = &plan.ast;
     let mut pending = vec![node];
     let mut seen = HashSet::new();

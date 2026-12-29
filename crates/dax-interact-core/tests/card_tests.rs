@@ -1,0 +1,153 @@
+mod common;
+
+use common::*;
+use serde_json::json;
+
+const PERIOD: &str = r#"DEFINE VAR PeriodRows = TREATAS({"2026-01"}, 'Trend Date'[Year Month])"#;
+const VALUES: &str = r#"VAR ym = INT([Net sales EUR] / 100)
+VAR caption = VAR startDay = DATE(INT(ym / 100), MOD(ym, 100), 1)
+              RETURN FORMAT(EOMONTH(startDay, -1), "mmm yyyy")
+RETURN ROW("Previous", caption, "Amount", [Net sales EUR])"#;
+const SUMMARY: &str =
+    r#"SUMMARIZECOLUMNS(PeriodRows, "Current", IGNORE('Invoices'[Invoiced EUR]))"#;
+
+#[test]
+fn card_locals_inherit_their_calculation_without_rewriting_the_scalar_program() {
+    let card = format!("CALCULATETABLE({VALUES}, PeriodRows)");
+    for (root, expected) in [
+        (card.clone(), vec!["Previous", "Amount"]),
+        (
+            format!("CROSSJOIN({SUMMARY}, {card})"),
+            vec!["Current", "Previous", "Amount"],
+        ),
+    ] {
+        let query = format!("{PERIOD}\nEVALUATE {root}\nORDER BY [Amount] DESC");
+        let schema = schema_value();
+        for model in [None, Some(&schema)] {
+            let analysis = run_analyze(&query, None, model);
+            assert_eq!(analysis["capabilities"]["crossFilter"], true, "{analysis}");
+            assert_eq!(analysis["outputColumnsComplete"], true);
+            let columns = analysis["outputColumns"].as_array().unwrap();
+            assert_eq!(columns.len(), expected.len());
+            for (i, name) in expected.iter().enumerate() {
+                assert_eq!(columns[i]["name"], *name);
+                assert_eq!(columns[i]["ordinal"], i);
+            }
+            let result = run_rewrite(&query, &account_request(), model);
+            let dax = result["dax"].as_str().expect("automatic placement");
+            parse_query_ok(dax);
+            assert!(
+                dax.contains(&format!(
+                    "CALCULATETABLE({VALUES}, PeriodRows, KEEPFILTERS("
+                )),
+                "{dax}"
+            );
+            assert!(dax.ends_with("ORDER BY [Amount] DESC"));
+            if root == card {
+                assert_eq!(result["appliedStrategy"]["injectedSites"], 1);
+            } else {
+                assert_eq!(result["appliedStrategy"]["injectedSites"], 2);
+                assert!(dax.contains(
+                    &SUMMARY.replace("PeriodRows,", "PeriodRows, KEEPFILTERS(__ix_f1),")
+                ));
+                assert!(dax.contains("PeriodRows, KEEPFILTERS(__ix_f1)))"));
+            }
+        }
+    }
+}
+
+#[test]
+fn period_intersection_replacement_and_clear_are_distinct() {
+    let query =
+        format!("{PERIOD}\nEVALUATE CROSSJOIN({SUMMARY}, CALCULATETABLE({VALUES}, PeriodRows))");
+    let mut other_month = date_filter();
+    other_month["values"] = json!(["2026-02"]);
+    let result = success(&query, &json!({"filters":[other_month]}), None);
+    let dax = result["dax"].as_str().unwrap();
+    assert!(dax.contains(r#"VAR __ix_f1 = TREATAS({ "2026-02" }, 'Trend Date'[Year Month])"#));
+    assert!(dax.contains(r#"VAR PeriodRows = TREATAS({"2026-01"}, 'Trend Date'[Year Month])"#));
+    assert!(dax.contains("SUMMARIZECOLUMNS(KEEPFILTERS(PeriodRows), KEEPFILTERS(__ix_f1),"));
+    assert!(dax.ends_with("PeriodRows, KEEPFILTERS(__ix_f1)))"));
+
+    let mut cleared = date_filter();
+    cleared["values"] = json!([]);
+    assert_eq!(
+        success(&query, &json!({"filters":[cleared]}), None)["dax"],
+        query
+    );
+    other_month["mode"] = json!("replace");
+    let replacement = json!({"filters":[other_month]});
+    assert!(run_rewrite(&query, &replacement, Some(&schema_value()))["dax"].is_null());
+
+    let config = json!({"parameters":{"Period":{"kind":"filterValues","column":month_field(),
+        "default":["2026-01"],"onEmpty":"useDefault"}}});
+    let bound = query.replace(r#"{"2026-01"}"#, "@Period");
+    for (filter, selected) in [(other_month, "2026-02"), (cleared, "2026-01")] {
+        let result = success(&bound, &json!({"filters":[filter],"config":config}), None);
+        assert_eq!(
+            result["dax"],
+            bound.replace("@Period", &format!(r#"{{ "{selected}" }}"#))
+        );
+    }
+}
+
+#[test]
+fn named_operands_share_earlier_evaluations_without_recomputing_them_at_use() {
+    let query = format!(
+        r#"{PERIOD}
+VAR keysSeen = VALUES('Account'[Key])
+VAR earlier = VAR v = [Net sales EUR] RETURN INT(v)
+VAR totals = SUMMARIZECOLUMNS(PeriodRows, "Sales", [Invoiced EUR] + earlier, "Keys", COUNTROWS(keysSeen))
+VAR comparisons = CALCULATETABLE(
+    VAR localValue = [Net sales EUR] - earlier
+    RETURN ROW("Change", localValue, "Other", COUNTROWS(keysSeen)), PeriodRows)
+EVALUATE CROSSJOIN(totals, comparisons)"#
+    );
+    let result = success(&query, &account_request(), None);
+    let dax = result["dax"].as_str().unwrap();
+    assert_eq!(result["appliedStrategy"]["injectedSites"], 4, "{dax}");
+    assert!(dax.contains(
+        "VAR earlier = CALCULATE(VAR v = [Net sales EUR] RETURN INT(v), KEEPFILTERS(__ix_f1))"
+    ));
+    assert!(
+        dax.contains("VAR keysSeen = CALCULATETABLE(VALUES('Account'[Key]), KEEPFILTERS(__ix_f1))")
+    );
+    assert!(dax.contains("SUMMARIZECOLUMNS(PeriodRows, KEEPFILTERS(__ix_f1),"));
+    assert!(dax.contains("VAR localValue = [Net sales EUR] - earlier"));
+    assert!(
+        dax.ends_with("PeriodRows, KEEPFILTERS(__ix_f1))\nEVALUATE CROSSJOIN(totals, comparisons)")
+    );
+}
+
+#[test]
+fn an_external_table_consumer_cannot_be_treated_as_a_scalar_initializer() {
+    let query = format!(
+        r#"{PERIOD}
+VAR candidates = SAMPLE(1, SUMMARIZECOLUMNS('Account'[Key], "Value", [Net sales EUR]), [Value], DESC)
+EVALUATE CROSSJOIN({SUMMARY}, CALCULATETABLE(
+    VAR n = COUNTROWS(candidates)
+    RETURN ROW("Sampled", n), PeriodRows))"#
+    );
+    let result = run_rewrite(&query, &account_request(), Some(&schema_value()));
+    assert_eq!(result["status"], "refused");
+    assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+    assert!(diagnostics(&result).iter().any(|d| {
+        d["code"] == "DAXR2004_AMBIGUOUS_FILTER_TARGET"
+            && d["message"].as_str().unwrap().contains("candidates")
+            && d["fixHint"].as_str().unwrap().contains("filterSlot")
+    }));
+}
+
+#[test]
+fn ambiguous_operand_is_identified_instead_of_filtering_only_one_side() {
+    let operand = "EXCEPT(VALUES('Account'[Key]), VALUES('Customers'[Key]))";
+    let query = format!(r#"EVALUATE CROSSJOIN(ROW("Sales", [Net sales EUR]), {operand})"#);
+    let result = run_rewrite(&query, &account_request(), Some(&schema_value()));
+    assert_eq!(result["status"], "refused");
+    assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+    assert!(diagnostics(&result).iter().any(|d| {
+        d["code"] == "DAXR2004_AMBIGUOUS_FILTER_TARGET"
+            && span_slice(&query, &d["span"]) == operand
+            && d["fixHint"].as_str().unwrap().contains("filterSlot")
+    }));
+}
