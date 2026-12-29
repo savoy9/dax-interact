@@ -391,6 +391,38 @@ Both resulting plans are JSON data. Use `validateQueryPlan` when loading one ind
 
 The [offline examples](https://github.com/savoy9/dax-interact/blob/main/packages/dax-interact/test/verification-mapping.test.mjs) exercise real Fabric and SDK query generation, fused versus independent KPIs, and split versus combined detail rows using synthetic observations only.
 
+### Comparing logical outputs
+
+Use `compareScenario` from `dax-interact/verification/comparison` with one coverage entry, the optional result of `assessMeaningfulness` for that probe, and both mapped results. Pass `{ status: "executionFailed" }` for a failed execution, never a fabricated empty table. The report separates `notCovered`, `notApplicable`, `invalidTestCase` and `executionFailed` from semantic verdicts. Unobserved assertions, missing evidence, a different scenario ID or incomplete mapping are `inconclusive`. Exclusion counts are reported by side; keep the physical accounting and exclusion reasons local.
+
+```ts
+import { compareScenario, type ComparisonPolicy } from "dax-interact/verification/comparison";
+import type { MappedOutputs, ScenarioCoverage } from "dax-interact/verification";
+
+const policy: ComparisonPolicy = {
+  tolerance: { relTol: "1e-8" },
+  outputs: {
+    sales: {
+      columns: [{ name: "Region", type: "text" }, { name: "Amount", type: "decimalNumber" }],
+      keys: ["Region"],
+      tolerances: { Amount: { absTol: "0.1" } },
+    },
+  },
+};
+function compare(coverage: ScenarioCoverage, reference: MappedOutputs, candidate: MappedOutputs) {
+  const report = compareScenario({ coverage, reference, candidate }, policy);
+  // JSON contains public IDs, counts and verdicts, not rows or probe values.
+  // Inspect report.comparison.getCounterexample("sales") locally when comparison is present.
+  return JSON.stringify(report);
+}
+```
+
+For already complete results from the same covered case, use `compareLogicalOutputs(reference.outputs, candidate.outputs, policy)` directly. A `match` applies only to these observed outputs and policy, not other selections or live data. The comparator checks every named output and column, regardless of column order. The author's `columns` contract takes precedence over the approved reference schema. An unusable reference or missing type evidence, even on empty or all-BLANK columns, is `inconclusive`. A candidate mismatch is `different`; the report retains per-output verdicts even when another output is inconclusive. DAX, physical query counts and timings are not compared.
+
+Rows are unordered multisets by default, including duplicates. Set `ordered: true` for positional comparison. Supply `keys` only for declared or proven unique identities. Keys are exact; duplicate reference keys invalidate the assumption, while new candidate duplicates are differences. Tolerant multiset matching is one-to-one, even when several rows fit the same window.
+
+Use `null` for BLANK, not zero, `false` or `""`. Supply Whole Number as bigint, safe integer or exact integer text; use exact decimal text for fractional Fixed Decimal (up to four decimal places). Decimal Number accepts finite numbers or decimal text. Text and date/time representations compare as exact strings; booleans stay booleans. `numericCompatibility: ["Amount"]` explicitly permits numeric type changes for that column only. All numbers default to exact comparison. Suite tolerance applies to Decimal Number nonkeys; per-column tolerances replace it and can opt in other numeric nonkeys. Missing terms are zero: `abs(a-b) <= max(absTol, relTol * max(abs(a), abs(b)))`, evaluated in base ten without display rounding.
+
 ## Named query bindings
 
 `InteractiveQuery` and `QueryConfig` accept the same `bindings` and optional `expectedOutputs` as an [exact project query](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#named-query-bindings). A binding names a use of prepared output, not an `@` parameter or routing rule. `componentIds` are optional associations, never inferred from binding IDs. No project or binding is required for filter-only use.
