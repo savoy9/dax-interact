@@ -498,6 +498,32 @@ fn nested_card_selection_does_not_spill_into_siblings_or_other_branches() {
         .replace("\"Other\", [Invoiced EUR]", "\"Other\", Shared");
     let local =
         json!({"config":{"targets":{"single":sales}},"targets":{"single":account_request()}});
+    let extra = dax
+        .replace(
+            "EVALUATE",
+            r#"VAR Extra = SUMMARIZECOLUMNS("X", [Invoiced EUR]) EVALUATE"#,
+        )
+        .replace("[Other]),", r#"[Other], "Extra", MAXX(Extra, [X])),"#)
+        .replace("BLANK()))", r#"BLANK(), "Extra", BLANK()))"#);
+    let extra_out = success(&extra, &local, None);
+    assert_eq!(
+        extra_out["appliedStrategy"]["injectedSites"], 1,
+        "{extra_out}"
+    );
+    assert!(
+        extra_out["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#"VAR Extra = SUMMARIZECOLUMNS("X", [Invoiced EUR])"#)
+    );
+    let ranked = format!(
+        r#"{}EVALUATE TOPN(1, SELECTCOLUMNS(CROSSJOIN(SalesCards, OtherCards), "S", [Sales], "O", [Other]), [S], DESC)"#,
+        dax.split_once("EVALUATE").unwrap().0
+    );
+    assert_eq!(
+        success(&ranked, &local, None)["appliedStrategy"]["injectedSites"],
+        1
+    );
     let forwarded = dax.replace(
         "CROSSJOIN(SalesCards, OtherCards)",
         r#"SELECTCOLUMNS(CROSSJOIN(SalesCards, OtherCards), "Sales", [Sales], "Other", [Other])"#,
@@ -530,4 +556,43 @@ fn projected_signed_and_boolean_labels_select_only_the_downstream_evaluation() {
         "{text}"
     );
     assert_eq!(result["appliedStrategy"]["injectedSites"], 1);
+}
+
+#[test]
+fn a_blank_suppressing_card_cannot_remove_an_unselected_sibling() {
+    let config = json!({"targets":{"sales":[{"tableVar":"SalesCards"}],"other":[{"tableVar":"OtherCards"}]}});
+    let filter = account_request();
+    let partial = json!({"config":config,"targets":{"sales":filter}});
+    let both = json!({"config":config,"targets":{"sales":filter,"other":filter}});
+    for output in [
+        "CROSSJOIN(SalesCards, OtherCards)",
+        r#"UNION(SELECTCOLUMNS(CROSSJOIN(SalesCards, OtherCards), "S", [Sales], "O", [Other]), ROW("S", [Net sales EUR], "O", BLANK()))"#,
+    ] {
+        let dax = format!(
+            r#"DEFINE VAR SalesCards = SUMMARIZECOLUMNS("Sales", [Net sales EUR])
+            VAR OtherCards = ROW("Other", [Invoiced EUR]) EVALUATE {output}"#
+        );
+        refused(
+            &run_rewrite(&dax, &partial, Some(&schema_value())),
+            "suppress unselected CROSSJOIN",
+        );
+        assert_eq!(
+            success(&dax, &both, None)["appliedStrategy"]["injectedSites"],
+            2
+        );
+        let safe = dax.replace(
+            r#""Sales", [Net sales EUR]"#,
+            r#""Sales", IGNORE([Net sales EUR])"#,
+        );
+        assert_eq!(
+            success(&safe, &partial, None)["appliedStrategy"]["injectedSites"],
+            1
+        );
+        let clear = success(
+            &dax,
+            &json!({"config":config,"targets":{"sales":{"filters":[]}}}),
+            None,
+        );
+        assert_eq!(clear["dax"], dax);
+    }
 }

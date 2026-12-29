@@ -32,6 +32,7 @@ test("target routing survives SDK projection, prepared caching and clears withou
   assert.equal((await prepared.rewrite(otherRealm)).dax, result.dax);
   for (const invalid of [
     { config, targets: new Map([["map", request]]) },
+    { config, targets: Object.create(Object.assign(Object.create(null), targeted.targets)) },
     { config, targets: { map: new Map([["filters", request.filters]]) } },
     { config: { targets: new Map(Object.entries(config.targets)) } },
     targeted, { config, targets: { unknown: {} } }, { config, targets: { map: { filter: request.filters } } },

@@ -71,7 +71,7 @@ impl Plan {
 
     fn projected_cards(&self, consumer: Id) -> Vec<Id> {
         let mut call = self.resolve_input(consumer);
-        while self.ast.function(call) == "SELECTCOLUMNS"
+        while matches!(self.ast.function(call), "SELECTCOLUMNS" | "TOPN")
             && let Some(input) = self.projection_input(call)
         {
             call = self.resolve_input(input);
@@ -107,24 +107,22 @@ impl Plan {
                 }
                 continue;
             }
-            let mut remaining: HashSet<_> = self.packet_sites[&branch].iter().copied().collect();
+            let mut remaining = self.packet_sites[&branch].clone();
             for side in cards {
                 let nodes = self.consumer_sites(side);
-                for node in &nodes {
-                    remaining.remove(node);
-                }
+                remaining.retain(|node| !nodes.contains(node));
                 sites.insert(side, nodes);
             }
-            if !remaining.is_empty() {
-                self.diagnostic(
-                    AMBIGUOUS,
-                    "The projection has evaluations outside its CROSSJOIN operands.",
-                    "Select the whole projection or expose the cards at the top level.",
-                    branch,
-                    "error",
-                );
+            // A projected MAXX can share an earlier scalar with a card. Keep
+            // every such dependency visible to the conflict check as well.
+            for projection in self.ast.projections(self.resolve_input(branch)) {
+                for node in self.consumer_sites(projection.expression) {
+                    if !remaining.contains(&node) {
+                        remaining.push(node);
+                    }
+                }
             }
-            sites.shift_remove(&branch);
+            sites.insert(branch, remaining);
         }
         self.nested_filter_sites = Some(sites);
     }
@@ -296,7 +294,7 @@ impl Plan {
                 return Err(Refusal::new(format!(
                     "Target '{id}' highlights require a top-level projection."
                 ))
-                .hint("Expose the selected card as a top-level operand or clear its highlight."));
+                .hint("Clear the highlight or use a separate query for this card."));
             }
             if !highlights.is_empty() {
                 return Err(Refusal::new(format!(
@@ -365,6 +363,43 @@ impl Plan {
         for consumer in &scope.consumers {
             if !covered.contains(&self.target_owners[consumer]) {
                 return Err(self.missing_target_site(*consumer));
+            }
+            self.check_card_membership(*consumer, scope)?;
+        }
+        Ok(())
+    }
+
+    fn check_card_membership(&self, consumer: Id, scope: &TargetFilter) -> Result<(), Refusal> {
+        let ast = &self.ast;
+        let Some(join) = ast
+            .ancestors(consumer)
+            .into_iter()
+            .find(|&node| ast.kind(node) == CallExpression)
+        else {
+            return Ok(());
+        };
+        if ast.function(join) != "CROSSJOIN"
+            || ast
+                .args(join)
+                .iter()
+                .all(|side| scope.consumers.contains(side))
+        {
+            return Ok(());
+        }
+        let summary = self.resolve_input(consumer);
+        if ast.function(summary) == "SUMMARIZECOLUMNS" {
+            let columns = ast.projections(summary);
+            let ignored = |id| ast.function(ast.unwrap(id)) == "IGNORE";
+            if columns.iter().any(|p| !ignored(p.expression))
+                && !columns.iter().any(|p| {
+                    self.packet_constant(p.expression)
+                        && ast.function(ast.unwrap(p.expression)) != "BLANK"
+                })
+            {
+                let target = &self.target_owners[&consumer];
+                return Err(Refusal::new(format!("Target '{target}' can suppress unselected CROSSJOIN cards when SUMMARIZECOLUMNS returns no row."))
+                    .code(AMBIGUOUS).at(summary)
+                    .hint("Use ROW, wrap every card expression in IGNORE, or apply the filter to the whole join."));
             }
         }
         Ok(())
