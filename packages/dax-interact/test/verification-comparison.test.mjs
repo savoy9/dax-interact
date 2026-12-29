@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compareLogicalOutputs } from "dax-interact/verification/comparison";
+import { assessMeaningfulness } from "dax-interact/verification";
+import { compareLogicalOutputs, compareScenario } from "dax-interact/verification/comparison";
 
 const id = { name: "id", type: "text" }, value = { name: "value", type: "decimalNumber" };
 const table = (rows, columns = [id, value]) => ({ columns, rows });
@@ -126,4 +127,39 @@ test("exact integers and currency do not pass through binary floating point", ()
   assert.equal(result(c, d, { tolerances: { value: { absTol: "0.0001" } } }).status, "match");
   assert.equal(result(c, fixed(922337203685477.5807)).status, "inconclusive");
   assert.equal(result(c, fixed("1.00001")).status, "inconclusive");
+});
+
+test("coverage, assertions, execution and mapping completeness cannot masquerade as matches or differences", () => {
+  const coverage = { id: "baseline", status: "covered" };
+  const reference = { scenarioId: coverage.id, outputs: { sales: series("wholeNumber", 7) }, complete: true, accounting: [] };
+  const candidate = { ...reference, outputs: { sales: series("wholeNumber", 8) } };
+  const scenario = options => compareScenario({ coverage, reference, candidate, ...options });
+  assert.equal(scenario().status, "different");
+  assert.equal(scenario({ candidate: reference }).status, "match");
+  assert.equal(scenario({ coverage: { ...coverage, status: "notCovered", missing: [] } }).status, "notCovered");
+  assert.equal(scenario({ coverage: { ...coverage, status: "notApplicable", reason: "Not supported" } }).status, "notApplicable");
+  const assertion = [{ output: "sales", kind: "nonempty" }];
+  const invalid = assessMeaningfulness(assertion, { sales: { rowCount: 0 } });
+  assert.equal(scenario({ meaningfulness: invalid }).status, "invalidTestCase");
+  assert.equal(scenario({ meaningfulness: assessMeaningfulness(assertion, {}) }).reason, "notObserved");
+  assert.equal(scenario({ reference: { status: "executionFailed" } }).status, "executionFailed");
+  assert.equal(scenario({ candidate: undefined }).reason, "missingEvidence");
+  assert.equal(scenario({ candidate: { ...reference, scenarioId: "select:other" } }).reason, "scenarioMismatch");
+  assert.equal(scenario({ reference: { ...reference, complete: false } }).reason, "incompleteMapping");
+  assert.equal(scenario({ candidate: { ...reference, complete: false } }).status, "inconclusive");
+});
+
+test("scenario summaries count declared exclusions without disclosing physical data or free text", () => {
+  const coverage = { id: "baseline", status: "covered" };
+  const reference = { scenarioId: coverage.id, outputs: { sales: series("text", "private row") },
+    complete: true, accounting: [] };
+  const source = { requestId: "private request", resultSet: "private set", reason: "private reason" };
+  const candidate = { ...reference, accounting: [
+    { ...source, kind: "excludedColumn", column: 2 }, { ...source, kind: "excludedRow", row: 1 },
+    { requestId: source.requestId, resultSet: source.resultSet, kind: "discriminator", column: 0 },
+  ] };
+  const report = compareScenario({ coverage, reference, candidate });
+  assert.equal(report.status, "match");
+  assert.deepEqual(report.exclusions, { reference: { rows: 0, columns: 0 }, candidate: { rows: 1, columns: 1 } });
+  assert.doesNotMatch(JSON.stringify(report), /private/);
 });
