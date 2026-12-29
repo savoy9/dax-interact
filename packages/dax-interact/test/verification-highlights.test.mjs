@@ -155,6 +155,19 @@ test("unknown paired membership can explain a missing replacement but not unrela
   assert.equal(compareHighlightOutputs(zeros, mixed, dual).status, "inconclusive");
 });
 
+test("an invalid numeric replacement for text cannot erase an independent mismatch", () => {
+  const text = value => {
+    const table = structuredClone(paired.table);
+    table.columns[5].type = "text";
+    table.rows.forEach(row => row[5] = null);
+    table.rows[3][5] = value;
+    return { ...paired, pairedPresence: undefined, table };
+  };
+  const report = compareHighlightOutputs(contract, text("x"), text("y"));
+  assert.equal(report.status, "different");
+  assert.equal(report.getCounterexample("highlighted").reference.row[1], "x");
+});
+
 test("malformed observations are inconclusive; invalid author selections still throw", () => {
   const sparse = structuredClone(dual);
   delete sparse.highlightTable.rows[0][0];
@@ -168,7 +181,12 @@ test("malformed observations are inconclusive; invalid author selections still t
     [{ ...dual, highlightTable: { ...subset, rows: [[99, 15, 2 ** 53, 3]] } }, "invalidRow"],
     [pair({ baseline: undefined }), "missingPairs"],
     [pair({ ordinal: undefined }), "missingPairs"],
+    [pair({ ordinal: 0 }), "missingPairs"],
+    [pair({ name: "Units" }), "missingPairs"],
     [pair({ name: "PairA" }), "missingPairs"],
+    [{ ...pair({ name: "PairA" }), connectorMapping: "ordinal" }, "missingPairs"],
+    [{ ...dual, addedOutputColumns: [{ role: "sortHelper", name: "Sort", ordinal: 0, table: "T", dataType: 12 }] },
+      "missingPairs"],
     [{ ...paired, pairedPresence: [true] }, "missingPairs"],
   ]) {
     const report = compareHighlightOutputs(contract, paired, candidate);

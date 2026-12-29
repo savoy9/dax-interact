@@ -1,4 +1,5 @@
 import type { QueryBinding } from "./contracts.js";
+import { identifierKey } from "./identifiers.js";
 import { alignHighlights, DuplicateHighlightKey, InvalidHighlightRow, MissingHighlightColumn, MissingHighlightPair,
   type SelectedHighlightOptions } from "./highlights.js";
 import { compareLogicalOutputs, type ComparisonResult, type NumericTolerance, type OutputPolicy } from "./verification-comparison.js";
@@ -63,21 +64,31 @@ function logicalRows(rows: readonly (readonly unknown[])[], width: number): rows
   return true;
 }
 
-function validAdditions(added: HighlightObservation["addedOutputColumns"], width: number) {
+function validAdditions(added: HighlightObservation["addedOutputColumns"], width: number,
+  analysis: HighlightContract["analysis"]) {
   if (added === undefined) return true;
   if (!Array.isArray(added)) return false;
   const positions = new Set<number>();
+  const aliases = new Set<string>();
+  const prepared = new Set(analysis.outputColumns.map(c => identifierKey(c.name)));
+  const firstAppend = width - added.length + added.filter(c => c?.role === "sortHelper" && c.table !== undefined).length;
   for (const column of added) {
     if (typeof column?.name !== "string" || !column.name.trim()) return false;
+    if (column.table !== undefined && typeof column.table !== "string") return false;
+    const name = identifierKey(column.name);
     if (column.role === "highlight") {
       if (typeof column.baseline?.name !== "string" || !column.baseline.name.trim()) return false;
-    } else if (column.role !== "sortHelper") return false;
+      if (prepared.has(name) || aliases.has(name)) return false;
+      aliases.add(name);
+    } else if (column.role !== "sortHelper" ||
+        (column.dataType !== undefined && typeof column.dataType !== "string")) return false;
     const { ordinal } = column;
     if (ordinal === null) continue;
     if (!Number.isInteger(ordinal) || ordinal < 0 || ordinal >= width || positions.has(ordinal)) return false;
+    if (column.role === "highlight" && ordinal < firstAppend) return false;
     positions.add(ordinal);
   }
-  return true;
+  return !added.some(c => c.role === "sortHelper" && aliases.has(identifierKey(c.name)));
 }
 
 /** Local, value-bearing evidence. Share the comparison report instead. */
@@ -100,7 +111,7 @@ export function highlightEvidence(contract: HighlightContract, observation: High
     for (const c of observed.columns)
       if (typeof c?.name !== "string" || !c.name.trim()) return { issue: "missingColumns" };
   }
-  if (!validAdditions(addedOutputColumns, baseline.columns.length)) return { issue: "missingPairs" };
+  if (!validAdditions(addedOutputColumns, baseline.columns.length, analysis)) return { issue: "missingPairs" };
 
   let aligned;
   try {
@@ -164,6 +175,9 @@ function membership({ baseline, keyPositions, matched, missingMembership }: Alig
 // the whole group, never overwriting an independently different selected value.
 function possibleAbsence(side: Aligned, other: Aligned, contract: HighlightContract): LogicalTable {
   if (!side.missingMembership) return side.highlighted;
+  if (side.selectedPositions.some((p, i) =>
+    cell(contract.highlightOutputs[i].missing ?? null, side.highlighted.columns[p].type!) === undefined))
+    return side.highlighted;
   const key = (e: Aligned, row: readonly LogicalCell[]) => signature(
     e.keyPositions.map(i => cell(row[i], e.highlighted.columns[i].type!)!), e.keyPositions.map((_, i) => i));
   const replaceable = (e: Aligned, row: readonly LogicalCell[]) => e.selectedPositions.every((position, i) => {
