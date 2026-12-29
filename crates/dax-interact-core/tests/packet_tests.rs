@@ -6,6 +6,132 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 const PACKET: &str = include_str!("fixtures/countries.dax.txt");
+const FUSED: &str = include_str!("fixtures/fused.dax.txt");
+
+#[test]
+fn global_filters_reach_both_titles_and_cores_without_changing_projections() {
+    let mut schema = parse_json(include_str!("../examples/rayfin/adventure_works.json"));
+    schema["columns"].as_array_mut().unwrap().push(json!({
+        "table":"DimProduct","name":"Color","dataType":"String"
+    }));
+    let country = json!({"kind":"set","column":{"table":"DimSalesTerritory","column":"SalesTerritoryCountry"},"values":["Canada"]});
+    let disjoint =
+        json!({"kind":"set","column":{"table":"DimDate","column":"CalendarYear"},"values":[2010]});
+    for model in [Some(&schema), None] {
+        let plan = run_prepare(FUSED, None, model);
+        assert_eq!(plan["analysis"]["tier"], "Canonical", "{plan}");
+        let handle = plan["handle"].as_i64().unwrap() as i32;
+        for (filter, declaration, period) in [
+            (
+                &country,
+                r#"TREATAS({ "Canada" }, 'DimSalesTerritory'[SalesTerritoryCountry])"#,
+                "PeriodRows",
+            ),
+            (
+                &disjoint,
+                "TREATAS({ 2010 }, 'DimDate'[CalendarYear])",
+                "KEEPFILTERS(PeriodRows)",
+            ),
+        ] {
+            let result = run_rewrite_prepared(handle, &json!({"filters":[filter]}));
+            let expected = FUSED
+                .replace("DEFINE", &format!("DEFINE\nVAR __ix_f1 = {declaration}\n"))
+                .replace("PeriodRows, ", &format!("{period}, KEEPFILTERS(__ix_f1), "));
+            assert_eq!(result["appliedStrategy"]["injectedSites"], 4, "{result}");
+            assert_eq!(result["dax"], expected);
+            parse_query_ok(&expected);
+        }
+        assert_eq!(
+            run_rewrite_prepared(handle, &json!({"filters":[]}))["dax"],
+            FUSED
+        );
+        let highlight = run_rewrite_prepared(
+            handle,
+            &json!({"highlights":[country], "highlightOutputs":[{"name":"Amount"}]}),
+        );
+        assert_eq!(highlight["status"], "refused");
+        assert!(highlight["dax"].is_null() && highlight["highlightDax"].is_null());
+        assert!(run_release(handle));
+    }
+}
+
+#[test]
+fn shared_evaluations_are_filtered_once_and_unresolved_consumers_are_located() {
+    let dax = r#"DEFINE VAR Totals = SUMMARIZECOLUMNS('Geo'[Country], "Sales", [Amount])
+    EVALUATE UNION(
+        SELECTCOLUMNS(Totals, "Type", "first", "Value", [Sales]),
+        SELECTCOLUMNS(Totals, "Type", "second", "Value", [Sales])
+    )"#;
+    let result = run_rewrite(dax, &account_request(), None);
+    assert_eq!(result["appliedStrategy"]["injectedSites"], 1, "{result}");
+    let out = result["dax"].as_str().unwrap();
+    assert!(
+        out.contains("SUMMARIZECOLUMNS('Geo'[Country], KEEPFILTERS("),
+        "{out}"
+    );
+    assert_eq!(out.split("EVALUATE").last(), dax.split("EVALUATE").last());
+
+    let ambiguous = dax.replace("EVALUATE", "VAR Extra = COUNTROWS(Totals)\nEVALUATE");
+    let refused = run_rewrite(&ambiguous, &account_request(), None);
+    assert!(refused["dax"].is_null() && refused["highlightDax"].is_null());
+    assert!(
+        refused["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "DAXR2004_AMBIGUOUS_FILTER_TARGET"
+                && d["span"]["line"] == 2
+                && d["message"].as_str().unwrap().contains("Totals")
+                && d["fixHint"].as_str().unwrap().contains("filterSlot")),
+        "{refused}"
+    );
+}
+
+#[test]
+fn shared_literal_inputs_leave_calculations_at_their_consumers() {
+    let dax = r#"DEFINE VAR Labels = ROW("Label", "All")
+    EVALUATE UNION(
+        SELECTCOLUMNS(Labels, "Name", [Label], "Value", [Net sales EUR]),
+        SELECTCOLUMNS(Labels, "Name", [Label], "Value", [Invoiced EUR])
+    )"#;
+    let result = run_rewrite(dax, &account_request(), Some(&schema_value()));
+    assert_eq!(result["appliedStrategy"]["injectedSites"], 2, "{result}");
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains(r#"VAR Labels = ROW("Label", "All")"#));
+    assert_eq!(
+        out.matches("CALCULATETABLE(SELECTCOLUMNS(Labels").count(),
+        2
+    );
+}
+
+#[test]
+fn show_all_packet_intersects_the_window_summary_before_adding_missing_keys() {
+    let dax = r#"DEFINE
+    VAR Months = FILTER(KEEPFILTERS(SUMMARIZECOLUMNS('Dates'[Month], "Window", IGNORE([Inside]))), [Window] = 1)
+    VAR CoreRows = SUMMARIZECOLUMNS('Dates'[Month], Months, "Sales", [Amount])
+    VAR AllRows = ADDMISSINGITEMS('Dates'[Month], CoreRows, 'Dates'[Month], Months)
+    VAR Ranked = TOPN(12, AllRows, 'Dates'[Month], ASC)
+    EVALUATE UNION(
+        SELECTCOLUMNS(SUMMARIZECOLUMNS(Months, "Caption", IGNORE([Title])), "Key", [Caption], "V", COUNTROWS(Ranked)),
+        SELECTCOLUMNS(Ranked, "Key", 'Dates'[Month], "V", [Sales])
+    )"#;
+    let selection =
+        json!({"kind":"set","column":{"table":"Dates","column":"Month"},"values":["Nov"]});
+    let result = run_rewrite(dax, &json!({"filters":[selection]}), None);
+    let out = result["dax"].as_str().unwrap();
+    assert!(
+        out.contains(r#"'Dates'[Month], KEEPFILTERS(__ix_f1), "Window""#),
+        "{out}"
+    );
+    assert_eq!(
+        out.matches("KEEPFILTERS(Months), KEEPFILTERS(__ix_f1)")
+            .count(),
+        3,
+        "{out}"
+    );
+    assert!(out.contains("TOPN(12, AllRows, 'Dates'[Month], ASC)"));
+    parse_query_ok(out);
+}
 
 // Interpret only the two summary inputs in this synthetic packet. Compare with
 // independently selected rows, including a country outside the original TOPN.

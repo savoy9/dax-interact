@@ -100,6 +100,8 @@ pub(crate) struct Plan {
     pub shared_top_count_tables: HashSet<Span>,
     pub top_after_output: bool,
     pub ranked_packet: bool,
+    pub packet_sites: IndexMap<Id, Vec<Id>>,
+    pub filter_only_packet: bool,
     locals: HashSet<String>,
     syntax_measures: HashSet<Id>,
     local_measures: HashSet<String>,
@@ -184,6 +186,8 @@ impl Plan {
             shared_top_count_tables: HashSet::new(),
             top_after_output: false,
             ranked_packet: false,
+            packet_sites: IndexMap::new(),
+            filter_only_packet: false,
             locals: HashSet::new(),
             syntax_measures: HashSet::new(),
             local_measures: HashSet::new(),
@@ -425,6 +429,7 @@ impl Plan {
                 self.classify_top_variables();
             }
             self.finish_sites();
+            self.index_packet_sites();
             self.finish_resets();
             self.diagnose_resets(resets);
         }
@@ -2881,10 +2886,11 @@ impl Plan {
                 return;
             }
             "UNION" if !forced => {
-                if output
-                    && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
-                    && let Some((title, summary, top)) = self.packet_sites(&args)
+                if !output
+                    || self.parent_kind(self.consumer_expression(e)) != Some(EvaluateStatement)
                 {
+                    self.ambiguous(e);
+                } else if let Some((title, summary, top)) = self.single_scope_sites(&args) {
                     // Both projections read materialized values. Only the two
                     // summaries evaluate measures, including in syntax-only mode.
                     self.ranked_packet = true;
@@ -2899,8 +2905,15 @@ impl Plan {
                         ));
                     }
                 } else {
-                    self.ambiguous(e);
+                    self.visit_packet(e, &args);
                 }
+                return;
+            }
+            "FILTER"
+                if self.filter_only_packet
+                    && let Some(summary) = self.packet_window(e) =>
+            {
+                self.visit(summary, false, "", false);
                 return;
             }
             "TOPN" if args.len() >= 2 => {
@@ -4180,6 +4193,23 @@ mod tests {
 
     fn analyze(dax: &str) -> Plan {
         Plan::new(dax.to_owned(), &Value::Null, &Value::Null).unwrap()
+    }
+
+    #[test]
+    fn packet_consumers_keep_shared_sites_even_when_the_body_precedes_the_header() {
+        let plan = analyze(include_str!("../tests/fixtures/fused.dax.txt"));
+        let consumers: Vec<_> = plan.packet_sites.values().collect();
+        assert_eq!(consumers.len(), 5);
+        let [country, colors, metadata, countries, color] = consumers[..] else {
+            unreachable!()
+        };
+        assert!(metadata.is_empty());
+        for (header, body) in [(country, countries), (color, colors)] {
+            assert_eq!(header.len(), 2);
+            assert_eq!(body.len(), 1);
+            assert!(header.contains(&body[0]));
+        }
+        assert!(country.iter().all(|site| !color.contains(site)));
     }
 
     #[test]

@@ -147,6 +147,13 @@ impl<'a, 'b> Writer<'a, 'b> {
     pub fn inject(&mut self, filters: &[Filter], highlights: &[Filter]) -> Result<(), Refusal> {
         let plan = self.plan;
         let ast = &plan.ast;
+        if plan.filter_only_packet && !highlights.is_empty() {
+            return Err(self.ambiguous_target(
+                "A query-wide UNION filter does not establish highlight membership.",
+                plan.evaluate.and_then(|e| ast.expr(e)),
+                "Use a separate authored contribution query preserving the baseline keys.",
+            ));
+        }
         let order = list(&self.request["orderBy"]);
         let dynamic = !order.is_empty();
         let ranks = plan.reset_ranks(order);

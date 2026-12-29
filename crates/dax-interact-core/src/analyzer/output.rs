@@ -210,7 +210,7 @@ impl Plan {
 
     // Follow VAR initializers only from their uses. Both alias binding and
     // relationship checks must ignore names in dead declarations.
-    fn live_nodes(&self, mut pending: Vec<Id>) -> impl Iterator<Item = Id> + '_ {
+    pub(super) fn live_nodes(&self, mut pending: Vec<Id>) -> impl Iterator<Item = Id> + '_ {
         let ast = &self.ast;
         let mut seen = HashSet::new();
         std::iter::from_fn(move || {
