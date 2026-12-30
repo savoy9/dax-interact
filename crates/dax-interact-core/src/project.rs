@@ -51,6 +51,8 @@ struct Settings {
     parameters: Parameters,
     #[serde(default, deserialize_with = "present")]
     bindings: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    targets: Option<Value>,
     #[serde(rename = "expectedOutputs", default, deserialize_with = "present")]
     expected_outputs: Option<Value>,
 }
@@ -249,6 +251,7 @@ struct Layer<'a> {
     strict: Option<bool>,
     parameters: BTreeMap<String, (&'a str, &'a Value)>,
     bindings: Option<BTreeMap<&'a str, &'a Value>>,
+    targets: BTreeMap<&'a str, &'a Value>,
     expected_outputs: Option<&'a Value>,
 }
 
@@ -294,6 +297,17 @@ impl<'a> Layer<'a> {
             self.bindings
                 .get_or_insert_default()
                 .extend(bindings.iter().map(|(k, v)| (k.as_str(), v)));
+        }
+        if let Some(targets) = other.targets.as_ref().and_then(Value::as_object) {
+            for (id, selectors) in targets {
+                if self
+                    .targets
+                    .insert(id, selectors)
+                    .is_some_and(|old| old != selectors)
+                {
+                    return Err(format!("{path}: conflicting target '{id}' at '{source}'."));
+                }
+            }
         }
         if let Some(expected) = &other.expected_outputs
             && self
@@ -370,6 +384,13 @@ pub fn resolve_project(
         }
         validate_parameters(&source, &settings.parameters)?;
         let selector = Selector::new(&source)?;
+        if let Some(targets) = &settings.targets {
+            if !selector.is_literal() {
+                return Err(format!("{source}: targets require an exact query path."));
+            }
+            contracts::validate_contract(targets, "targetDefinitions")
+                .map_err(|e| format!("{source}: {e}"))?;
+        }
         if (settings.bindings.is_some() || settings.expected_outputs.is_some())
             && !selector.is_literal()
         {
@@ -437,6 +458,9 @@ pub fn resolve_project(
         }
         if let Some(bindings) = exact.bindings {
             config["bindings"] = json!(bindings);
+        }
+        if !exact.targets.is_empty() {
+            config["targets"] = json!(exact.targets);
         }
         if let Some(expected) = exact.expected_outputs {
             config["expectedOutputs"] = expected.clone();

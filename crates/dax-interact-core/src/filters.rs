@@ -12,6 +12,50 @@ pub struct Filter {
 }
 
 impl Filter {
+    // Normalize before compiling: anyOf sorts columns and conditions, and a
+    // ranking can itself contain filters. Never case-fold selection literals.
+    pub(crate) fn context_key(&self, model: &Model) -> Result<String, Refusal> {
+        fn normalize(value: &mut Value) {
+            match value {
+                Value::Array(items) => items.iter_mut().for_each(normalize),
+                Value::Object(obj) => {
+                    for (name, child) in obj {
+                        match (name.as_str(), child) {
+                            ("table" | "column", Value::String(s)) => *s = key(s),
+                            ("orderBy", Value::String(order)) => {
+                                let tree = dax_core::parse(order, Default::default());
+                                for token in tree.tokens.iter().rev() {
+                                    let text = token.span.text(order);
+                                    if text.starts_with(['\'', '[', '_'])
+                                        || text.starts_with(char::is_alphabetic)
+                                    {
+                                        let start = token.span.start as usize;
+                                        order.replace_range(start..start + text.len(), &key(text));
+                                    }
+                                }
+                            }
+                            ("values" | "terms" | "value", _) => {}
+                            (_, child) => normalize(child),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut predicate = self.predicate.clone();
+        normalize(&mut predicate);
+        Ok(compile(model, &predicate, None, None)?.expression)
+    }
+
+    pub(crate) fn placement_order(&self) -> (&str, &str, usize) {
+        // Equal expressions can still differ in whether the writer hoists them.
+        (
+            &self.expression,
+            self.predicate["kind"].as_str().unwrap_or_default(),
+            list(&self.predicate["values"]).len(),
+        )
+    }
+
     pub fn mode(&self) -> &str {
         mode(&self.predicate)
     }

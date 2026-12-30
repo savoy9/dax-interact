@@ -352,6 +352,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
         }
         let eval = plan.evaluate.unwrap();
         let filters = compile_all(&plan.model, &request["filters"])?;
+        let targeted = plan.target_filters(request)?;
         let highlights = compile_all(&plan.model, &request["highlights"])?;
         if highlights
             .iter()
@@ -470,7 +471,11 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
             }
             let mut w = Writer::new(plan, request, trace.as_mut());
             let remaining = w.bind(filters)?;
-            w.inject(&remaining, if subset { &highlights } else { &[] })?;
+            w.inject(
+                &remaining,
+                &targeted,
+                if subset { &highlights } else { &[] },
+            )?;
             if mode == Some("singleQuery")
                 && let Some(pairs) = &pairs
             {
@@ -488,7 +493,7 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
             })
         };
 
-        let no_filters = filters.is_empty();
+        let no_filters = filters.is_empty() && targeted.is_empty();
         let second_filters = (mode == Some("dualQuery")).then(|| filters.clone());
         let mut first = build(filters, mode == Some("highlightOnly"))?;
         let second = second_filters

@@ -144,7 +144,12 @@ impl<'a, 'b> Writer<'a, 'b> {
         )
     }
 
-    pub fn inject(&mut self, filters: &[Filter], highlights: &[Filter]) -> Result<(), Refusal> {
+    pub fn inject(
+        &mut self,
+        filters: &[Filter],
+        targeted: &[TargetFilter],
+        highlights: &[Filter],
+    ) -> Result<(), Refusal> {
         let plan = self.plan;
         let ast = &plan.ast;
         if plan.filter_only_packet && !highlights.is_empty() {
@@ -164,10 +169,18 @@ impl<'a, 'b> Writer<'a, 'b> {
             &plan.sites
         };
         let mut applications = Applications::new();
-        for (filter, highlight) in filters
+        // A bound global predicate may have been consumed at just one site.
+        // Only compare the remaining global filters with the target contexts.
+        let global_context: HashSet<_> = filters
             .iter()
-            .map(|f| (f, false))
-            .chain(highlights.iter().map(|f| (f, true)))
+            .filter(|g| !targeted.is_empty() && g.mode() == "keepFilters")
+            .map(|g| g.context_key(&plan.model))
+            .collect::<Result<_, _>>()?;
+        for (filter, scope, highlight) in filters
+            .iter()
+            .map(|f| (f, None, false))
+            .chain(targeted.iter().map(|t| (&t.filter, Some(t), false)))
+            .chain(highlights.iter().map(|f| (f, None, true)))
         {
             let p = &filter.predicate;
             let mode = p["mode"].as_str().unwrap_or("keepFilters");
@@ -203,6 +216,17 @@ impl<'a, 'b> Writer<'a, 'b> {
                 .filter(|s| mode != "nonVisual" || s.kind == "SUMMARIZECOLUMNS")
                 .filter(|s| !inside_reset(s.node) || fields.len() > 1 && s.kind == "CALCULATETABLE")
                 .collect();
+            if let Some(scope) = scope {
+                if global_context.contains(&scope.context) {
+                    continue;
+                }
+                if let Err(error) = plan.restrict_sites(scope, &mut targets) {
+                    if let Some(trace) = self.trace.as_deref_mut() {
+                        trace.ambiguous(error.node, "Check target ownership and the filter context of each shared evaluation.");
+                    }
+                    return Err(error);
+                }
+            }
             if highlight {
                 let grain = |s: &Site| {
                     let span = ast.span(s.node);
@@ -273,7 +297,9 @@ impl<'a, 'b> Writer<'a, 'b> {
             if targets.is_empty()
                 || !forced
                     && (sites.iter().any(|s| {
-                        s.enumerated_key.is_some() && !targets.iter().any(|t| s.node == t.node)
+                        s.enumerated_key.is_some()
+                            && scope.is_none_or(|t| plan.target_includes(t, s.node))
+                            && !targets.iter().any(|t| s.node == t.node)
                     }) || list(&plan.analysis["diagnostics"])
                         .iter()
                         .any(|d| d["code"] == AMBIGUOUS))
@@ -290,7 +316,9 @@ impl<'a, 'b> Writer<'a, 'b> {
             } else {
                 filter.expression.clone()
             };
-            let can_rank = dynamic && mode == "keepFilters";
+            let can_rank = dynamic
+                && mode == "keepFilters"
+                && (scope.is_none() || plan.packet_sites.len() == 1);
             let applied = filter.apply(&expr);
             if can_rank {
                 self.ranking_filters

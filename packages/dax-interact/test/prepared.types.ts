@@ -18,4 +18,18 @@ await prepared.rewrite(configured);
 // @ts-expect-error Numeric engine handles are not part of the SDK.
 await client.rewrite(prepared.handle);
 prepared.release();
+const packet = await client.prepare({ dax: "EVALUATE Cards", targets: {
+  cards: [{ tableVar: "Cards" }], rows: [{ discriminators: { Visual: "countries", Part: 1 } }],
+} });
+const routed = await packet.rewrite({ targets: { rows: { filters: [], highlights: [], highlightOutputs: [{ name: "Amount" }] } } });
+if (routed.status !== "refused") {
+  for (const column of routed.addedOutputColumns ?? []) {
+    if (column.role === "highlight") column.targetIds?.includes("rows");
+  }
+}
+// @ts-expect-error A target owns table expressions, not branch positions.
+await client.prepare({ dax: "EVALUATE Cards", targets: { cards: [{ branch: 0 }] } });
+// @ts-expect-error A packet has only one strategy.
+await packet.rewrite({ targets: { rows: { highlightMode: "auto" } } });
+packet.release();
 client.dispose();

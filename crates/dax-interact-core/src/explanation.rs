@@ -42,11 +42,14 @@ impl<'a> RewriteTrace<'a> {
             } else if code == "DAXR2004_AMBIGUOUS_FILTER_TARGET"
                 && diagnostic["severity"] == "error"
             {
+                let shadowed = diagnostic["message"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with("Shadowed VAR "));
                 self.push(
                     "DAXR2004_AMBIGUOUS_FILTER_TARGET",
-                    "variable",
+                    if shadowed { "variable" } else { "filterTarget" },
                     span.clone(),
-                    "Shadowed variable. Use unique variable names.",
+                    if shadowed { "Shadowed variable. Use unique variable names." } else { "Check that target selectors resolve to distinct authored table expressions." },
                     None,
                     None,
                 );

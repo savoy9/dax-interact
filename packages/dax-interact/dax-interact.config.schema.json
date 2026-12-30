@@ -27,7 +27,7 @@
       "patternProperties": {
         "^(?:[^*?\\[]|\\[[\\[\\]*?]\\])*$": { "$ref": "#/$defs/query" }
       },
-      "additionalProperties": { "$ref": "#/$defs/query", "not": { "anyOf": [{ "required": ["bindings"] }, { "required": ["expectedOutputs"] }] } }
+      "additionalProperties": { "$ref": "#/$defs/query", "not": { "anyOf": [{ "required": ["bindings"] }, { "required": ["expectedOutputs"] }, { "required": ["targets"] }] } }
     }
   },
   "$defs": {
@@ -37,6 +37,10 @@
         "model": { "$ref": "#/$defs/name" },
         "strict": { "type": "boolean" },
         "parameters": { "$ref": "#/$defs/parameters" },
+        "targets": {
+          "type": "object", "propertyNames": { "$ref": "#/$defs/name" },
+          "additionalProperties": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/targetSelector" } }
+        },
         "bindings": {
           "type": "object", "propertyNames": { "$ref": "#/$defs/name" },
           "additionalProperties": { "$ref": "#/$defs/queryBinding" }
@@ -44,6 +48,17 @@
         "expectedOutputs": {
           "description": "Reviewed copy of analysis.outputColumns from a complete projection.",
           "type": "array", "items": { "$ref": "#/$defs/outputColumn" }
+        }
+      }
+    },
+    "targetSelector": {
+      "type": "object", "additionalProperties": false,
+      "oneOf": [{ "required": ["tableVar"] }, { "required": ["discriminators"] }],
+      "properties": {
+        "tableVar": { "$ref": "#/$defs/name" },
+        "discriminators": {
+          "type": "object", "minProperties": 1, "propertyNames": { "$ref": "#/$defs/name" },
+          "additionalProperties": { "$ref": "#/$defs/scalar" }
         }
       }
     },

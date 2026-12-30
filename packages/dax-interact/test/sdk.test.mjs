@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { compileDaxFilters, resolveInteractionConfiguration } from "@microsoft/fabric-interaction-manager";
 import { DaxClient, defineInteractiveQuery, fromCachedSchema, fromFabric, checkQueries, suggestBindings } from "dax-interact";
 import { checkFiles, daxPlugin } from "dax-interact/build";
@@ -10,6 +11,45 @@ import { createEngine } from "../dist/engine.js";
 import { queries, fields, set, account, source, request, schema, read, path } from "./fixtures.mjs";
 
 const kpi = 'EVALUATE ROW("Sales", [Net sales EUR])';
+test("target routing survives SDK projection, prepared caching and clears without bypass", async t => {
+  const events = [];
+  const client = new DaxClient({ onInspect: event => events.push(event) });
+  t.after(() => client.dispose());
+  const dax = read("countries.dax.txt");
+  const config = { targets: { map: [{ discriminators: { __slot: "map" } }] } };
+  const targeted = { targets: { map: request } };
+  const prepared = await client.prepare({ dax, ...config });
+  t.after(() => prepared.release());
+  config.targets.map[0].discriminators.__slot = "wrong";
+  const result = await prepared.rewrite(targeted);
+  assert.equal(result.appliedStrategy.injectedSites, 2);
+  assert.equal(events.at(-1).query.targets.map[0].discriminators.__slot, "map");
+  assert.deepEqual(events.at(-1).request.targets.map.filters, request.filters);
+  assert.equal((await prepared.rewrite()).dax, dax);
+  config.targets.map[0].discriminators.__slot = "map";
+  assert.equal((await client.rewrite(dax, { config, ...targeted })).dax, result.dax);
+  const otherRealm = runInNewContext("JSON.parse(input)", { input: JSON.stringify(targeted) });
+  assert.equal((await prepared.rewrite(otherRealm)).dax, result.dax);
+  for (const invalid of [
+    { config, targets: new Map([["map", request]]) },
+    { config, targets: Object.create(Object.assign(Object.create(null), targeted.targets)) },
+    { config, targets: Object.create(Object.defineProperty(Object.create(null), "map", { value: request })) },
+    { config, targets: Object.defineProperty({}, "map", { value: request }) },
+    { config, targets: { map: new Map([["filters", request.filters]]) } },
+    { config: { targets: new Map(Object.entries(config.targets)) } },
+    targeted, { config, targets: { unknown: {} } }, { config, targets: { map: { filter: request.filters } } },
+    { config, targets: { map: { filters: null } } }, { config, targets: { map: { highlights: request.filters, highlightOutputs: [{ name: "Value" }] } } },
+    { config: { targets: { map: [{ tableVar: "Missing" }] } } },
+    { config: { targets: { map: [{ discriminators: { __slot: "map", __part: undefined } }] } } },
+  ]) {
+    const rejected = await client.rewrite({ dax, defaultDax: "EVALUATE {1}" }, invalid);
+    assert.equal(rejected.status, "refused", JSON.stringify(rejected));
+    assert.equal(rejected.dax, undefined);
+    assert.equal(rejected.highlightDax, undefined);
+  }
+  await assert.rejects(client.buildSlicerQuery({ field: fields.type }, targeted), /global filters only/);
+});
+
 test("slicer options preserve a Fabric match-none filter and reject invalid cursors", async () => {
   const client = new DaxClient({ schema });
   const unhydrated = new DaxClient();

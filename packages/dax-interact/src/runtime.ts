@@ -23,7 +23,7 @@ function template(query: Query): InteractiveQuery {
   return typeof query === "string" ? { dax: query } : query;
 }
 function hasConfig(query: QueryConfig) {
-  return !!query.parameters || query.bindings !== undefined || query.expectedOutputs !== undefined;
+  return !!query.parameters || query.bindings !== undefined || query.expectedOutputs !== undefined || query.targets !== undefined;
 }
 function config(query: QueryConfig, runtime = false) {
   return hasConfig(query) ? project(() => configJson(query, runtime)) : null;
@@ -447,9 +447,9 @@ export class DaxClient {
     const q = template(query);
     if (settings && hasConfig(q)) throw new Error("Supply config once, before preparation.");
     const base = settings ? { dax: q.dax, defaultDax: q.defaultDax, parameters: settings.parameters,
-      bindings: settings.bindings, expectedOutputs: settings.expectedOutputs } : q;
+      bindings: settings.bindings, expectedOutputs: settings.expectedOutputs, targets: settings.targets } : q;
     if (absentOrEmpty(request.filters) && absentOrEmpty(request.highlights) && absentOrEmpty(request.orderBy) &&
-        !request.startAt && !Object.keys(request.parameters ?? {}).length &&
+        request.targets === undefined && !request.startAt && !Object.keys(request.parameters ?? {}).length &&
         canBypass(base)) {
       const { onInspect } = this.options;
       return this.finish({ status: "ok", dax: base.defaultDax ?? base.dax, diagnostics: [], metrics: timing,
