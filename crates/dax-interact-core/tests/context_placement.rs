@@ -145,6 +145,41 @@ fn partial_tuple_reset_cannot_overwrite_the_other_field() {
 }
 
 #[test]
+fn partial_tuple_reaches_nested_calculation_without_restoring_the_reset_key() {
+    let request = json!({"filters":[{"kind":"set","operator":"tupleSet","columns":[{"table":"Account","column":"Key"},account_type_field()],"values":[[1,"B"]]}]});
+    let nested = r#"CALCULATETABLE(CALCULATETABLE(VALUES('Account'[Key]), 'Account'[Account Type] = "A"), REMOVEFILTERS('Account'[Key]))"#;
+    let grouped = filtered(&format!("EVALUATE {nested}"), &request);
+    assert!(
+        grouped.contains(r#"'Account'[Account Type] = "A", KEEPFILTERS(__ix_f1)"#),
+        "{grouped}"
+    );
+    let q = format!(
+        r#"EVALUATE VAR g = FILTER({nested}, TRUE()) RETURN ADDCOLUMNS(g, "Sales", [Net sales EUR])"#
+    );
+    let dax = filtered(&q, &request);
+    assert!(dax.contains(r#"'Account'[Account Type] = "A", KEEPFILTERS(SUMMARIZE(__ix_f1, 'Account'[Account Type])))"#), "{dax}");
+    let reset = filtered(
+        &q.replace(
+            r#"'Account'[Account Type] = "A""#,
+            "REMOVEFILTERS('Account'[Account Type])",
+        ),
+        &request,
+    );
+    assert!(
+        !reset.contains("REMOVEFILTERS('Account'[Account Type]), KEEPFILTERS("),
+        "{reset}"
+    );
+    let mixed = filtered(
+        r#"EVALUATE CALCULATETABLE(ADDCOLUMNS(CALCULATETABLE(VALUES('Account'[Key]), REMOVEFILTERS('Account'[Account Type])), "Sales", [Net sales EUR]), REMOVEFILTERS('Account'[Key]))"#,
+        &request,
+    );
+    assert!(
+        mixed.contains("REMOVEFILTERS('Account'[Account Type])),"),
+        "{mixed}"
+    );
+}
+
+#[test]
 fn dynamic_rank_honors_enclosing_reset() {
     let q = r#"EVALUATE VAR g = FILTER(VALUES('Account'[Key]), TRUE()) RETURN CALCULATETABLE(ADDCOLUMNS(TOPN(1, g, [Net sales EUR], DESC), "Sales", [Net sales EUR]), REMOVEFILTERS('Product Type'))"#;
     let request = json!({"filters":[{"kind":"set","column":{"table":"Product Type","column":"Type"},"values":["A"]}],"orderBy":[{"alias":"Sales","direction":"desc"}]});

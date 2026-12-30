@@ -147,6 +147,13 @@ impl<'a, 'b> Writer<'a, 'b> {
     pub fn inject(&mut self, filters: &[Filter], highlights: &[Filter]) -> Result<(), Refusal> {
         let plan = self.plan;
         let ast = &plan.ast;
+        if plan.filter_only_packet && !highlights.is_empty() {
+            return Err(self.ambiguous_target(
+                "A query-wide UNION filter does not establish highlight membership.",
+                plan.evaluate.and_then(|e| ast.expr(e)),
+                "Use a separate authored contribution query preserving the baseline keys.",
+            ));
+        }
         let order = list(&self.request["orderBy"]);
         let dynamic = !order.is_empty();
         let ranks = plan.reset_ranks(order);
@@ -189,15 +196,12 @@ impl<'a, 'b> Writer<'a, 'b> {
             } else {
                 plan.placement_resets_for(&fields, &ranks)
             };
+            let inside_reset = |node| resets.values().any(|input| input.contains(ast.span(node)));
             let mut targets: Vec<_> = sites
                 .iter()
                 .filter(|s| plan.filter_target(s, forced, reaches))
                 .filter(|s| mode != "nonVisual" || s.kind == "SUMMARIZECOLUMNS")
-                .filter(|s| {
-                    !resets
-                        .values()
-                        .any(|input| input.contains(ast.span(s.node)))
-                })
+                .filter(|s| !inside_reset(s.node) || fields.len() > 1 && s.kind == "CALCULATETABLE")
                 .collect();
             if highlight {
                 let grain = |s: &Site| {
@@ -312,20 +316,18 @@ impl<'a, 'b> Writer<'a, 'b> {
                         self.add(&mut applications, site, p, text)
                     }
                 };
-                if resets.contains_key(&t.node) {
-                    let mut outer = t.clone();
-                    outer.kind = "table".into();
-                    place(&outer, applied.clone())?;
+                if resets.contains_key(&t.node) || inside_reset(t.node) {
+                    if !inside_reset(t.node) {
+                        let mut outer = t.clone();
+                        outer.kind = "table".into();
+                        place(&outer, applied.clone())?;
+                    }
                     // Keep the remaining tuple correlated when an authored
                     // filter inside the calculation could replace its fields.
                     if fields.len() > 1 {
                         let remaining = fields
                             .iter()
-                            .filter(|f| {
-                                !plan
-                                    .placement_resets_for(std::slice::from_ref(*f), &ranks)
-                                    .contains_key(&t.node)
-                            })
+                            .filter(|f| !plan.clears_tuple_field(t.node, f))
                             .map(field_dax)
                             .collect::<Vec<_>>();
                         if !remaining.is_empty() {

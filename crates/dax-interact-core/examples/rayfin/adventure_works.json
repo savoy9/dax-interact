@@ -1,0 +1,63 @@
+{
+  "tables": [
+    {"name":"FactInternetSales"}, {"name":"DimDate"}, {"name":"DimSalesTerritory"},
+    {"name":"DimProduct"}, {"name":"DimProductSubcategory"}, {"name":"DimProductCategory"}
+  ],
+  "columns": [
+    {"table":"DimDate","name":"DateKey","dataType":"Int64"},
+    {"table":"DimDate","name":"YearMonth","dataType":"String","sortByColumn":"YearMonthKey"},
+    {"table":"DimDate","name":"YearMonthKey","dataType":"Int64"},
+    {"table":"DimDate","name":"FullDateAlternateKey","dataType":"Date"},
+    {"table":"DimDate","name":"CalendarYear","dataType":"Int64"},
+    {"table":"DimSalesTerritory","name":"SalesTerritoryCountry","dataType":"String"},
+    {"table":"DimSalesTerritory","name":"SalesTerritoryKey","dataType":"Int64"},
+    {"table":"DimProduct","name":"ProductKey","dataType":"Int64"},
+    {"table":"DimProduct","name":"ProductSubcategoryKey","dataType":"Int64"},
+    {"table":"DimProduct","name":"Category","dataType":"String"},
+    {"table":"DimProduct","name":"Subcategory","dataType":"String"},
+    {"table":"DimProductSubcategory","name":"ProductSubcategoryKey","dataType":"Int64"},
+    {"table":"DimProductSubcategory","name":"ProductCategoryKey","dataType":"Int64"},
+    {"table":"DimProductSubcategory","name":"EnglishProductSubcategoryName","dataType":"String"},
+    {"table":"DimProductCategory","name":"ProductCategoryKey","dataType":"Int64"},
+    {"table":"DimProductCategory","name":"EnglishProductCategoryName","dataType":"String"},
+    {"table":"FactInternetSales","name":"ProductKey","dataType":"Int64"},
+    {"table":"FactInternetSales","name":"OrderDateKey","dataType":"Int64"},
+    {"table":"FactInternetSales","name":"SalesTerritoryKey","dataType":"Int64"},
+    {"table":"FactInternetSales","name":"SalesAmount","dataType":"Currency"}
+  ],
+  "relationships": [
+    {"fromTable":"FactInternetSales","fromColumn":"OrderDateKey","toTable":"DimDate","toColumn":"DateKey"},
+    {"fromTable":"FactInternetSales","fromColumn":"ProductKey","toTable":"DimProduct","toColumn":"ProductKey"},
+    {"fromTable":"FactInternetSales","fromColumn":"SalesTerritoryKey","toTable":"DimSalesTerritory","toColumn":"SalesTerritoryKey"},
+    {"fromTable":"DimProduct","fromColumn":"ProductSubcategoryKey","toTable":"DimProductSubcategory","toColumn":"ProductSubcategoryKey"},
+    {"fromTable":"DimProductSubcategory","fromColumn":"ProductCategoryKey","toTable":"DimProductCategory","toColumn":"ProductCategoryKey"}
+  ],
+  "measures": [
+    {"table":"FactInternetSales","name":"Total Sales"},
+    {"table":"FactInternetSales","name":"Total Cost"},
+    {"table":"FactInternetSales","name":"Gross Profit"},
+    {"table":"FactInternetSales","name":"Gross Margin"},
+    {"table":"FactInternetSales","name":"Order Count"},
+    {"table":"FactInternetSales","name":"Order Lines"},
+    {"table":"FactInternetSales","name":"AOV"},
+    {"table":"FactInternetSales","name":"Trend Window"},
+    {"table":"FactInternetSales","name":"Source Last Date"},
+    {"table":"FactInternetSales","name":"First Source Date Key"},
+    {"table":"FactInternetSales","name":"Selected YM"},
+    {"table":"FactInternetSales","name":"Prev YM"},
+    {"table":"FactInternetSales","name":"Prior Year YM"},
+    {"table":"FactInternetSales","name":"Sales PM"},
+    {"table":"FactInternetSales","name":"Sales PY"},
+    {"table":"FactInternetSales","name":"Orders PM"},
+    {"table":"FactInternetSales","name":"Sales MoM %"},
+    {"table":"FactInternetSales","name":"Sales YoY %"},
+    {"table":"FactInternetSales","name":"Orders MoM %"},
+    {"table":"FactInternetSales","name":"Partial Month Text"},
+    {"table":"FactInternetSales","name":"Is Partial Selected Month"},
+    {"table":"FactInternetSales","name":"Is Partial Prev Month"},
+    {"table":"FactInternetSales","name":"Is Partial Prior Year Month"},
+    {"table":"FactInternetSales","name":"Sales Compare Text"},
+    {"table":"FactInternetSales","name":"Sales YoY Compare Text"},
+    {"table":"FactInternetSales","name":"Orders Compare Text"}
+  ]
+}

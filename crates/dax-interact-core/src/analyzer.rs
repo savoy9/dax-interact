@@ -100,6 +100,8 @@ pub(crate) struct Plan {
     pub shared_top_count_tables: HashSet<Span>,
     pub top_after_output: bool,
     pub ranked_packet: bool,
+    pub packet_sites: IndexMap<Id, Vec<Id>>,
+    pub filter_only_packet: bool,
     locals: HashSet<String>,
     syntax_measures: HashSet<Id>,
     local_measures: HashSet<String>,
@@ -184,6 +186,8 @@ impl Plan {
             shared_top_count_tables: HashSet::new(),
             top_after_output: false,
             ranked_packet: false,
+            packet_sites: IndexMap::new(),
+            filter_only_packet: false,
             locals: HashSet::new(),
             syntax_measures: HashSet::new(),
             local_measures: HashSet::new(),
@@ -402,6 +406,9 @@ impl Plan {
                 }
             }
             for v in self.variables.values().copied().collect::<Vec<_>>() {
+                if self.filter_only_packet && self.ast.total_var_uses(v.declaration) == 0 {
+                    continue;
+                }
                 self.register_scalar(
                     v,
                     self.state
@@ -425,6 +432,7 @@ impl Plan {
                 self.classify_top_variables();
             }
             self.finish_sites();
+            self.index_packet_sites();
             self.finish_resets();
             self.diagnose_resets(resets);
         }
@@ -2300,38 +2308,56 @@ impl Plan {
         fields: &[Value],
         ranks: &[Span],
     ) -> HashMap<Id, Span> {
+        self.matching_resets(fields, |reset| {
+            reset.scoped || ranks.iter().any(|&rank| contains(reset.input, rank))
+        })
+        .map(|reset| (reset.call, reset.input))
+        .collect()
+    }
+
+    // Once inside a scoped reset, even a nested grouping-only calculation
+    // can explicitly clear another field of the same tuple.
+    pub(crate) fn clears_tuple_field(&self, node: Id, field: &Value) -> bool {
+        self.matching_resets(std::slice::from_ref(field), |reset| {
+            reset.call == node || reset.input.contains(self.ast.span(node))
+        })
+        .next()
+        .is_some()
+    }
+
+    fn matching_resets(
+        &self,
+        fields: &[Value],
+        applies: impl Fn(&PlacementReset) -> bool,
+    ) -> impl Iterator<Item = &PlacementReset> {
         let ast = &self.ast;
-        self.placement_resets
-            .iter()
-            .filter(|reset| {
-                let modifier = reset.modifier;
-                if !reset.scoped && !ranks.iter().any(|&rank| contains(reset.input, rank)) {
-                    return false;
-                }
-                let args = ast.args(modifier);
-                fields.iter().any(|f| {
-                    let matches = |&id: &Id| {
-                        let n = ast.unwrap(id);
-                        if let Some((table, column)) = self.qualified(n) {
-                            return model::same(&f["table"], table)
-                                && model::same(&f["column"], column);
-                        }
-                        model::same(&f["table"], ast.name(n))
-                            || f["table"]
-                                .as_str()
-                                .is_some_and(|table| self.model.can_relate(ast.name(n), table))
-                    };
-                    match args.split_first() {
-                        None => true,
-                        Some((table, except)) if ast.function(modifier) == "ALLEXCEPT" => {
-                            matches(table) && !except.iter().any(matches)
-                        }
-                        Some(_) => args.iter().any(matches),
+        self.placement_resets.iter().filter(move |reset| {
+            let modifier = reset.modifier;
+            if !applies(reset) {
+                return false;
+            }
+            let args = ast.args(modifier);
+            fields.iter().any(|f| {
+                let matches = |&id: &Id| {
+                    let n = ast.unwrap(id);
+                    if let Some((table, column)) = self.qualified(n) {
+                        return model::same(&f["table"], table)
+                            && model::same(&f["column"], column);
                     }
-                })
+                    model::same(&f["table"], ast.name(n))
+                        || f["table"]
+                            .as_str()
+                            .is_some_and(|table| self.model.can_relate(ast.name(n), table))
+                };
+                match args.split_first() {
+                    None => true,
+                    Some((table, except)) if ast.function(modifier) == "ALLEXCEPT" => {
+                        matches(table) && !except.iter().any(matches)
+                    }
+                    Some(_) => args.iter().any(matches),
+                }
             })
-            .map(|reset| (reset.call, reset.input))
-            .collect()
+        })
     }
 
     fn register_scalar(&mut self, v: Variable, required: bool) {
@@ -2881,10 +2907,11 @@ impl Plan {
                 return;
             }
             "UNION" if !forced => {
-                if output
-                    && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
-                    && let Some((title, summary, top)) = self.packet_sites(&args)
+                if !output
+                    || self.parent_kind(self.consumer_expression(e)) != Some(EvaluateStatement)
                 {
+                    self.ambiguous(e);
+                } else if let Some((title, summary, top)) = self.single_scope_sites(&args) {
                     // Both projections read materialized values. Only the two
                     // summaries evaluate measures, including in syntax-only mode.
                     self.ranked_packet = true;
@@ -2899,11 +2926,21 @@ impl Plan {
                         ));
                     }
                 } else {
-                    self.ambiguous(e);
+                    self.visit_packet(e, &args);
                 }
                 return;
             }
+            "FILTER"
+                if self.filter_only_packet
+                    && let Some(summary) = self.packet_window(e) =>
+            {
+                self.visit(summary, false, "", false);
+                return;
+            }
             "TOPN" if args.len() >= 2 => {
+                if self.filter_only_packet {
+                    self.mark_materialized_input(e);
+                }
                 self.visit_top_count(e, args[0], forced);
                 if track_top {
                     self.track_top(e, output);
@@ -3122,8 +3159,9 @@ impl Plan {
             "SELECTCOLUMNS" => {
                 self.mark_grain(args[0], Some(e));
                 self.register_output(e, output);
-                if output
-                    && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement)
+                if (self.filter_only_packet && materialized
+                    || output
+                        && self.parent_kind(self.consumer_expression(e)) == Some(EvaluateStatement))
                     && let Some(site) = self.projected_enumeration(e, forced)
                 {
                     self.sites.push(site);
@@ -3132,11 +3170,12 @@ impl Plan {
                 self.visit(args[0], false, "", track_top);
                 let evaluates = self.evaluates(e);
                 if evaluates
-                    || self
-                        .ast
-                        .projections(e)
-                        .iter()
-                        .any(|p| self.reads(p.expression))
+                    || self.ast.projections(e).iter().any(|p| {
+                        self.reads(p.expression)
+                            || self.filter_only_packet
+                                && materialized
+                                && self.packet_reads_measure(args[0], p.expression)
+                    })
                 {
                     if !evaluates && !forced {
                         self.state.context_projections.insert(e);
@@ -3239,7 +3278,9 @@ impl Plan {
                     self.visit_table_dependencies(arg, true, false);
                 }
             }
-            "ALL" | "ALLNOBLANKROW" if materialized => {}
+            // A packet's ranked keys need a proven intersection, not a
+            // context wrapper that ALL would discard before ranking.
+            "ALL" | "ALLNOBLANKROW" if materialized && !self.filter_only_packet => {}
             "ROW" | "VALUES" | "CALENDARAUTO" | "DATATABLE" => {}
             _ if !forced => {
                 self.ambiguous(e);
@@ -4180,6 +4221,23 @@ mod tests {
 
     fn analyze(dax: &str) -> Plan {
         Plan::new(dax.to_owned(), &Value::Null, &Value::Null).unwrap()
+    }
+
+    #[test]
+    fn packet_consumers_keep_shared_sites_even_when_the_body_precedes_the_header() {
+        let plan = analyze(include_str!("../tests/fixtures/fused.dax.txt"));
+        let consumers: Vec<_> = plan.packet_sites.values().collect();
+        assert_eq!(consumers.len(), 5);
+        let [country, colors, metadata, countries, color] = consumers[..] else {
+            unreachable!()
+        };
+        assert!(metadata.is_empty());
+        for (header, body) in [(country, countries), (color, colors)] {
+            assert_eq!(header.len(), 2);
+            assert_eq!(body.len(), 1);
+            assert!(header.contains(&body[0]));
+        }
+        assert!(country.iter().all(|site| !color.contains(site)));
     }
 
     #[test]

@@ -210,7 +210,7 @@ impl Plan {
 
     // Follow VAR initializers only from their uses. Both alias binding and
     // relationship checks must ignore names in dead declarations.
-    fn live_nodes(&self, mut pending: Vec<Id>) -> impl Iterator<Item = Id> + '_ {
+    pub(super) fn live_nodes(&self, mut pending: Vec<Id>) -> impl Iterator<Item = Id> + '_ {
         let ast = &self.ast;
         let mut seen = HashSet::new();
         std::iter::from_fn(move || {
@@ -485,6 +485,30 @@ impl Plan {
             }
         }
         Ok((pairs.len() == selected.len()).then_some(pairs))
+    }
+
+    pub(super) fn packet_output_names(&self, branch: Id) -> Vec<String> {
+        let shape = self.shape(branch, 0, &mut HashMap::new());
+        if !shape.complete {
+            return vec![];
+        }
+        shape
+            .columns
+            .iter()
+            .map(|column| key(column.name))
+            .collect()
+    }
+
+    pub(super) fn packet_group_key(&self, input: Id, id: Id) -> bool {
+        let Some((table, name)) = self.qualified(id) else {
+            return false;
+        };
+        self.shape(input, 0, &mut HashMap::new())
+            .columns
+            .iter()
+            .any(|c| {
+                c.role == "groupingKey" && c.table.is_some_and(|t| eq(t, table)) && eq(c.name, name)
+            })
     }
 
     fn shape<'a>(

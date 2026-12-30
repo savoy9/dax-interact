@@ -1,0 +1,18 @@
+DEFINE
+    MEASURE 'FactInternetSales'[Caption] = IF(ISBLANK([Total Sales]), "Empty", "Sales")
+    VAR PeriodRows = TREATAS({2011}, 'DimDate'[CalendarYear])
+    VAR Countries = SUMMARIZECOLUMNS('DimSalesTerritory'[SalesTerritoryCountry], PeriodRows, "Revenue", 'FactInternetSales'[Total Sales])
+    VAR RankedCountries = TOPN(2, Countries, [Revenue], DESC, 'DimSalesTerritory'[SalesTerritoryCountry], ASC)
+    VAR Colors = SUMMARIZECOLUMNS('DimProduct'[Color], PeriodRows, "Revenue", 'FactInternetSales'[Total Sales])
+    VAR RankedColors = TOPN(2, Colors, [Revenue], DESC, 'DimProduct'[Color], ASC)
+EVALUATE
+UNION(
+    SELECTCOLUMNS(SUMMARIZECOLUMNS(PeriodRows, "Title", IGNORE('FactInternetSales'[Caption])),
+        "Lane", "countries", "Part", 0, "Label", [Title], "Amount", COALESCE(COUNTROWS(RankedCountries), 0)),
+    SELECTCOLUMNS(RankedColors, "Lane", "colors", "Part", 1, "Label", 'DimProduct'[Color], "Amount", [Revenue]),
+    ROW("Lane", "metadata", "Part", 0, "Label", "v1", "Amount", 1),
+    SELECTCOLUMNS(RankedCountries, "Lane", "countries", "Part", 1, "Label", 'DimSalesTerritory'[SalesTerritoryCountry], "Amount", [Revenue]),
+    SELECTCOLUMNS(SUMMARIZECOLUMNS(PeriodRows, "Title", IGNORE('FactInternetSales'[Caption])),
+        "Lane", "colors", "Part", 0, "Label", [Title], "Amount", COALESCE(COUNTROWS(RankedColors), 0))
+)
+ORDER BY [Lane], [Part], [Amount] DESC, [Label]
