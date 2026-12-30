@@ -353,23 +353,16 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
         let eval = plan.evaluate.unwrap();
         let filters = compile_all(&plan.model, &request["filters"])?;
         let targeted = plan.target_filters(request)?;
-        let highlights = compile_all(&plan.model, &request["highlights"])?;
-        if highlights
-            .iter()
-            .any(|h| h.mode() != "keepFilters" || !h.predicate["parameter"].is_null())
-        {
-            return Err(Refusal::new(
-                "Highlights require intersecting predicates, not bindings.",
-            ));
-        }
+        let highlights = plan.highlight_effects(request)?;
         let mut pairs = None;
+        let mut scoped_highlights = vec![];
         if !highlights.is_empty() {
-            pairs = plan.select_highlights(&request["highlightOutputs"])?;
+            pairs = plan.highlight_pairs(&highlights);
             let cached = request["baselineCached"] == true;
             let requested_mode = request
                 .get("highlightMode")
                 .map_or("auto", |v| v.as_str().unwrap_or_default());
-            let use_cached = cached && plan.tops.is_empty();
+            let use_cached = cached && plan.tops.is_empty() && plan.packet_sites.len() <= 1;
             if let Some(selected) = &pairs
                 && (requested_mode == "singleQuery" || requested_mode == "auto" && !use_cached)
                 && !list(&request["orderBy"]).is_empty()
@@ -387,6 +380,11 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
                 }) {
                     pairs = None;
                 }
+            }
+            if matches!(requested_mode, "dualQuery" | "highlightOnly")
+                || requested_mode == "auto" && (use_cached || pairs.is_none())
+            {
+                scoped_highlights = plan.separate_highlights(&highlights)?;
             }
             let mut m = requested_mode;
             if m == "auto" {
@@ -474,12 +472,16 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
             w.inject(
                 &remaining,
                 &targeted,
-                if subset { &highlights } else { &[] },
+                highlights
+                    .first()
+                    .filter(|e| subset && e.target.is_none())
+                    .map_or(&[], |e| e.filters.as_slice()),
+                if subset { &scoped_highlights } else { &[] },
             )?;
             if mode == Some("singleQuery")
                 && let Some(pairs) = &pairs
             {
-                w.pair(&highlights, pairs)?;
+                w.pair(pairs)?;
             }
             w.sort()?;
             sites += w.injected;
@@ -576,10 +578,14 @@ fn run(plan: &Plan, request: &Value, prepare: f64) -> Value {
             result["highlightDax"] = s.into();
         }
         // Both dual-query outputs have the same projection. Grouping sort
-        // columns precede the prepared columns; generated aliases follow them.
+        // columns precede prepared columns. CROSSJOIN pairs already have their
+        // operand-relative positions; other generated aliases follow the result.
         if !added.is_empty() {
             let width = list(&plan.analysis["outputColumns"]).len();
             for (i, column) in added.iter_mut().enumerate() {
+                if column.get("ordinal").is_some() {
+                    continue;
+                }
                 let ordinal = if column.get("table").is_some() {
                     i
                 } else {

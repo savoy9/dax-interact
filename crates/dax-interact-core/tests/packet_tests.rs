@@ -2,18 +2,23 @@ mod common;
 
 use common::*;
 use dax_core::NodeKind;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const PACKET: &str = include_str!("fixtures/countries.dax.txt");
 const FUSED: &str = include_str!("fixtures/fused.dax.txt");
 
-#[test]
-fn global_filters_reach_both_titles_and_cores_without_changing_projections() {
+fn fused_schema() -> Value {
     let mut schema = parse_json(include_str!("../examples/rayfin/adventure_works.json"));
     schema["columns"].as_array_mut().unwrap().push(json!({
         "table":"DimProduct","name":"Color","dataType":"String"
     }));
+    schema
+}
+
+#[test]
+fn global_filters_reach_both_titles_and_cores_without_changing_projections() {
+    let schema = fused_schema();
     let country = json!({"kind":"set","column":{"table":"DimSalesTerritory","column":"SalesTerritoryCountry"},"values":["Canada"]});
     let disjoint =
         json!({"kind":"set","column":{"table":"DimDate","column":"CalendarYear"},"values":[2010]});
@@ -49,10 +54,87 @@ fn global_filters_reach_both_titles_and_cores_without_changing_projections() {
             handle,
             &json!({"highlights":[country], "highlightOutputs":[{"name":"Amount"}]}),
         );
-        assert_eq!(highlight["status"], "refused");
-        assert!(highlight["dax"].is_null() && highlight["highlightDax"].is_null());
+        if model.is_some() {
+            assert_eq!(
+                highlight["appliedStrategy"]["highlightMode"], "singleQuery",
+                "{highlight}"
+            );
+            let out = highlight["dax"].as_str().unwrap();
+            assert_eq!(out.matches(r#""__hl_Amount", BLANK()"#).count(), 3);
+            assert_eq!(out.matches(r#""__hl_Amount", [__hl_Amount]"#).count(), 2);
+            assert_eq!(
+                out.matches("IGNORE(CALCULATE('FactInternetSales'[Total Sales], KEEPFILTERS(")
+                    .count(),
+                2
+            );
+        } else {
+            assert_eq!(highlight["status"], "refused");
+            assert!(highlight["dax"].is_null() && highlight["highlightDax"].is_null());
+        }
         assert!(run_release(handle));
     }
+}
+
+#[test]
+fn fused_amount_uses_each_panels_effect_without_changing_counts_or_metadata() {
+    let schema = fused_schema();
+    let config = json!({"targets":{
+        "geo":[{"discriminators":{"Lane":"countries"}}],
+        "product":[{"discriminators":{"Lane":"colors"}}]
+    }});
+    let prepared = run_prepare(FUSED, Some(&config), Some(&schema));
+    let handle = prepared["handle"].as_i64().unwrap() as i32;
+    let canada = json!({"kind":"set","column":{"table":"DimSalesTerritory","column":"SalesTerritoryCountry"},"values":["Canada"]});
+    let red =
+        json!({"kind":"set","column":{"table":"DimProduct","column":"Color"},"values":["Red"]});
+    let mut request = json!({
+        "filters":[{"kind":"set","column":{"table":"DimDate","column":"CalendarYear"},"values":[2011]}],
+        "targets":{
+            "geo":{"highlights":[red],"highlightOutputs":[{"name":"Amount"}]},
+            "product":{"filters":[canada]}
+        }
+    });
+    let mixed = run_rewrite_prepared(handle, &request);
+    let out = mixed["dax"].as_str().unwrap_or_else(|| panic!("{mixed}"));
+    let tree = parse_query_ok(out);
+    let vars = query_var_initializers(&tree, out);
+    let text = |name: &str| tree.trimmed_span(vars[name]).text(out);
+    assert!(text("Countries").contains("KEEPFILTERS(__ix_f1)"));
+    assert!(!text("Countries").contains("__ix_f2"));
+    assert!(
+        text("Countries")
+            .contains("IGNORE(CALCULATE('FactInternetSales'[Total Sales], KEEPFILTERS(__ix_hl1)))")
+    );
+    assert!(text("Colors").contains("KEEPFILTERS(__ix_f1), KEEPFILTERS(__ix_f2)"));
+    assert!(!text("Colors").contains("__hl_"));
+    assert_eq!(out.matches(r#""__hl_Amount", BLANK()"#).count(), 4);
+    assert_eq!(out.matches(r#""__hl_Amount", [__hl_Amount]"#).count(), 1);
+    assert_eq!(mixed["addedOutputColumns"][0]["targetIds"], json!(["geo"]));
+    assert_eq!(mixed["addedOutputColumns"][0]["ordinal"], 4);
+    request["targets"]["product"] =
+        json!({"highlights":[canada],"highlightOutputs":[{"ordinal":3}]});
+    let both = run_rewrite_prepared(handle, &request);
+    let out = both["dax"].as_str().unwrap_or_else(|| panic!("{both}"));
+    assert_eq!(both["addedOutputColumns"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        both["addedOutputColumns"][0]["targetIds"],
+        json!(["geo", "product"])
+    );
+    assert_eq!(out.matches(r#""__hl_Amount", BLANK()"#).count(), 3);
+    assert_eq!(out.matches("KEEPFILTERS(__ix_hl1)").count(), 1);
+    assert_eq!(out.matches("KEEPFILTERS(__ix_hl2)").count(), 1);
+    assert_eq!(out.matches("COALESCE(COUNTROWS(").count(), 2);
+    assert_eq!(
+        out.split_once("ORDER BY").unwrap().1,
+        FUSED.split_once("ORDER BY").unwrap().1
+    );
+    for mode in ["dualQuery", "highlightOnly"] {
+        request["highlightMode"] = json!(mode);
+        let refused = run_rewrite_prepared(handle, &request);
+        assert_eq!(refused["status"], "refused");
+        assert!(refused["dax"].is_null() && refused["highlightDax"].is_null());
+    }
+    assert!(run_release(handle));
 }
 
 #[test]
@@ -484,6 +566,409 @@ fn show_all_packet_intersects_the_window_summary_before_adding_missing_keys() {
     );
     assert!(out.contains("TOPN(12, AllRows, 'Dates'[Month], ASC)"));
     parse_query_ok(out);
+}
+
+fn packet_schema() -> Value {
+    json!({
+        "tables":[{"name":"Sales"},{"name":"Geo"},{"name":"Dates"}],
+        "columns":[{"table":"Sales","name":"Channel"},{"table":"Geo","name":"Country"},{"table":"Dates","name":"Month"}],
+        "measures":[{"table":"Sales","name":"Amount"}],"relationships":[]
+    })
+}
+
+#[test]
+fn ranked_pair_follows_direct_renames_without_highlighting_the_header_count() {
+    let dax = r#"DEFINE
+        VAR Ranked = TOPN(2, SUMMARIZECOLUMNS('Geo'[Country], "V", [Amount]), [V], DESC)
+        VAR Projected = SELECTCOLUMNS(Ranked, "Revenue", [V])
+        EVALUATE UNION(
+            SELECTCOLUMNS(SUMMARIZECOLUMNS("H", IGNORE([Amount])), "Title", [H], "Sales", COUNTROWS(Ranked)),
+            SELECTCOLUMNS(Projected, "Country", "body", "Sales", [Revenue]))"#;
+    let schema = packet_schema();
+    let mut request = json!({"highlights":[{"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]}],"highlightOutputs":[{"name":"Sales"}]});
+    let result = success(dax, &request, Some(&schema));
+    let out = result["dax"].as_str().unwrap();
+    assert!(out.contains(r#""V", [Amount], "__hl_Sales", IGNORE(CALCULATE([Amount],"#));
+    assert!(out.contains(r#"COUNTROWS(Ranked), "__hl_Sales", BLANK()"#));
+    assert_eq!(out.matches(r#""__hl_Sales", [__hl_Sales]"#).count(), 2);
+    parse_query_ok(out);
+    request["highlightMode"] = json!("dualQuery");
+    assert_eq!(
+        run_rewrite(dax, &request, Some(&schema))["status"],
+        "refused"
+    );
+}
+
+#[test]
+fn shared_ranked_pair_compares_field_identities_but_not_case_folded_values() {
+    let dax = r#"DEFINE
+        VAR Ranked = TOPN(2, SUMMARIZECOLUMNS('Geo'[Country], "V", [Amount]), [V], DESC)
+        EVALUATE UNION(
+            SELECTCOLUMNS(Ranked, "Lane", "left", "Sales", [V]),
+            SELECTCOLUMNS(Ranked, "Lane", "right", "Sales", [V]))"#;
+    let schema = packet_schema();
+    let effect = |table, column| json!({"highlights":[{"kind":"set","column":{"table":table,"column":column},"values":["Web"]}],"highlightOutputs":[{"name":"Sales"}]});
+    let mut request = json!({
+        "config":{"targets":{"left":[{"discriminators":{"Lane":"left"}}],"right":[{"discriminators":{"Lane":"right"}}]}},
+        "targets":{"left":effect("Sales","Channel"),"right":effect("SALES","channel")}
+    });
+    let result = success(dax, &request, Some(&schema));
+    let out = result["dax"].as_str().unwrap();
+    assert_eq!(out.matches("IGNORE(CALCULATE([Amount],").count(), 1);
+    assert_eq!(out.matches(r#""__hl_Sales", [__hl_Sales]"#).count(), 2);
+    request["targets"]["right"]["highlights"][0]["values"] = json!(["web"]);
+    let refused = run_rewrite(dax, &request, Some(&schema));
+    assert!(refused["dax"].is_null() && refused["highlightDax"].is_null());
+}
+
+#[test]
+fn show_all_cannot_restore_contributions_suppressed_before_addmissingitems() {
+    let dax = r#"DEFINE VAR CoreRows = SUMMARIZECOLUMNS('Geo'[Country], "Revenue", [Amount])
+        VAR AllRows = ADDMISSINGITEMS('Geo'[Country], CoreRows, 'Geo'[Country])
+        EVALUATE UNION(SELECTCOLUMNS(AllRows, "Key", 'Geo'[Country], "V", [Revenue]),
+            ROW("Key", "other", "V", BLANK()))"#;
+    let schema = packet_schema();
+    let web = json!({"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]});
+    for input in ["AllRows", "TOPN(2, AllRows, 'Geo'[Country], ASC)"] {
+        let query = dax.replace("SELECTCOLUMNS(AllRows,", &format!("SELECTCOLUMNS({input},"));
+        for mode in ["singleQuery", "auto", "dualQuery"] {
+            let request =
+                json!({"highlights":[web],"highlightOutputs":[{"name":"V"}],"highlightMode":mode});
+            let result = run_rewrite(&query, &request, Some(&schema));
+            assert_eq!(result["status"], "refused", "{result}");
+            assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+        }
+        assert!(success(&query, &json!({"filters":[web]}), Some(&schema))["dax"].is_string());
+    }
+}
+
+#[test]
+fn union_highlight_requires_a_calculation_on_the_selected_branch() {
+    let dax = r#"EVALUATE UNION(
+        SELECTCOLUMNS(SUMMARIZECOLUMNS('Geo'[Country], "Revenue", [Amount]),
+            "Lane", "keys", "X", 'Geo'[Country], "Y", [Revenue]),
+        ROW("Lane", "values", "X", [Amount], "Y", BLANK()))"#;
+    let schema = packet_schema();
+    let mut request = json!({
+        "config":{"targets":{"keys":[{"discriminators":{"Lane":"keys"}}]}},
+        "targets":{"keys":{"highlights":[{"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]}],"highlightOutputs":[{"name":"X"}]}},
+        "highlightMode":"dualQuery"
+    });
+    for model in [Some(&schema), None] {
+        let bad = run_rewrite(dax, &request, model);
+        assert_eq!(bad["status"], "refused", "{bad}");
+        assert!(bad["dax"].is_null() && bad["highlightDax"].is_null());
+        assert!(bad["diagnostics"].to_string().contains("recalculable"));
+        request["targets"]["keys"]["highlightOutputs"] = json!([{"ordinal":2}]);
+        let good = run_rewrite(dax, &request, model);
+        assert!(good["highlightDax"].is_string(), "{good}");
+        request["targets"]["keys"]["highlightOutputs"] = json!([{"ordinal":1}]);
+    }
+}
+
+#[test]
+fn union_highlight_capability_requires_an_achievable_pair() {
+    let schema = packet_schema();
+    let dax = r#"EVALUATE UNION(ROW("X", [Amount]), ROW("X", [Amount] * 2))"#;
+    let effect = json!({"highlights":[{"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]}],"highlightOutputs":[{"name":"X"}]});
+    let analysis = run_analyze(dax, None, Some(&schema));
+    assert_eq!(
+        analysis["capabilities"]["singleQueryHighlight"], false,
+        "{analysis}"
+    );
+    assert!(run_rewrite(dax, &effect, Some(&schema))["highlightDax"].is_string());
+    let scoped = r#"DEFINE VAR FirstRow = ROW("X", [Amount])
+        EVALUATE UNION(FirstRow, ROW("X", [Amount] * 2))"#;
+    let config = json!({"targets":{"first":[{"tableVar":"FirstRow"}]}});
+    let analysis = run_analyze(scoped, Some(&config), Some(&schema));
+    assert_eq!(
+        analysis["capabilities"]["singleQueryHighlight"], true,
+        "{analysis}"
+    );
+    let request = json!({"config":config,"targets":{"first":effect},"highlightMode":"singleQuery"});
+    let paired = success(scoped, &request, Some(&schema));
+    assert!(
+        paired["dax"]
+            .as_str()
+            .unwrap()
+            .contains(r#""__hl_X", BLANK()"#)
+    );
+}
+
+#[test]
+fn union_highlight_does_not_lose_ignored_values_to_subset_suppression() {
+    let dax = r#"EVALUATE UNION(
+        SELECTCOLUMNS(SUMMARIZECOLUMNS('Geo'[Country], "Revenue", IGNORE([Amount]), "N", [Orders]),
+            "Lane", "body", "K", 'Geo'[Country], "X", [Revenue], "Y", [N]),
+        ROW("Lane", "other", "K", BLANK(), "X", BLANK(), "Y", BLANK()))"#;
+    let mut schema = packet_schema();
+    schema["measures"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"table":"Sales","name":"Orders"}));
+    let mut request = json!({
+        "config":{"targets":{"body":[{"discriminators":{"Lane":"body"}}]}},
+        "targets":{"body":{"highlights":[{"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]}],"highlightOutputs":[{"name":"X"}]}}
+    });
+    let paired = success(dax, &request, Some(&schema));
+    assert!(
+        paired["dax"]
+            .as_str()
+            .unwrap()
+            .contains("IGNORE(CALCULATE([Amount],")
+    );
+    for mode in ["dualQuery", "highlightOnly", "auto"] {
+        request["highlightMode"] = json!(mode);
+        request["baselineCached"] = json!(true);
+        let result = run_rewrite(
+            dax,
+            &request,
+            if mode == "auto" { None } else { Some(&schema) },
+        );
+        assert_eq!(result["status"], "refused", "{result}");
+        assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+        assert!(has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+    }
+    request["highlightMode"] = json!("dualQuery");
+    for safe in [
+        dax.replace("IGNORE([Amount])", "[Amount]"),
+        dax.replace("[Orders]", "IGNORE([Orders])"),
+    ] {
+        assert!(success(&safe, &request, Some(&schema))["highlightDax"].is_string());
+    }
+    request["targets"]["body"]["highlightOutputs"] = json!([{"name":"Y"}]);
+    assert!(success(dax, &request, Some(&schema))["highlightDax"].is_string());
+}
+
+#[test]
+fn separate_packet_highlights_cannot_drop_a_displayed_winners_contribution() {
+    // All channels: A=10 B=9 C=4. Web: A=10 B=1 C=4. Filtering before
+    // TOPN correctly promotes C, but no missing-value fill can recover B=1.
+    let web = json!({"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]});
+    let schema = packet_schema();
+    let filtered = success(PACKET, &json!({"filters":[web]}), Some(&schema));
+    let out = filtered["dax"].as_str().unwrap();
+    let tree = parse_query_ok(out);
+    let vars = query_var_initializers(&tree, out);
+    assert!(
+        tree.trimmed_span(vars["Totals"])
+            .text(out)
+            .contains("KEEPFILTERS(")
+    );
+    assert_eq!(
+        tree.trimmed_span(vars["Ranked"]).text(out),
+        "TOPN(2, Totals, [Revenue], 0, 'Geo'[Country], 1)"
+    );
+    for (mode, cached) in [
+        ("dualQuery", false),
+        ("highlightOnly", true),
+        ("auto", false),
+        ("auto", true),
+    ] {
+        let mut request = json!({"highlights":[web],"highlightOutputs":[{"name":"Value"}],"highlightMode":mode,"baselineCached":cached});
+        for outputs in [
+            json!([{"name":"Value"}]),
+            json!([{"name":"Title"},{"ordinal":3}]),
+        ] {
+            request["highlightOutputs"] = outputs;
+            let result = run_rewrite(PACKET, &request, Some(&schema));
+            if mode == "auto" {
+                assert_eq!(
+                    result["appliedStrategy"]["highlightMode"], "singleQuery",
+                    "{result}"
+                );
+                assert!(result["highlightDax"].is_null());
+                continue;
+            }
+            assert_eq!(result["status"], "refused", "{result}");
+            assert!(has_diag(&result, "DAXR2004_AMBIGUOUS_FILTER_TARGET"));
+            assert!(result["dax"].is_null() && result["highlightDax"].is_null());
+        }
+        request["highlightOutputs"] = json!([{"name":"Title"}]);
+        let title = success(PACKET, &request, Some(&schema));
+        assert_eq!(
+            title["appliedStrategy"]["highlightMode"],
+            if mode == "auto" { "singleQuery" } else { mode }
+        );
+        request["highlights"] = json!([]);
+        request["highlightOutputs"] = json!([{"name":"Value"}]);
+        let clear = success(PACKET, &request, Some(&schema));
+        assert_eq!(clear["dax"], PACKET);
+    }
+}
+
+#[test]
+fn paired_value_uses_baseline_winners_and_pads_only_the_header() {
+    let schema = packet_schema();
+    let config = json!({"targets":{"body":[{"tableVar":"Ranked"}],"heading":[{"discriminators":{"__part":0}}]}});
+    let prepared = run_prepare(PACKET, Some(&config), Some(&schema));
+    let handle = prepared["handle"].as_i64().unwrap() as i32;
+    let web = json!({"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]});
+    let mut request = json!({
+        "baselineCached":true,
+        "targets":{"body":{"highlights":[web],"highlightOutputs":[{"ordinal":3}]}}
+    });
+    let result = run_rewrite_prepared(handle, &request);
+    assert_eq!(
+        result["appliedStrategy"]["highlightMode"], "singleQuery",
+        "{result}"
+    );
+    assert_eq!(
+        result["addedOutputColumns"],
+        json!([{
+            "name":"__hl_Value","role":"highlight","ordinal":6,"targetIds":["body"],
+            "baseline":{"name":"Value","ordinal":3}
+        }])
+    );
+    let out = result["dax"].as_str().unwrap();
+    let tree = parse_query_ok(out);
+    let vars = query_var_initializers(&tree, out);
+    let text = |id| tree.trimmed_span(id).text(out);
+    assert_eq!(
+        text(vars["__ix_hl1"]),
+        r#"TREATAS({ "Web" }, 'Sales'[Channel])"#
+    );
+    assert_eq!(
+        text(vars["Ranked"]),
+        "TOPN(2, Totals, [Revenue], 0, 'Geo'[Country], 1)"
+    );
+    let args = tree.arguments(vars["Totals"]).map(text).collect::<Vec<_>>();
+    assert_eq!(
+        args,
+        [
+            "'Geo'[Country]",
+            "PeriodRows",
+            "\"Revenue\"",
+            "'Sales'[Amount]",
+            "\"__hl_Value\"",
+            "IGNORE(CALCULATE('Sales'[Amount], KEEPFILTERS(__ix_hl1)))"
+        ]
+    );
+    let projections = tree
+        .descendant_nodes(tree.root().unwrap(), false)
+        .filter(|&id| {
+            tree.nodes[id.index()].kind == NodeKind::CallExpression
+                && text(id).starts_with("SELECTCOLUMNS(")
+        })
+        .map(|id| tree.arguments(id).map(text).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    assert_eq!(projections.len(), 2);
+    assert_eq!(
+        projections[0][0],
+        "SUMMARIZECOLUMNS(PeriodRows, \"Caption\", IGNORE('Sales'[Caption]))"
+    );
+    assert_eq!(
+        &projections[0][12..],
+        [
+            "COALESCE(COUNTROWS(Ranked), 0)",
+            "\"__hl_Value\"",
+            "BLANK()"
+        ]
+    );
+    assert_eq!(projections[1][0], "Ranked");
+    assert_eq!(&projections[1][13..], ["\"__hl_Value\"", "[__hl_Value]"]);
+    assert_eq!(
+        out.split_once("ORDER BY").unwrap().1,
+        PACKET.split_once("ORDER BY").unwrap().1
+    );
+
+    // Interpret the expressions checked above against a three-country control.
+    let mut rows = [("A", 10, 10), ("B", 9, 1), ("C", 4, 4)];
+    let rank = tree.arguments(vars["Ranked"]).nth(2).unwrap();
+    rows.sort_by_key(|&(_, total, selected)| {
+        std::cmp::Reverse(match text(rank) {
+            "[Revenue]" => total,
+            "[__hl_Value]" => selected,
+            other => panic!("unexpected ranking {other}"),
+        })
+    });
+    assert_eq!(rows[..2], [("A", 10, 10), ("B", 9, 1)]);
+    rows.sort_by_key(|&(_, _, selected)| std::cmp::Reverse(selected));
+    assert_eq!(rows[..2], [("A", 10, 10), ("C", 4, 4)]);
+
+    request["highlightMode"] = json!("singleQuery");
+    assert_eq!(run_rewrite_prepared(handle, &request)["dax"], out);
+    for mode in ["dualQuery", "highlightOnly"] {
+        request["highlightMode"] = json!(mode);
+        let refused = run_rewrite_prepared(handle, &request);
+        assert_eq!(refused["status"], "refused");
+        assert!(refused["dax"].is_null() && refused["highlightDax"].is_null());
+    }
+    request["targets"]["body"]["highlights"] = json!([]);
+    let clear = run_rewrite_prepared(handle, &request);
+    assert_eq!(clear["dax"], PACKET);
+    assert!(clear["addedOutputColumns"].is_null());
+    assert!(run_release(handle));
+}
+
+#[test]
+fn selected_header_and_body_use_their_own_predicates_with_global_filters() {
+    let schema = packet_schema();
+    let mut request = json!({
+        "config":{"targets":{"heading":[{"discriminators":{"__part":0}}],"rows":[{"tableVar":"Totals"}]}},
+        "filters":[{"kind":"set","column":{"table":"Dates","column":"Month"},"values":["Nov"]}],
+        "targets":{
+            "heading":{"highlights":[{"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Retail"]}],"highlightOutputs":[{"name":"Title"}]},
+            "rows":{"highlights":[{"kind":"set","column":{"table":"Sales","column":"Channel"},"values":["Web"]}],"highlightOutputs":[{"name":"Value"}]}
+        }
+    });
+    let result = success(PACKET, &request, Some(&schema));
+    let out = result["dax"].as_str().unwrap();
+    assert_eq!(out.matches("KEEPFILTERS(PeriodRows)").count(), 2);
+    assert_eq!(out.matches("KEEPFILTERS(__ix_f1)").count(), 2);
+    assert!(
+        out.contains(r#"VAR __ix_hl1 = TREATAS({ "Retail" }, 'Sales'[Channel])"#),
+        "{out}"
+    );
+    assert!(out.contains("IGNORE(CALCULATE('Sales'[Caption], KEEPFILTERS(__ix_hl1)))"));
+    assert!(out.contains("IGNORE(CALCULATE('Sales'[Amount], KEEPFILTERS(__ix_hl2)))"));
+    assert!(out.contains(r#""__hl_Title", [__hl_Title], "__hl_Value", BLANK()"#));
+    assert!(out.contains(r#""__hl_Title", BLANK(), "__hl_Value", [__hl_Value]"#));
+    assert_eq!(
+        result["addedOutputColumns"][0]["targetIds"],
+        json!(["heading"])
+    );
+    assert_eq!(
+        result["addedOutputColumns"][1]["targetIds"],
+        json!(["rows"])
+    );
+    assert_eq!(result["addedOutputColumns"][1]["ordinal"], 7);
+    for outputs in [
+        json!([]),
+        json!([{"name":"Title"}]),
+        json!([{"name":"Name"}]),
+    ] {
+        request["targets"]["rows"]["highlightOutputs"] = outputs;
+        let refused = run_rewrite(PACKET, &request, Some(&schema));
+        assert_eq!(refused["status"], "refused", "{refused}");
+        assert!(refused["dax"].is_null() && refused["highlightDax"].is_null());
+    }
+}
+
+#[test]
+fn packet_pair_avoids_hidden_alias_collisions_and_retains_the_authored_window() {
+    let query = PACKET.replace("Revenue", "__hl_Value").replace("'Sales'[Amount]", "'Sales'[Rolling]")
+        .replace("DEFINE", "DEFINE\nMEASURE 'Sales'[Rolling] = CALCULATE([Amount], DATESINPERIOD('Dates'[Day], MAX('Dates'[Day]), -12, MONTH))");
+    let mut schema = packet_schema();
+    schema["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"table":"Dates","name":"Day","dataType":"Date"}));
+    let month = json!({"table":"Dates","column":"Month"});
+    let active_empty = json!({"kind":"anyOf","columns":[month],"alternatives":[[{"kind":"set","column":month,"values":[]}]]});
+    let request = json!({"highlights":[active_empty],"highlightOutputs":[{"name":"Value"}]});
+    let result = success(&query, &request, Some(&schema));
+    let out = result["dax"].as_str().unwrap();
+    assert_eq!(
+        result["addedOutputColumns"][0]["name"], "__hl_Value_1",
+        "{result}"
+    );
+    assert!(result["addedOutputColumns"][0]["targetIds"].is_null());
+    assert_eq!(out.matches("DATESINPERIOD(").count(), 1);
+    assert!(out.contains("TOPN(2, Totals, [__hl_Value], 0, 'Geo'[Country], 1)"));
+    assert!(out.contains("IGNORE(CALCULATE('Sales'[Rolling], KEEPFILTERS(__ix_hl1)))"));
+    assert!(out.contains(r#""__hl_Value_1", [__hl_Value_1]"#));
+    assert!(out.contains("FALSE()"), "{out}");
 }
 
 // Interpret only the two summary inputs in this synthetic packet. Compare with

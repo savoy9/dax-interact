@@ -1,17 +1,13 @@
+use super::highlights::BranchOutput;
 use super::*;
 
 pub(crate) struct HighlightOutput {
     pub name: String,
     pub ordinal: Option<usize>,
-    supported: bool,
-    pub pair: Option<Id>,
-    evaluations: HashSet<Id>,
-}
-
-pub(crate) struct HighlightPair<'a> {
-    pub baseline: &'a HighlightOutput,
-    pub expression: Id,
-    pub name: String,
+    pub(super) supported: bool,
+    pub(super) pair: Option<Id>,
+    pub(super) branches: Vec<BranchOutput>,
+    pub(super) evaluations: HashSet<Id>,
 }
 
 pub(super) struct ProjectionFact {
@@ -183,6 +179,7 @@ impl Plan {
     pub(super) fn register_highlights(&mut self, projections: Vec<ProjectionFact>) {
         let can_pair =
             self.highlight_site.is_some() && !self.model.schema.is_null() && !self.state.ambiguous;
+        let mut branches = self.highlight_branches(projections.len()).into_iter();
         for ProjectionFact {
             name,
             ordinal,
@@ -191,11 +188,7 @@ impl Plan {
             role,
         } in projections
         {
-            let supported = role == "measure"
-                || matches!(role, "unknown" | "expression")
-                    && evaluations
-                        .iter()
-                        .any(|&e| self.depends_on_evaluation(e) || self.reads_filter_context(e));
+            let supported = self.recalculable(role, &evaluations);
             let pair =
                 expression.filter(|e| supported && can_pair && self.state.pairable.contains(e));
             self.highlight_outputs.push(HighlightOutput {
@@ -203,9 +196,33 @@ impl Plan {
                 ordinal,
                 supported,
                 pair,
+                branches: branches.next().unwrap_or_default(),
                 evaluations,
             });
         }
+    }
+
+    fn recalculable(&mut self, role: &str, evaluations: &HashSet<Id>) -> bool {
+        role == "measure"
+            || matches!(role, "unknown" | "expression")
+                && evaluations
+                    .iter()
+                    .any(|&e| self.depends_on_evaluation(e) || self.reads_filter_context(e))
+    }
+
+    // UNION merges dependencies by ordinal. Keep each operand's own facts for
+    // selecting a logical output and checking its summary's blank suppression.
+    pub(super) fn branch_calculations(&mut self, branch: Id) -> Vec<(bool, HashSet<Id>)> {
+        let columns: Vec<_> = self
+            .shape(branch, 0, &mut HashMap::new())
+            .columns
+            .into_iter()
+            .map(|c| (c.role, c.evaluations))
+            .collect();
+        columns
+            .into_iter()
+            .map(|(role, evaluations)| (self.recalculable(role, &evaluations), evaluations))
+            .collect()
     }
 
     // Follow VAR initializers only from their uses. Both alias binding and
@@ -445,10 +462,7 @@ impl Plan {
         }
     }
 
-    pub(crate) fn select_highlights(
-        &self,
-        refs: &Value,
-    ) -> Result<Option<Vec<HighlightPair<'_>>>, Refusal> {
+    pub(super) fn select_highlights(&self, refs: &Value) -> Result<Vec<usize>, Refusal> {
         let invalid = |message| {
             Refusal::new(message)
             .hint("Set highlightOutputs to distinct measures or calculated outputs from outputColumns; supply a zero-based ordinal for duplicate names.")
@@ -458,9 +472,7 @@ impl Plan {
                 "Active highlights require nonempty highlightOutputs.",
             ));
         }
-        let mut selected = HashSet::new();
-        let mut pairs = Vec::new();
-        let mut aliases = HashSet::new();
+        let mut selected = indexmap::IndexSet::new();
         for reference in list(refs) {
             let index = self.output_index(reference, false).map_err(invalid)?;
             let output = &self.highlight_outputs[index];
@@ -472,19 +484,8 @@ impl Plan {
                     "Highlight output is not a recalculable measure or expression.",
                 ));
             }
-            if let Some(expression) = output.pair {
-                let name = format!("__hl_{}", output.name);
-                if !aliases.insert(key(&name)) {
-                    continue;
-                }
-                pairs.push(HighlightPair {
-                    baseline: output,
-                    expression,
-                    name,
-                });
-            }
         }
-        Ok((pairs.len() == selected.len()).then_some(pairs))
+        Ok(selected.into_iter().collect())
     }
 
     pub(super) fn packet_output_names(&self, branch: Id) -> Vec<String> {

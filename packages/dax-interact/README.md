@@ -116,7 +116,7 @@ Share **only `explanation`**, not the result, diagnostics or applied strategy. D
 
 Required (`onEmpty: "error"`) bindings, unresolved placeholders in `defaultDax`, named query bindings, targets and expected output contracts always go through the engine. Invalid JSON at the WASM boundary returns `DAXR1004_INVALID_REQUEST`; `prepare` and `analyzeQuery` surface it as `DaxInputError` with the refusal in `error.result`. A failed schema refresh never caches a refusal.
 
-For [interaction targets](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#interaction-targets), prepare the mapping once and send host-resolved effects by ID. A named table VAR addresses the entire table, not individual measures. A literal selector such as `{ discriminators: { Panel: "categories" } }` can select several projections in a supported packet. Omitted targets keep global filters. Active target highlights refuse until a safe packet strategy is available.
+For [interaction targets](https://github.com/savoy9/dax-interact/blob/main/docs/reference.md#interaction-targets), prepare the mapping once and send host-resolved effects by ID. A named table VAR addresses the entire table, not individual measures. A literal selector such as `{ discriminators: { Panel: "categories" } }` can select several projections in a supported packet. Omitted targets keep global filters. Put `highlights` and `highlightOutputs` together in each participating target. One `highlightMode` applies to the whole packet. Selecting a ranked body value requires safe pairing: a separate query could drop a displayed winner.
 
 ```ts
 const cards = await client.prepare({
@@ -500,6 +500,10 @@ return { all, highlighted }; // Interaction Manager target data; already aligned
 
 `all` is the baseline without the actual `role: "highlight"` projections. `highlighted` has the same columns, metadata and row order. Only selected values change: unselected measures, authored `__hl_` columns and sort helpers retain their baseline values. Return the pair directly, without a second `createHighlightData` pass. TypeScript infers metadata from the baseline (`cachedBaseline.table` for `highlightOnly`, otherwise `table`).
 
+For a fused result, first unpack the rows for one logical output, keeping the full column list. Use the actual `addedOutputColumns`: a `CROSSJOIN` can insert pairs between cards, and a `UNION` can reuse an alias across participating targets with different predicates. Pass `targetId` for pairs with `targetIds`.
+
+Separate header/count rows from body rows even when both belong to `geo` and share the `Amount` column. Normalize the body with `targetId: "geo"` and `highlightOutputs: [{ name: "Amount" }]`. For the header, use `targetId: "geo", inactive: true` without `highlightOutputs` or `pairedPresence`. This also works for unaffected outputs in `dualQuery` and `highlightOnly`. Supply the usual tables, keys and cache identity. The SDK strips pairs, preserves the baseline count and returns `matched: null`; it never infers inactivity from a BLANK. For scoped pairs a target with no applicable pair is already inactive.
+
 `matched` is `null` on a clear (`highlighted === all`). During an active highlight each baseline row has an entry: `true` for present, `false` for absent, `null` for unknown. **Only absent groups** use the selected output's `missing` replacement (`null` by default or `0`). Returned BLANKs and zeroes are preserved.
 
 - `singleQuery`: the SDK matches each pair's `baseline` identity to the selection. Without independent `pairedPresence: boolean[]` in result order, **every** row has unknown membership (`null`) and keeps its paired values. Even a non-BLANK result such as `COALESCE([Sales], 0)` can come from an excluded group. Use a separate subset if you need membership and lack that evidence.
@@ -521,7 +525,7 @@ Calls without `analysis` retain the legacy `groupingKeys` and `measures` interfa
 
 ### Verify highlight strategies offline
 
-Use `dax-interact/verification/highlights` for **one resolved interaction** and one prepared binding at a time. Supply observed tables with unique logical column names, Power BI semantic `type` descriptors and positional cells (`null` for BLANK). Keep grouping key representations consistent between each baseline and subset. Use the actual rewrite metadata and physical query counts, not the requested strategy.
+Use `dax-interact/verification/highlights` for **one resolved interaction** and one prepared binding at a time. After unpacking scoped pairs, set `contract.targetId` to the logical target being compared. Supply observed tables with unique logical column names, Power BI semantic `type` descriptors and positional cells (`null` for BLANK). Keep grouping key representations consistent between each baseline and subset. Use the actual rewrite metadata and physical query counts, not the requested strategy.
 
 ```ts
 import { compareHighlightOutputs } from "dax-interact/verification/highlights";
@@ -544,6 +548,8 @@ const replay = compareHighlightOutputs(contract, reference, {
 ```
 
 The `baseline` and `highlighted` outputs use the same exact grouping keys and logical comparison policy. The optional fourth argument accepts `columns`, `ordered`, `tolerance`, `tolerances` and `numericCompatibility`. The highlighted table retains unselected baseline values but uses the observed selected columns' types. `membership` compares independent presence evidence by key. Set `active: false` for a clear (no applied highlight mode), not for an empty active subset.
+
+`active` describes the whole packet. To verify the unpacked `geo` header during a body highlight, use an `InactiveHighlightContract` with `active: true, inactive: true, targetId: "geo"`, the analysis and header keys, but no `highlightOutputs` or `pairedPresence`. This compares the baseline count across strategies without requiring membership evidence. Malformed observed `targetIds` yield `missingPairs`, not a match.
 
 Missing paired presence or subset-only groups prevent a match. If a paired BLANK could instead be an absent group with a zero replacement, that difference is inconclusive. Independent baseline or selected-value differences still count. Malformed rows, incomplete pair descriptors and a missing or mismatched cache identity are inconclusive. A duplicate reference identity is inconclusive, while a new candidate duplicate is a difference. A refresh difference alone does not invalidate compatible evidence. Physical counts are reported separately. Keep `highlightEvidence(contract, observation)` and `report.getCounterexample("highlighted")` local: they expose values. Serializing the report omits the rows. No queries are run and no cache keys are generated.
 

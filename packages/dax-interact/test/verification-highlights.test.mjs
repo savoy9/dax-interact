@@ -168,6 +168,56 @@ test("an invalid numeric replacement for text cannot erase an independent mismat
   assert.equal(report.getCounterexample("highlighted").reference.row[1], "x");
 });
 
+test("scoped pairs compare only the requested logical target", () => {
+  const scoped = { ...paired, addedOutputColumns: paired.addedOutputColumns.map(c => ({ ...c, targetIds: ["sales"] })) };
+  assert.equal(compareHighlightOutputs({ ...contract, targetId: "sales" }, dual, scoped).status, "match");
+  assert.deepEqual(highlightEvidence({ ...contract, targetId: "other" }, scoped), { issue: "missingPairs" });
+  for (const targetIds of ["sales", null, [], ["sales", " "], ["sales", 1], ["sales", "sales"]]) {
+    const invalid = { ...scoped, addedOutputColumns: [{ ...scoped.addedOutputColumns[0], targetIds }, scoped.addedOutputColumns[1]] };
+    const report = compareHighlightOutputs({ ...contract, targetId: "sales" }, dual, invalid);
+    assert.equal(report.status, "inconclusive");
+    assert.deepEqual(report.issues.candidate, ["missingPairs"]);
+  }
+});
+
+test("inactive geo header has baseline evidence without membership on an active packet", () => {
+  const columns = ["Part", "Amount"].map((name, ordinal) => ({ name, ordinal, type: "wholeNumber" }));
+  const header = { columns, rows: [[0, 3]] };
+  const binding = { active: true, inactive: true, targetId: "geo", groupingKeys: [{ name: "Part" }],
+    analysis: { outputColumnsComplete: true, outputColumns: columns }, expectedBaselineId: "geo" };
+  const pair = { name: "Pair", role: "highlight", ordinal: 2, baseline: columns[1], targetIds: ["geo"], type: "wholeNumber" };
+  const single = { ...paired, pairedPresence: undefined, addedOutputColumns: [pair],
+    table: { columns: [...columns, pair], rows: [[0, 3, null]] } };
+  const subset = { columns, rows: [[0, 0]] };
+  const evidence = highlightEvidence(binding, single);
+  assert.deepEqual(evidence.highlighted, header);
+  assert.equal(evidence.matched, null);
+  assert.equal(evidence.missingMembership, false);
+  for (const candidate of [{ ...dual, table: header, highlightTable: subset },
+    { ...cached, table: subset, cachedBaseline: { id: "geo", table: header } }]) {
+    const report = compareHighlightOutputs(binding, single, candidate);
+    assert.equal(report.status, "match");
+    assert.equal(report.outputs.membership, undefined);
+  }
+  const changed = { ...single, table: { ...single.table, rows: [[0, 2, null]] } };
+  assert.equal(compareHighlightOutputs(binding, single, changed).status, "different");
+  assert.throws(() => highlightEvidence({ ...binding, highlightOutputs: [{ name: "Amount" }] }, single), /inactive/);
+});
+
+test("card pairs may follow their operands instead of the entire prepared projection", () => {
+  const cards = { active: true, groupingKeys: [], highlightOutputs: [{ name: "Sales" }, { name: "Margin" }],
+    analysis: { outputColumnsComplete: true, outputColumns: ["Sales", "Units", "Margin"].map((name, ordinal) => ({ name, ordinal })) } };
+  const observed = { ...paired, connectorMapping: "ordinal", pairedPresence: [true],
+    addedOutputColumns: [{ ...paired.addedOutputColumns[1], ordinal: 1, baseline: { name: "Sales", ordinal: 0 } },
+      { ...paired.addedOutputColumns[0], ordinal: 4 }],
+    table: { columns: ["Sales", "PairA", "Units", "Margin", "PairB"].map(name => ({ name, type: "wholeNumber" })),
+      rows: [[100, 20, 140, 70, 0]] } };
+  assert.deepEqual(highlightEvidence(cards, observed).highlighted.rows, [[20, 140, 0]]);
+  const invalid = structuredClone(observed);
+  invalid.addedOutputColumns[1].ordinal = 2;
+  assert.deepEqual(highlightEvidence(cards, invalid), { issue: "missingPairs" });
+});
+
 test("grouping helpers, pairs and sort aliases cannot claim each other's final positions", () => {
   const observed = structuredClone(paired);
   observed.connectorMapping = "ordinal";

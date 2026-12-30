@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { DaxClient, normalizeHighlightResult } from "dax-interact";
-import { request, schema } from "./fixtures.mjs";
+import { highlightEvidence } from "dax-interact/verification/highlights";
+import { read, request, schema } from "./fixtures.mjs";
 
 const month = { name: "Month", type: "date" }, id = { name: "ID", hidden: true };
 const label = { name: "Product" }, sales = { name: "Sales", format: "$#,0" }, units = { name: "Units" };
@@ -28,6 +29,100 @@ const dual = { appliedStrategy: { highlightMode: "dualQuery" }, table: baseline,
 const cached = { appliedStrategy: { highlightMode: "highlightOnly" }, table: subset,
   cachedBaseline: { id: "page-1", table: baseline }, expectedBaselineId: "page-1" };
 const normalize = input => normalizeHighlightResult({ ...options, ...input });
+
+test("unpacked packet pairs apply only to their target; padding is not membership evidence", async t => {
+  const client = new DaxClient({ schema: {
+    tables: [{ name: "Sales" }, { name: "Geo" }, { name: "Dates" }],
+    measures: [{ table: "Sales", name: "Amount" }], relationships: [],
+    columns: [{ table: "Sales", name: "Channel" }, { table: "Geo", name: "Country" }, { table: "Dates", name: "Month" }],
+  } });
+  t.after(() => client.dispose());
+  const plan = await client.prepare({ dax: read("countries.dax.txt"),
+    targets: { body: [{ tableVar: "Ranked" }], heading: [{ discriminators: { __part: 0 } }] } });
+  const highlightOutputs = [{ name: "Value" }];
+  const result = await plan.rewrite({ targets: { body: {
+    highlights: [{ kind: "set", column: { table: "Sales", column: "Channel" }, values: ["Web"] }], highlightOutputs,
+  } } });
+  assert.equal(result.appliedStrategy.highlightMode, "singleQuery", JSON.stringify(result));
+  const { appliedStrategy, addedOutputColumns } = result;
+  assert.deepEqual(addedOutputColumns, [{ name: "__hl_Value", ordinal: 6, role: "highlight",
+    baseline: { name: "Value", ordinal: 3 }, targetIds: ["body"] }]);
+  const base = { analysis: plan.analysis, appliedStrategy, addedOutputColumns, connectorMapping: "ordinal" };
+  const columns = [...plan.analysis.outputColumns, ...addedOutputColumns];
+  const table = { columns, rows: [["map", 1, "A", 10, null, null, 0], ["map", 1, "B", 9, null, null, null]] };
+  const body = { ...base, table, targetId: "body", groupingKeys: [{ name: "Name" }], highlightOutputs: [{ name: "Value", missing: 0 }] };
+  const unknown = normalizeHighlightResult(body);
+  assert.deepEqual(unknown.matched, [null, null]);
+  assert.deepEqual(unknown.highlighted.rows.map(row => row[3]), [0, null]);
+  const known = normalizeHighlightResult({ ...body, pairedPresence: [true, false] });
+  assert.deepEqual(known.highlighted.rows.map(row => row[3]), [0, 0]);
+  assert.deepEqual(known.matched, [true, false]);
+  const header = ["map", 0, null, null, "Countries", 2];
+  const untouched = normalizeHighlightResult({ ...base, table: { columns, rows: [[...header, null]] },
+    targetId: "heading", groupingKeys: [] });
+  assert.equal(untouched.matched, null);
+  assert.deepEqual(untouched.highlighted.rows, [header]);
+  assert.deepEqual(untouched.all.columns, plan.analysis.outputColumns);
+  assert.throws(() => normalizeHighlightResult({ ...body, targetId: undefined }), /targetId/);
+  assert.throws(() => normalizeHighlightResult({ ...body, targetId: "heading" }), /selected highlight pairs/);
+});
+
+test("an explicitly inactive header keeps its count even when the body shares the target", () => {
+  const columns = [{ name: "Part", ordinal: 0 }, { name: "Amount", ordinal: 1 }];
+  const header = { columns, rows: [[0, 3]] };
+  const pair = { name: "Pair", role: "highlight", baseline: columns[1], ordinal: 2, targetIds: ["geo"] };
+  const base = { analysis: { outputColumnsComplete: true, outputColumns: columns }, groupingKeys: ["Part"],
+    targetId: "geo", inactive: true };
+  const empty = { columns, rows: [] };
+  const cache = { appliedStrategy: { highlightMode: "highlightOnly" }, table: empty,
+    cachedBaseline: { id: "current", table: header }, expectedBaselineId: "current" };
+  for (const observation of [
+    { appliedStrategy: { highlightMode: "singleQuery" }, addedOutputColumns: [pair],
+      table: { columns: [...columns, pair], rows: [[0, 3, null]] } },
+    { appliedStrategy: { highlightMode: "dualQuery" }, table: header, highlightTable: empty }, cache,
+  ]) {
+    const input = { ...base, ...observation };
+    assert.deepEqual(normalizeHighlightResult(input), { all: header, highlighted: header, matched: null, extraSubsetRows: [] });
+    assert.throws(() => normalizeHighlightResult({ ...input, highlightOutputs: [{ name: "Amount" }] }), /inactive/);
+  }
+  assert.throws(() => normalizeHighlightResult({ ...base, ...cache, expectedBaselineId: "stale" }), /matching/);
+});
+
+test("CROSSJOIN pairs use final operand positions and leave other cards at baseline", async t => {
+  const client = new DaxClient({ schema });
+  t.after(() => client.dispose());
+  const dax = `DEFINE VAR SalesCards = ROW("Sales", [Net sales EUR])
+    VAR OtherCards = CALCULATETABLE(VAR t = [Invoiced EUR] RETURN ROW("Other", t * 2, "Gross", [Invoiced EUR]),
+      TREATAS({"2026-01"}, 'Trend Date'[Year Month]))
+    EVALUATE CROSSJOIN(SalesCards, OtherCards)`;
+  const plan = await client.prepare({ dax, targets: { left: [{ tableVar: "SalesCards" }], right: [{ tableVar: "OtherCards" }] } });
+  t.after(() => plan.release());
+  const effect = name => ({ highlights: request.filters, highlightOutputs: [{ name }] });
+  const result = await plan.rewrite({ targets: { right: effect("Gross"), left: effect("Sales") } });
+  const { appliedStrategy, addedOutputColumns } = result;
+  assert.equal(appliedStrategy.highlightMode, "singleQuery");
+  assert.deepEqual(addedOutputColumns.map(({ ordinal, baseline, targetIds }) => [ordinal, baseline.ordinal, targetIds]),
+    [[1, 0, ["left"]], [4, 2, ["right"]]]);
+  const table = { columns: ["a", "b", "c", "d", "e"].map(name => ({ name })), rows: [[100, 20, 140, 70, 0]] };
+  for (const [targetId, name, expected] of [["left", "Sales", [20, 140, 70]], ["right", "Gross", [100, 140, 0]]]) {
+    const normalized = normalizeHighlightResult({ analysis: plan.analysis, appliedStrategy, addedOutputColumns,
+      table, connectorMapping: "ordinal", groupingKeys: [], targetId, highlightOutputs: [{ name }] });
+    assert.deepEqual(normalized.all.rows, [[100, 140, 70]]);
+    assert.deepEqual(normalized.highlighted.rows, [expected]);
+    const evidence = highlightEvidence({ active: true, analysis: plan.analysis, groupingKeys: [], targetId, highlightOutputs: [{ name }] },
+      { appliedStrategy, addedOutputColumns, connectorMapping: "ordinal", table, physicalQueryCount: 1 });
+    assert.deepEqual(evidence.highlighted.rows, normalized.highlighted.rows);
+  }
+  const targets = { right: effect("Other") };
+  const dual = await plan.rewrite({ targets });
+  assert.equal(dual.appliedStrategy.highlightMode, "dualQuery");
+  assert.equal(dual.dax, dax);
+  assert.match(dual.highlightDax, /'Trend Date'\[Year Month\]\), KEEPFILTERS\(__ix_hl1\)\)/);
+  assert.equal((await plan.rewrite({ targets, baselineCached: true })).dax, dual.highlightDax);
+  const forced = await plan.rewrite({ targets, highlightMode: "singleQuery" });
+  assert.equal(forced.status, "refused");
+  assert.ok(!forced.dax && !forced.highlightDax);
+});
 
 test("TypeScript consumers retain prepared-query and visual table contracts", () => {
   execFileSync(process.execPath, [fileURLToPath(import.meta.resolve("typescript/bin/tsc")),

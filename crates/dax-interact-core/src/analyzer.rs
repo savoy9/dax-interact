@@ -5,10 +5,12 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 mod cards;
+mod highlights;
 mod output;
 mod packet;
 mod targets;
-pub(crate) use output::{HighlightOutput, HighlightPair};
+pub(crate) use highlights::{HighlightPair, PairValue};
+pub(crate) use output::HighlightOutput;
 pub(crate) use targets::TargetFilter;
 
 #[derive(Clone, Debug)]
@@ -487,12 +489,16 @@ impl Plan {
             .bindings
             .values()
             .any(|b| !b.is_null() && b["kind"] != "scalar");
-        let single = valid && self.highlight_outputs.iter().any(|o| o.pair.is_some());
+        let single = valid && self.can_pair_highlight();
         if !single && let Some(expr) = self.evaluate.and_then(|e| self.ast.expr(e)) {
             self.diagnostic(
                 "DAXR3011_NO_HIGHLIGHT",
                 "No safe paired output projection.",
-                "Use dualQuery or expose a recalculable measure or expression.",
+                if self.ranked_packet {
+                    "Expose ranked values in a pairable summary; separate highlights can change the winners."
+                } else {
+                    "Use dualQuery or expose a recalculable measure or expression."
+                },
                 expr,
                 "info",
             );

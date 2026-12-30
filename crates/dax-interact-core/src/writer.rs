@@ -1,7 +1,8 @@
 use crate::*;
 use NodeKind::*;
 use dax_core::{
-    BoundaryOwnership, TextEdit, TextSpan, apply_edits, apply_edits_in_span, quote_string_literal,
+    BoundaryOwnership, TextEdit, TextSpan, apply_edits, apply_edits_in_span, quote_bracketed_name,
+    quote_string_literal,
 };
 
 pub const AMBIGUOUS: &str = "DAXR2004_AMBIGUOUS_FILTER_TARGET";
@@ -149,16 +150,10 @@ impl<'a, 'b> Writer<'a, 'b> {
         filters: &[Filter],
         targeted: &[TargetFilter],
         highlights: &[Filter],
+        scoped_highlights: &[TargetFilter],
     ) -> Result<(), Refusal> {
         let plan = self.plan;
         let ast = &plan.ast;
-        if plan.filter_only_packet && !highlights.is_empty() {
-            return Err(self.ambiguous_target(
-                "A query-wide UNION filter does not establish highlight membership.",
-                plan.evaluate.and_then(|e| ast.expr(e)),
-                "Use a separate authored contribution query preserving the baseline keys.",
-            ));
-        }
         let order = list(&self.request["orderBy"]);
         let dynamic = !order.is_empty();
         let ranks = plan.reset_ranks(order);
@@ -181,6 +176,7 @@ impl<'a, 'b> Writer<'a, 'b> {
             .map(|f| (f, None, false))
             .chain(targeted.iter().map(|t| (&t.filter, Some(t), false)))
             .chain(highlights.iter().map(|f| (f, None, true)))
+            .chain(scoped_highlights.iter().map(|t| (&t.filter, Some(t), true)))
         {
             let p = &filter.predicate;
             let mode = p["mode"].as_str().unwrap_or("keepFilters");
@@ -529,44 +525,59 @@ impl<'a, 'b> Writer<'a, 'b> {
         Ok(())
     }
 
-    pub fn pair(
-        &mut self,
-        highlights: &[Filter],
-        pairs: &[HighlightPair<'_>],
-    ) -> Result<(), Refusal> {
-        let args = highlights
-            .iter()
-            .map(|f| f.apply(&self.hoist(f, true)))
-            .collect::<Vec<_>>()
-            .join(", ");
+    pub fn pair(&mut self, pairs: &[HighlightPair<'_>]) -> Result<(), Refusal> {
         let ast = &self.plan.ast;
-        let site = self.plan.highlight_site.unwrap();
-        let close = ast
-            .delimiters(site)
-            .map_or(ast.span(site).end - 1, |(_, c)| c.start);
+        let mut sites = indexmap::IndexSet::new();
         for p in pairs {
-            let expr = self.render(Some(ast.without_ignore(p.expression)))?;
-            let mut calc = format!("CALCULATE({expr}, {args})");
-            if ast.function(site) == "SUMMARIZECOLUMNS" {
-                calc = format!("IGNORE({calc})");
+            for (&site, value) in &p.steps {
+                let close = ast
+                    .delimiters(site)
+                    .map_or(ast.span(site).end - 1, |(_, c)| c.start);
+                let calc = match value {
+                    PairValue::Calculate(expression, filters) => {
+                        let args = filters
+                            .iter()
+                            .map(|f| f.apply(&self.hoist(f, true)))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let expr = self.render(Some(ast.without_ignore(*expression)))?;
+                        let calc = format!("CALCULATE({expr}, {args})");
+                        if ast.function(site) == "SUMMARIZECOLUMNS" {
+                            format!("IGNORE({calc})")
+                        } else {
+                            calc
+                        }
+                    }
+                    PairValue::Forward => quote_bracketed_name(&p.name),
+                    PairValue::Blank => "BLANK()".into(),
+                };
+                self.insert(
+                    close,
+                    format!(", {}, {calc}", quote_string_literal(&p.name)),
+                );
+                sites.insert(site);
             }
-            self.insert(
-                close,
-                format!(", {}, {calc}", quote_string_literal(&p.name)),
-            );
-            self.added_output_columns
-                .push(json!({"name":p.name, "role":"highlight",
-                    "baseline":{"name":p.baseline.name,"ordinal":p.baseline.ordinal}}));
+            let mut added = json!({"name":p.name, "role":"highlight",
+                "baseline":{"name":p.baseline.name,"ordinal":p.baseline.ordinal}});
+            if !p.targets.is_empty() {
+                added["targetIds"] = json!(p.targets);
+            }
+            if let Some(after) = p.after {
+                added["ordinal"] = (after + self.added_output_columns.len()).into();
+            }
+            self.added_output_columns.push(added);
         }
+        self.injected += sites.len();
         if let Some(t) = self.trace.as_deref_mut() {
-            t.add(
-                "highlight.projection",
-                "projection",
-                site,
-                "Add the selected highlight pairs at this projection.",
-            );
+            for site in sites {
+                t.add(
+                    "highlight.projection",
+                    "projection",
+                    site,
+                    "Add the selected highlight pairs at this projection.",
+                );
+            }
         }
-        self.injected += 1;
         Ok(())
     }
 

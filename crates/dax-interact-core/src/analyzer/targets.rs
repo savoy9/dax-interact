@@ -318,7 +318,7 @@ impl Plan {
                 return Err(Refusal::new(format!("Unknown interaction target '{id}'."))
                     .hint("Declare the target in query configuration before preparation."));
             }
-            let compile = |kind: &str| {
+            for kind in ["filters", "highlights"] {
                 if list(&effect[kind]).iter().any(|p| {
                     p.get("mode").is_some_and(|mode| mode != "keepFilters")
                         || !p["parameter"].is_null()
@@ -328,51 +328,51 @@ impl Plan {
                     ))
                     .hint("Use global filters for replacement modes and parameter bindings."));
                 }
-                compile_all(&self.model, &effect[kind]).map_err(|mut e| {
-                    e.message = format!("Target '{id}' {kind}: {}", e.message);
-                    e
-                })
-            };
-            let highlights = compile("highlights")?;
-            if !highlights.is_empty() && self.has_nested_target(id) {
-                return Err(Refusal::new(format!(
-                    "Target '{id}' highlights require a top-level projection."
-                ))
-                .hint("Clear the highlight or use a separate query for this card."));
             }
-            if !highlights.is_empty() {
-                return Err(Refusal::new(format!(
-                    "Target '{id}' requires a target-aware highlight strategy."
-                ))
-                .hint("Remove the highlight or use a separate query for this target."));
-            }
-            for filter in compile("filters")? {
-                let entry = match scoped.entry(filter.context_key(&self.model)?) {
-                    indexmap::map::Entry::Vacant(slot) => {
-                        let context = slot.key().clone();
-                        slot.insert(TargetFilter {
-                            filter,
-                            context,
-                            consumers: indexmap::IndexSet::new(),
-                        })
-                    }
-                    indexmap::map::Entry::Occupied(slot) => {
-                        let entry = slot.into_mut();
-                        if filter.placement_order() < entry.filter.placement_order() {
-                            entry.filter = filter;
-                        }
-                        entry
-                    }
-                };
-                for (&consumer, owner) in &self.target_owners {
-                    if owner == id && self.filter_consumers().contains_key(&consumer) {
-                        entry.consumers.insert(consumer);
-                    }
-                }
+            for filter in compile_all(&self.model, &effect["filters"]).map_err(|mut e| {
+                e.message = format!("Target '{id}' filters: {}", e.message);
+                e
+            })? {
+                self.scope_filter(&mut scoped, id, filter)?;
             }
         }
+        Ok(Self::ordered_filters(scoped))
+    }
+
+    pub(super) fn scope_filter(
+        &self,
+        scoped: &mut IndexMap<String, TargetFilter>,
+        id: &str,
+        filter: Filter,
+    ) -> Result<(), Refusal> {
+        let entry = match scoped.entry(filter.context_key(&self.model)?) {
+            indexmap::map::Entry::Vacant(slot) => {
+                let context = slot.key().clone();
+                slot.insert(TargetFilter {
+                    filter,
+                    context,
+                    consumers: indexmap::IndexSet::new(),
+                })
+            }
+            indexmap::map::Entry::Occupied(slot) => {
+                let entry = slot.into_mut();
+                if filter.placement_order() < entry.filter.placement_order() {
+                    entry.filter = filter;
+                }
+                entry
+            }
+        };
+        for (&consumer, owner) in &self.target_owners {
+            if owner == id && self.filter_consumers().contains_key(&consumer) {
+                entry.consumers.insert(consumer);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn ordered_filters(mut scoped: IndexMap<String, TargetFilter>) -> Vec<TargetFilter> {
         scoped.sort_unstable_by(|a, _, b, _| a.encode_utf16().cmp(b.encode_utf16()));
-        Ok(scoped.into_values().collect())
+        scoped.into_values().collect()
     }
 
     pub(crate) fn target_includes(&self, scope: &TargetFilter, node: Id) -> bool {
